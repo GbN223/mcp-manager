@@ -38,7 +38,7 @@ Still run `setup` from the cloned folder so the proxy path stays stable across p
 
 ## Daily use
 - Dashboard: Desktop shortcut **MCP Manager**, `Open MCP Manager.cmd`, `./open.sh` or `node dashboard.mjs open`.
-- Tabs: **Nhật ký gọi** (calls: args / sent to AI / raw), **Agents** (install/uninstall per agent), **MCP servers**, **SQL profiles**, **Che dữ liệu** (masking).
+- Tabs: **Call log** (arguments / sent to AI / raw data, results shown as tables), **Agents** (install/uninstall per agent), **MCP servers**, **SQL profiles**, **Data masking**.
 
 ## Commands
 | Command | Does |

@@ -1,6 +1,6 @@
 ---
 name: mcp-manager
-description: Manage MCP servers through MCP Manager — inspect what each MCP tool call ran and returned before it reached the AI (e.g. SQL queries and result rows), mask sensitive data, switch SQL Server profiles inside a session, add/edit MCP servers and install them for omp, Claude Code, Codex and Antigravity. Use when the user says "MCP Manager", "manage mcp", "xem log MCP", "đổi server SQL", "che dữ liệu MCP", "thêm MCP".
+description: Manage MCP servers through MCP Manager — inspect what each MCP tool call ran and returned before it reached the AI (e.g. SQL queries and result rows), mask sensitive data, switch SQL Server profiles inside a session, add/edit MCP servers and install them for omp, Claude Code, Codex and Antigravity. Use when the user says "MCP Manager", "manage mcp", "show MCP logs", "what did the SQL MCP run", "switch SQL server", "mask MCP data", "add an MCP server".
 ---
 
 # MCP Manager
