@@ -1,0 +1,15 @@
+{
+  "name": "mcp-manager",
+  "version": "1.1.0",
+  "description": "Proxy + dashboard for MCP servers: log calls, mask data, switch SQL Server profiles; for omp, Claude Code, Codex, Antigravity",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=18" },
+  "bin": { "mcp-manager": "dashboard.mjs" },
+  "repository": { "type": "git", "url": "https://github.com/GbN223/mcp-manager.git" },
+  "scripts": {
+    "start": "node dashboard.mjs open",
+    "setup": "node dashboard.mjs setup",
+    "pack": "node pack.mjs"
+  }
+}

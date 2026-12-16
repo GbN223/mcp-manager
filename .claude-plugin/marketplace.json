@@ -1,0 +1,7 @@
+{
+  "name": "mcp-manager",
+  "owner": { "name": "GbN223" },
+  "plugins": [
+    { "name": "mcp-manager", "source": "./", "description": "Proxy + dashboard for MCP servers (log, mask, switch SQL Server)" }
+  ]
+}

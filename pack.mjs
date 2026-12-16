@@ -1,0 +1,10 @@
+// Build dist/mcp-manager-<version>.zip without local secrets (config.json) or logs.
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+const FILES = ['lib.mjs', 'agents.mjs', 'proxy.mjs', 'dashboard.mjs', 'pack.mjs', 'package.json', 'public', 'skills', 'commands', '.claude-plugin', 'README.md', 'LICENSE', 'Setup.cmd', 'Open MCP Manager.cmd', 'setup.sh', 'open.sh', '.gitignore'];
+const { version } = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+fs.mkdirSync('dist', { recursive: true });
+const out = `dist/mcp-manager-${version}.zip`;
+fs.rmSync(out, { force: true });
+execFileSync('tar', ['-a', '-cf', out, ...FILES], { stdio: 'inherit' });
+console.log('built', out);

@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>MCP Manager</title>
+<style>
+  /* Design tokens: Apple design analysis (DESIGN-apple.md) */
+  :root {
+    --primary:#0066cc; --primary-focus:#0071e3; --primary-on-dark:#2997ff;
+    --ink:#1d1d1f; --ink-80:#333333; --ink-48:#7a7a7a; --body-muted:#cccccc;
+    --hairline:#e0e0e0; --divider-soft:#f0f0f0; --hairline-a:rgba(0,0,0,.08);
+    --canvas:#ffffff; --parchment:#f5f5f7; --pearl:#fafafc; --tile-1:#272729; --tile-3:#252527; --black:#000000;
+    --r-sm:8px; --r-md:11px; --r-lg:18px; --pill:9999px;
+    --text:"SF Pro Text", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+    --display:"SF Pro Display", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+    --mono:"SF Mono", ui-monospace, Consolas, monospace;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font:400 17px/1.47 var(--text); letter-spacing:-0.374px; background:var(--parchment); color:var(--ink); -webkit-font-smoothing:antialiased; }
+
+  /* global-nav + sub-nav-frosted */
+  .global-nav { height:44px; background:var(--black); color:#fff; display:flex; align-items:center; padding:0 24px; font:400 12px/1 var(--text); letter-spacing:-0.12px; }
+  .global-nav b { font-weight:600; font-size:14px; letter-spacing:-0.224px; }
+  .global-nav .sp { flex:1; }
+  .global-nav .muted { color:var(--body-muted); }
+  .sub-nav { position:sticky; top:0; z-index:10; height:52px; display:flex; align-items:center; gap:24px; padding:0 24px;
+    background:rgba(245,245,247,.8); backdrop-filter:saturate(180%) blur(20px); -webkit-backdrop-filter:saturate(180%) blur(20px); border-bottom:1px solid var(--hairline-a); }
+  .sub-nav h2 { margin:0; font:600 21px/1.19 var(--display); letter-spacing:0.231px; }
+  #nav { display:flex; gap:4px; }
+  #nav button { background:none; border:0; padding:8px 12px; color:var(--ink-80); font:400 14px/1.29 var(--text); letter-spacing:-0.224px; border-radius:var(--pill); cursor:pointer; }
+  #nav button.on { background:var(--ink); color:#fff; }
+
+  /* hero */
+  .hero { max-width:1440px; margin:0 auto; padding:48px 24px 24px; }
+  .hero h1 { margin:0; font:600 40px/1.1 var(--display); letter-spacing:-0.28px; }
+  .hero p { margin:8px 0 0; font:400 21px/1.4 var(--display); color:var(--ink-48); letter-spacing:0.231px; }
+  main { max-width:1440px; margin:0 auto; padding:0 24px 80px; }
+
+  /* buttons: pill = action, pearl capsule = secondary, utility = dark rect */
+  button { font:400 14px/1.29 var(--text); letter-spacing:-0.224px; cursor:pointer; background:var(--pearl); color:var(--ink-80); border:3px solid var(--divider-soft); border-radius:var(--r-md); padding:6px 14px; transition:transform .1s; }
+  button:active { transform:scale(.95); }
+  button:focus-visible { outline:2px solid var(--primary-focus); outline-offset:2px; }
+  button.primary { background:var(--primary); color:#fff; border:0; border-radius:var(--pill); padding:9px 20px; font-size:15px; }
+  button.ghost { background:transparent; color:var(--primary); border:1px solid var(--primary); border-radius:var(--pill); padding:8px 18px; }
+  button.danger { background:transparent; border:0; color:var(--ink-48); }
+  button.danger:hover { color:var(--ink); }
+  input, select, textarea { font:400 14px/1.43 var(--mono); letter-spacing:0; color:var(--ink); background:var(--canvas); border:1px solid var(--hairline-a); border-radius:var(--r-sm); padding:8px 12px; }
+  input:focus, select:focus, textarea:focus { outline:2px solid var(--primary-focus); outline-offset:-1px; }
+  .toolbar input#q { border-radius:var(--pill); padding:10px 20px; min-width:280px; font-family:var(--text); }
+  .toolbar select { border-radius:var(--pill); padding:9px 16px; font-family:var(--text); }
+  textarea { width:100%; min-height:110px; }
+  label { font-size:14px; letter-spacing:-0.224px; color:var(--ink-80); }
+  input[type=checkbox] { accent-color:var(--primary); }
+
+  /* store-utility-card */
+  .card { background:var(--canvas); border:1px solid var(--hairline); border-radius:var(--r-lg); padding:24px; margin-bottom:24px; }
+  .card > .toolbar b { font:600 21px/1.19 var(--display); letter-spacing:0.231px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(440px,1fr)); gap:24px; }
+  .kv { display:grid; grid-template-columns:180px 1fr 36px; gap:8px; margin:6px 0; align-items:center; }
+  .kv > span { font-size:14px; color:var(--ink-48); }
+  .muted { color:var(--ink-48); font-size:14px; letter-spacing:-0.224px; }
+  .toolbar { display:flex; gap:12px; align-items:center; margin-bottom:24px; flex-wrap:wrap; }
+
+  /* log table inside a white card */
+  .table-card { background:var(--canvas); border:1px solid var(--hairline); border-radius:var(--r-lg); overflow:hidden; }
+  table { width:100%; border-collapse:collapse; font-size:14px; letter-spacing:-0.224px; }
+  th, td { text-align:left; padding:14px 16px; border-bottom:1px solid var(--divider-soft); vertical-align:top; }
+  th { font-weight:600; color:var(--ink-48); font-size:12px; letter-spacing:-0.12px; text-transform:uppercase; background:var(--pearl); }
+  tr.row { cursor:pointer; } tr.row:hover { background:var(--pearl); }
+  /* detail row: dark tile (light/dark alternation is the divider) */
+  tr.detail td { background:var(--tile-1); color:#fff; padding:24px; }
+  tr.detail b { font:600 14px/1.29 var(--text); }
+  tr.detail .muted { color:var(--body-muted); }
+  tr.detail pre { background:var(--tile-3); color:#f5f5f7; }
+  pre { margin:6px 0 0; white-space:pre-wrap; word-break:break-word; font:12px/1.5 var(--mono); letter-spacing:0; max-height:420px; overflow:auto; background:var(--parchment); padding:10px 12px; border-radius:var(--r-sm); }
+  .sql { color:var(--primary); }
+  .cols { display:grid; grid-template-columns:1fr 1fr 1fr; gap:24px; }
+  /* status chips: no second accent; state via fill weight */
+  .tag { display:inline-block; padding:3px 10px; border-radius:var(--pill); font:400 12px/1.3 var(--text); letter-spacing:-0.12px; border:1px solid var(--hairline); color:var(--ink-80); background:var(--canvas); }
+  .tag.ok { color:var(--ink-48); }
+  .tag.bad { background:var(--ink); border-color:var(--ink); color:#fff; }
+  .tag.warn { color:var(--primary); border-color:var(--primary); }
+  .tag.acc { background:var(--primary); border-color:var(--primary); color:#fff; }
+  code { font:13px var(--mono); }
+  #toast { position:fixed; left:50%; bottom:24px; transform:translateX(-50%); background:rgba(245,245,247,.85); backdrop-filter:saturate(180%) blur(20px); border:1px solid var(--hairline-a); padding:12px 24px; border-radius:var(--pill); font-size:14px; display:none; }
+  @media (max-width:833px) { .cols { grid-template-columns:1fr; } .grid { grid-template-columns:1fr; } .hero h1 { font-size:34px; } .kv { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<div class="global-nav"><b>MCP Manager</b><span class="sp"></span><span class="muted" id="sqlActive"></span></div>
+<div class="sub-nav"><h2 id="tabTitle"></h2><nav id="nav"></nav></div>
+<section class="hero"><h1 id="heroTitle"></h1><p id="heroSub"></p></section>
+<main id="main"></main>
+<div id="toast"></div>
+<script>
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c]));
+const api = async (path, opt = {}) => {
+  const r = await fetch('/api/' + path, { headers: { 'content-type': 'application/json' }, ...opt, body: opt.body && JSON.stringify(opt.body) });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.status);
+  return j;
+};
+const toast = (t) => { const e = $('#toast'); e.textContent = t; e.style.display = 'block'; setTimeout(() => (e.style.display = 'none'), 2500); };
+let cfg, tab = 'logs', timer;
+
+const TABS = { logs: "Nhật ký gọi", agents: "Agents", servers: "MCP servers", sql: "SQL profiles", mask: "Che dữ liệu" };
+const HERO = {
+  logs: ["Nhật ký gọi.", "Mọi query MCP chạy và dữ liệu trả về — trước khi tới AI."],
+  agents: ["Agents.", "Một bộ MCP, dùng chung cho omp, Claude Code, Codex và Antigravity."],
+  servers: ["MCP servers.", "Thêm, sửa, bật tắt. Áp dụng cho mọi agent đã cài."],
+  sql: ["SQL profiles.", "Nhiều server, đổi ngay trong session."],
+  mask: ["Che dữ liệu.", "Thông tin nhạy cảm được che trước khi rời máy."],
+};
+function nav() {
+  $('#nav').innerHTML = Object.entries(TABS).map(([k, v]) => `<button data-t="${k}" class="${k === tab ? 'on' : ''}">${v}</button>`).join(' ');
+  $('#nav').onclick = (e) => { if (e.target.dataset.t) { tab = e.target.dataset.t; render(); } };
+  $('#sqlActive').textContent = cfg.sql.active ? `SQL mặc định: ${cfg.sql.active}` : '';
+  $("#tabTitle").textContent = "MCP"; $("#heroTitle").textContent = HERO[tab][0]; $("#heroSub").textContent = HERO[tab][1];
+}
+async function reload() { cfg = await api('config'); }
+async function render() { clearInterval(timer); await reload(); nav(); ({ logs, agents, servers, sql, mask })[tab](); }
+
+// ---------- agents ----------
+function agents() {
+  $('#main').innerHTML = `<p class="muted">Dữ liệu (config, log): ${esc(cfg.dataDir)} · mỗi lần ghi file cấu hình agent đều tạo bản <code>.bak-&lt;thời gian&gt;</code>. Cài xong phải khởi động lại agent đó.</p>
+    <div class="grid">${cfg.agents.map((a) => `<div class="card" data-a="${a.id}">
+      <div class="toolbar"><b>${esc(a.name)}</b>
+        ${a.detected ? (a.proxied.length ? '<span class="tag acc">đang qua proxy</span>' : '<span class="tag">có trên máy</span>') : '<span class="tag ok">không thấy</span>'}
+        ${a.skill ? '<span class="tag">có skill</span>' : ''}</div>
+      <div class="kv"><span>Cấu hình</span><code>${esc(a.file)}</code></div>
+      <div class="kv"><span>Qua proxy</span><span>${esc(a.proxied.join(', ') || '—')}</span></div>
+      <div class="kv"><span>MCP khác</span><span>${esc(a.other.join(', ') || '—')}</span></div>
+      ${a.importable.length ? `<div class="kv"><span>Chưa nhập</span><span>${esc(a.importable.join(', '))}</span></div>` : ''}
+      ${a.error ? `<p class="muted">Lỗi đọc: ${esc(a.error)}</p>` : ''}
+      <div class="toolbar" style="margin:16px 0 0">
+        <button class="primary" data-op="install">Cài proxy</button>
+        ${a.importable.length ? '<button class="ghost" data-op="import">Nhập MCP</button>' : ''}
+        <button data-op="skill">${a.skill ? 'Cập nhật skill' : 'Cài skill'}</button>
+        ${a.proxied.length ? '<button class="danger" data-op="uninstall">Gỡ proxy</button>' : ''}
+      </div></div>`).join('')}</div>`;
+  $('#main').onclick = async (e) => {
+    const op = e.target.dataset.op; const card = e.target.closest('[data-a]');
+    if (!op || !card) return;
+    const name = cfg.agents.find((a) => a.id === card.dataset.a).name;
+    const ask = { install: `Cho ${name} chạy mọi MCP đang bật qua proxy?`, uninstall: `Khôi phục lệnh gốc cho ${name}?` }[op];
+    if (ask && !confirm(ask)) return;
+    try { await api(`agents/${card.dataset.a}/${op}`, { method: 'POST' }); toast(`${name}: xong. Khởi động lại ${name} để áp dụng.`); }
+    catch (err) { toast('Lỗi: ' + err.message); }
+    render();
+  };
+}
+
+// ---------- logs ----------
+const fmtArgs = (a) => {
+  if (!a) return '';
+  const q = a.query || a.sql || a.statement;
+  return q ? `<pre class="sql">${esc(q)}</pre>` : `<pre>${esc(JSON.stringify(a, null, 2))}</pre>`;
+};
+const resultText = (r) => r?.content ? r.content.map((c) => c.text ?? JSON.stringify(c)).join('\n') : JSON.stringify(r, null, 2);
+async function logs() {
+  const dates = await api('log-dates');
+  $('#main').innerHTML = `
+    <div class="toolbar">
+      <select id="date">${dates.map((d) => `<option>${d}</option>`).join('')}</select>
+      <select id="srv"><option value="">Tất cả server</option>${Object.keys(cfg.servers).map((n) => `<option>${n}</option>`).join('')}</select>
+      <input id="q" placeholder="tìm trong query / kết quả">
+      <label><input type="checkbox" id="calls" checked> chỉ lời gọi tool</label>
+      <label><input type="checkbox" id="live" checked> tự cập nhật</label>
+    </div>
+    <div class="table-card"><table><thead><tr><th>Giờ</th><th>Server</th><th>Profile</th><th>Tool</th><th>Tham số / Query</th><th>ms</th><th>Trạng thái</th></tr></thead><tbody id="rows"></tbody></table></div>`;
+  const open = new Set();
+  const load = async () => {
+    const params = new URLSearchParams({ date: $('#date').value || '', server: $('#srv').value, q: $('#q').value });
+    let rs = await api('logs?' + params);
+    if ($('#calls').checked) rs = rs.filter((r) => r.dir === 'call');
+    $('#rows').innerHTML = rs.map((r, i) => {
+      const key = r.session + ':' + r.id + ':' + r.ts;
+      const st = r.dir === 'event' ? `<span class="tag">${esc(r.event)}</span>` : r.error || r.result?.isError ? '<span class="tag bad">lỗi</span>' : r.dir === 'req' ? '<span class="tag warn">đang chạy</span>' : '<span class="tag ok">ok</span>';
+      const head = `<tr class="row" data-k="${esc(key)}"><td>${r.ts.slice(11, 19)}</td><td>${esc(r.server)}</td><td>${esc(r.profile || '')}</td><td>${esc(r.tool || r.method || '')}</td><td>${fmtArgs(r.args)}</td><td>${r.ms ?? ''}</td><td>${st} ${r.masked ? '<span class="tag acc">đã che</span>' : ''}</td></tr>`;
+      if (!open.has(key)) return head;
+      return head + `<tr class="detail"><td colspan="7"><div class="cols">
+        <div><b>Tham số</b><pre>${esc(JSON.stringify(r.args, null, 2))}</pre></div>
+        <div><b>Gửi cho AI</b> <span class="muted">${r.masked ? '(sau khi che)' : ''}</span><pre>${esc(r.error ? JSON.stringify(r.error, null, 2) : resultText(r.result))}</pre></div>
+        <div><b>Dữ liệu gốc từ server</b><pre>${r.raw ? esc(resultText(r.raw)) : '<span class="muted">giống bên trái (không có gì bị che)</span>'}</pre></div>
+      </div></td></tr>`;
+    }).join('') || '<tr><td colspan="7" class="muted">Chưa có log. Bấm "Cài vào omp" ở tab MCP servers rồi mở session omp mới.</td></tr>';
+  };
+  $('#rows').onclick = (e) => { const tr = e.target.closest('tr.row'); if (!tr) return; const k = tr.dataset.k; open.has(k) ? open.delete(k) : open.add(k); load(); };
+  for (const id of ['date', 'srv', 'calls']) $('#' + id).onchange = load;
+  $('#q').oninput = load;
+  await load();
+  timer = setInterval(() => $('#live').checked && load(), 2000);
+}
+
+// ---------- servers ----------
+const envRows = (env) => Object.entries(env || {}).map(([k, v]) => `<div class="kv"><input value="${esc(k)}"><input value="${esc(v)}"><button class="danger" data-rm>×</button></div>`).join('');
+const readEnv = (box) => Object.fromEntries([...box.querySelectorAll('.kv')].map((r) => [...r.querySelectorAll('input')].map((i) => i.value)).filter(([k]) => k));
+function servers() {
+  const names = Object.keys(cfg.servers);
+  $('#main').innerHTML = `
+    <div class="toolbar">
+      <button id="add" class="primary">+ Thêm server</button>
+      <span class="muted">Sửa xong, vào tab Agents bấm "Cài proxy" nếu đổi bật/tắt hoặc thêm server.</span>
+    </div>
+    <div class="grid">${names.map((n) => {
+      const s = cfg.servers[n];
+      return `<div class="card" data-n="${esc(n)}">
+        <div class="toolbar"><b>${esc(n)}</b>
+          ${cfg.installed[n].length ? `<span class="tag acc">${esc(cfg.installed[n].join(' · '))}</span>` : '<span class="tag">chưa cài vào agent</span>'}
+          <label><input type="checkbox" data-f="enabled" ${s.enabled !== false ? 'checked' : ''}> bật</label>
+          <span style="flex:1"></span><button class="primary" data-save>Lưu</button><button class="danger" data-del>Xoá</button></div>
+        <div class="kv"><span>Dùng cho agent</span><span>${cfg.agents.map((a) => `<label style="margin-right:14px"><input type="checkbox" data-agent="${a.id}" ${s.agents?.includes(a.id) ? "checked" : ""}> ${esc(a.name)}</label>`).join("")}</span></div>
+        <div class="kv"><span>command</span><input data-f="command" value="${esc(s.command)}"></div>
+        <div class="kv"><span>args (JSON)</span><input data-f="args" value="${esc(JSON.stringify(s.args || []))}"></div>
+        <div class="kv"><span>cwd</span><input data-f="cwd" value="${esc(s.cwd || '')}"></div>
+        <div class="kv"><span>timeout (ms)</span><input data-f="timeout" value="${esc(s.timeout || '')}"></div>
+        <div class="muted">env (giá trị *** = giữ nguyên bí mật)</div><div data-env>${envRows(s.env)}</div><button data-addenv>+ env</button>
+      </div>`;
+    }).join('')}</div>`;
+  $('#add').onclick = async () => { const n = prompt('Tên server'); if (n) { await api('servers/' + encodeURIComponent(n), { method: 'PUT', body: { command: "node", args: [], env: {}, enabled: true, agents: [] } }); render(); } };
+  $('#main').onclick = async (e) => {
+    const card = e.target.closest('.card'); if (!card) return;
+    const n = card.dataset.n;
+    if (e.target.dataset.rm !== undefined) return e.target.parentElement.remove();
+    if (e.target.dataset.addenv !== undefined) return $('[data-env]', card).insertAdjacentHTML('beforeend', envRows({ '': '' }));
+    if (e.target.dataset.del !== undefined && confirm('Xoá ' + n + ' khỏi manager?')) { await api('servers/' + encodeURIComponent(n), { method: 'DELETE' }); return render(); }
+    if (e.target.dataset.save !== undefined) {
+      const f = (k) => $(`[data-f="${k}"]`, card);
+      let args; try { args = JSON.parse(f('args').value || '[]'); } catch { return toast('args phải là JSON array'); }
+      const body = { command: f('command').value, args, env: readEnv($('[data-env]', card)), enabled: f("enabled").checked, agents: [...card.querySelectorAll("[data-agent]:checked")].map((x) => x.dataset.agent) };
+      const old = cfg.servers[n]; if (old.codexExtra) body.codexExtra = old.codexExtra;
+      if (f('cwd').value) body.cwd = f('cwd').value;
+      if (f('timeout').value) body.timeout = Number(f('timeout').value);
+      await api('servers/' + encodeURIComponent(n), { method: 'PUT', body });
+      toast("Đã lưu. Vào tab Agents bấm \"Cài proxy\" cho agent liên quan."); render();
+    }
+  };
+}
+
+// ---------- sql profiles ----------
+const SQL_KEYS = ['MSSQL_SERVER', 'MSSQL_PORT', 'MSSQL_USER', 'MSSQL_PASSWORD', 'MSSQL_DATABASE', 'MSSQL_ENCRYPT', 'MSSQL_READ_ONLY'];
+function sql() {
+  const ps = cfg.sql.profiles;
+  $('#main').innerHTML = `
+    <div class="card">MCP SQL: <select id="sqlsrv">${Object.keys(cfg.servers).map((n) => `<option ${n === cfg.sql.server ? 'selected' : ''}>${n}</option>`).join('')}</select>
+      <p class="muted">Trong session omp, AI có thêm 2 tool: <b>mgr_list_sql_servers</b> và <b>mgr_switch_sql_server</b> (đổi riêng cho session đó).
+      Nút "Đặt mặc định" bên dưới đổi cho session mới <i>và</i> chuyển luôn mọi session đang chạy.</p>
+      <button id="addp" class="primary">+ Thêm profile</button></div>
+    <div class="grid">${Object.entries(ps).map(([n, p]) => `<div class="card" data-n="${esc(n)}">
+      <div class="toolbar"><b>${esc(n)}</b> ${n === cfg.sql.active ? '<span class="tag ok">mặc định</span>' : `<button class="ghost" data-act>Đặt mặc định</button>`}
+        <span style="flex:1"></span><button class="primary" data-save>Lưu</button><button class="danger" data-del>Xoá</button></div>
+      <div data-env>${envRows(Object.fromEntries([...SQL_KEYS.map((k) => [k, p[k] ?? '']), ...Object.entries(p)]))}</div>
+      <button data-addenv>+ biến</button></div>`).join('')}</div>`;
+  $('#sqlsrv').onchange = async (e) => { await api('sql/settings', { method: 'PUT', body: { server: e.target.value } }); render(); };
+  $('#addp').onclick = async () => { const n = prompt('Tên profile (vd: crm-prod)'); if (n) { await api('sql/profiles/' + encodeURIComponent(n), { method: 'PUT', body: { MSSQL_PORT: '1433', MSSQL_ENCRYPT: 'true', MSSQL_READ_ONLY: 'true' } }); render(); } };
+  $('#main').onclick = async (e) => {
+    const card = e.target.closest('.card[data-n]'); if (!card) return;
+    const n = encodeURIComponent(card.dataset.n);
+    if (e.target.dataset.rm !== undefined) return e.target.parentElement.remove();
+    if (e.target.dataset.addenv !== undefined) return $('[data-env]', card).insertAdjacentHTML('beforeend', envRows({ '': '' }));
+    if (e.target.dataset.act !== undefined) { await api('sql/active', { method: 'POST', body: { profile: card.dataset.n } }); toast('Đã đổi mặc định'); return render(); }
+    if (e.target.dataset.del !== undefined && confirm('Xoá profile?')) { await api('sql/profiles/' + n, { method: 'DELETE' }); return render(); }
+    if (e.target.dataset.save !== undefined) {
+      const env = Object.fromEntries(Object.entries(readEnv($('[data-env]', card))).filter(([, v]) => v !== ''));
+      await api('sql/profiles/' + n, { method: 'PUT', body: env }); toast('Đã lưu'); render();
+    }
+  };
+}
+
+// ---------- masking ----------
+function mask() {
+  const m = cfg.mask;
+  $('#main').innerHTML = `<div class="card">
+    <label><input type="checkbox" id="men" ${m.enabled ? 'checked' : ''}> Bật che dữ liệu trước khi gửi cho AI</label>
+    <p class="muted">Cột: nếu kết quả là JSON, mọi khoá có tên <i>chứa</i> một trong các từ này sẽ thành ***. Mỗi dòng một từ.</p>
+    <textarea id="mcols">${esc(m.columns.join('\n'))}</textarea>
+    <p class="muted">Mẫu regex: áp lên mọi chuỗi trong kết quả. Mỗi dòng: <code>tên | regex | thay bằng</code></p>
+    <textarea id="mpats" style="min-height:140px">${esc(m.patterns.map((p) => `${p.name} | ${p.regex} | ${p.replace}`).join('\n'))}</textarea>
+    <p><button id="msave" class="primary">Lưu</button> <span class="muted">Proxy đang chạy sẽ áp dụng sau ~1 giây.</span></p></div>`;
+  $('#msave').onclick = async () => {
+    const patterns = $('#mpats').value.split('\n').filter((l) => l.trim()).map((l) => { const [name, regex, replace] = l.split(' | '); return { name: name.trim(), regex, replace: replace ?? '***' }; });
+    try { await api('mask', { method: 'PUT', body: { enabled: $('#men').checked, columns: $('#mcols').value.split('\n').map((s) => s.trim()).filter(Boolean), patterns } }); toast('Đã lưu'); render(); }
+    catch (e) { toast('Lỗi: ' + e.message); }
+  };
+}
+render();
+</script>
+</body>
+</html>
