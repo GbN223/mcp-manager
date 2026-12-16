@@ -49,32 +49,52 @@
   .toolbar input#q { border-radius:var(--pill); padding:10px 20px; min-width:280px; font-family:var(--text); }
   .toolbar select { border-radius:var(--pill); padding:9px 16px; font-family:var(--text); }
   textarea { width:100%; min-height:110px; }
-  label { font-size:14px; letter-spacing:-0.224px; color:var(--ink-80); }
-  input[type=checkbox] { accent-color:var(--primary); }
+  label { font-size:14px; letter-spacing:-0.224px; color:var(--ink-80); white-space:nowrap; }
+  input[type=checkbox] { accent-color:var(--primary); vertical-align:-2px; margin:0 6px 0 0; }
+  .checks { display:flex; flex-wrap:wrap; gap:6px 16px; }
 
   /* store-utility-card */
   .card { background:var(--canvas); border:1px solid var(--hairline); border-radius:var(--r-lg); padding:24px; margin-bottom:24px; }
   .card > .toolbar b { font:600 21px/1.19 var(--display); letter-spacing:0.231px; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(440px,1fr)); gap:24px; }
-  .kv { display:grid; grid-template-columns:180px 1fr 36px; gap:8px; margin:6px 0; align-items:center; }
-  .kv > span { font-size:14px; color:var(--ink-48); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(440px,100%),1fr)); gap:24px; align-items:start; }
+  .grid > .card { margin-bottom:0; min-width:0; }
+  .kv { display:grid; grid-template-columns:150px minmax(0,1fr) 28px; gap:8px; margin:6px 0; align-items:center; }
+  .kv > * { min-width:0; }
+  .kv > input { width:100%; }
+  .kv > code, .kv > span:not(:first-child) { overflow-wrap:anywhere; }
+  .kv > span { font-size:14px; } .kv > span:first-child { color:var(--ink-48); }
+  .env-row { grid-template-columns:minmax(0,2fr) minmax(0,3fr) 28px; }
   .muted { color:var(--ink-48); font-size:14px; letter-spacing:-0.224px; }
   .toolbar { display:flex; gap:12px; align-items:center; margin-bottom:24px; flex-wrap:wrap; }
 
   /* log table inside a white card */
   .table-card { background:var(--canvas); border:1px solid var(--hairline); border-radius:var(--r-lg); overflow:hidden; }
   table { width:100%; border-collapse:collapse; font-size:14px; letter-spacing:-0.224px; }
-  th, td { text-align:left; padding:14px 16px; border-bottom:1px solid var(--divider-soft); vertical-align:top; }
-  th { font-weight:600; color:var(--ink-48); font-size:12px; letter-spacing:-0.12px; text-transform:uppercase; background:var(--pearl); }
-  tr.row { cursor:pointer; } tr.row:hover { background:var(--pearl); }
+  table.log { table-layout:fixed; }
+  th, td { text-align:left; padding:14px 16px; border-bottom:1px solid var(--divider-soft); vertical-align:top; overflow-wrap:anywhere; }
+  th { font-weight:600; color:var(--ink-48); font-size:12px; letter-spacing:-0.12px; text-transform:uppercase; background:var(--pearl); white-space:nowrap; }
+  tr.row { cursor:pointer; } tr.row:hover { background:var(--pearl); } tr.row.open { background:var(--pearl); }
+  tr.row td:first-child::before { content:"›"; display:inline-block; width:14px; color:var(--ink-48); transition:transform .15s; }
+  tr.row.open td:first-child::before { transform:rotate(90deg); }
+  tr.row pre { margin:0; max-height:96px; overflow:hidden; }
+  .st { display:flex; flex-wrap:wrap; gap:4px; }
+  .tag { white-space:nowrap; }
   /* detail row: dark tile (light/dark alternation is the divider) */
   tr.detail td { background:var(--tile-1); color:#fff; padding:24px; }
   tr.detail b { font:600 14px/1.29 var(--text); }
   tr.detail .muted { color:var(--body-muted); }
   tr.detail pre { background:var(--tile-3); color:#f5f5f7; }
-  pre { margin:6px 0 0; white-space:pre-wrap; word-break:break-word; font:12px/1.5 var(--mono); letter-spacing:0; max-height:420px; overflow:auto; background:var(--parchment); padding:10px 12px; border-radius:var(--r-sm); }
+  pre { margin:8px 0 0; white-space:pre-wrap; word-break:break-word; font:12px/1.5 var(--mono); letter-spacing:0; max-height:420px; overflow:auto; background:var(--parchment); padding:10px 12px; border-radius:var(--r-sm); }
   .sql { color:var(--primary); }
-  .cols { display:grid; grid-template-columns:1fr 1fr 1fr; gap:24px; }
+  .cols { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:24px; margin-top:20px; }
+  .cols > div { min-width:0; }
+  /* result grid inside the dark detail tile */
+  .datawrap { margin-top:8px; max-height:460px; overflow:auto; background:var(--tile-3); border-radius:var(--r-sm); }
+  table.data { width:max-content; min-width:100%; font:12px/1.4 var(--mono); letter-spacing:0; }
+  table.data th, table.data td { padding:6px 10px; border-bottom:1px solid #3a3a3c; white-space:nowrap; max-width:360px; overflow:hidden; text-overflow:ellipsis; overflow-wrap:normal; }
+  table.data th { position:sticky; top:0; background:#333336; color:#f5f5f7; text-transform:none; font:600 12px/1.4 var(--mono); }
+  table.data td.m { color:var(--primary-on-dark); }
+  .rowsnote { font-size:12px; color:var(--body-muted); margin-top:6px; }
   /* status chips: no second accent; state via fill weight */
   .tag { display:inline-block; padding:3px 10px; border-radius:var(--pill); font:400 12px/1.3 var(--text); letter-spacing:-0.12px; border:1px solid var(--hairline); color:var(--ink-80); background:var(--canvas); }
   .tag.ok { color:var(--ink-48); }
@@ -83,7 +103,7 @@
   .tag.acc { background:var(--primary); border-color:var(--primary); color:#fff; }
   code { font:13px var(--mono); }
   #toast { position:fixed; left:50%; bottom:24px; transform:translateX(-50%); background:rgba(245,245,247,.85); backdrop-filter:saturate(180%) blur(20px); border:1px solid var(--hairline-a); padding:12px 24px; border-radius:var(--pill); font-size:14px; display:none; }
-  @media (max-width:833px) { .cols { grid-template-columns:1fr; } .grid { grid-template-columns:1fr; } .hero h1 { font-size:34px; } .kv { grid-template-columns:1fr; } }
+  @media (max-width:833px) { .cols { grid-template-columns:1fr; } .hero h1 { font-size:34px; } .kv { grid-template-columns:1fr; } .kv.env-row { grid-template-columns:minmax(0,1fr) minmax(0,1fr) 28px; } }
 </style>
 </head>
 <body>
@@ -155,9 +175,34 @@ function agents() {
 const fmtArgs = (a) => {
   if (!a) return '';
   const q = a.query || a.sql || a.statement;
-  return q ? `<pre class="sql">${esc(q)}</pre>` : `<pre>${esc(JSON.stringify(a, null, 2))}</pre>`;
+  return q ? `<pre class="sql">${esc(q)}</pre>` : `<pre>${esc(JSON.stringify(a))}</pre>`;
 };
 const resultText = (r) => r?.content ? r.content.map((c) => c.text ?? JSON.stringify(c)).join('\n') : JSON.stringify(r, null, 2);
+// Turn a tool result into a grid when it is a markdown table or JSON rows; otherwise show text.
+function toRows(text) {
+  const lines = text.split('\n');
+  const i = lines.findIndex((l, k) => /^\s*\|.*\|\s*$/.test(l) && /^\s*\|[\s:|-]+\|\s*$/.test(lines[k + 1] || ''));
+  if (i >= 0) {
+    const cells = (l) => l.trim().slice(1, -1).split('|').map((c) => c.trim());
+    const body = [];
+    for (let k = i + 2; k < lines.length && /^\s*\|/.test(lines[k]); k++) body.push(cells(lines[k]));
+    return { cols: cells(lines[i]), rows: body, note: lines.slice(i + 2 + body.length).join('\n').trim() };
+  }
+  let j; try { j = JSON.parse(text); } catch { return null; }
+  const arr = Array.isArray(j) ? j : j && (j.rows || j.recordset || j.data || j.results);
+  if (!Array.isArray(arr) || !arr.length || typeof arr[0] !== 'object' || arr[0] === null) return null;
+  const cols = [...new Set(arr.flatMap((o) => Object.keys(o)))];
+  const cell = (v) => v == null ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
+  const rest = Array.isArray(j) ? {} : Object.fromEntries(Object.entries(j).filter(([, v]) => v !== arr));
+  return { cols, rows: arr.map((o) => cols.map((c) => cell(o[c]))), note: Object.keys(rest).length ? JSON.stringify(rest) : '' };
+}
+function showResult(text) {
+  const t = toRows(text);
+  if (!t) return `<pre>${esc(text)}</pre>`;
+  return `<div class="datawrap"><table class="data"><thead><tr>${t.cols.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>${
+    t.rows.map((r) => `<tr>${r.map((v) => `<td class="${v.includes('***') ? 'm' : ''}" title="${esc(v)}">${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
+    <div class="rowsnote">${t.rows.length} dòng · ${t.cols.length} cột${t.note ? ' · ' + esc(t.note) : ''}</div>`;
+}
 async function logs() {
   const dates = await api('log-dates');
   $('#main').innerHTML = `
@@ -168,23 +213,29 @@ async function logs() {
       <label><input type="checkbox" id="calls" checked> chỉ lời gọi tool</label>
       <label><input type="checkbox" id="live" checked> tự cập nhật</label>
     </div>
-    <div class="table-card"><table><thead><tr><th>Giờ</th><th>Server</th><th>Profile</th><th>Tool</th><th>Tham số / Query</th><th>ms</th><th>Trạng thái</th></tr></thead><tbody id="rows"></tbody></table></div>`;
+    <div class="table-card"><table class="log"><colgroup><col style="width:104px"><col style="width:120px"><col style="width:140px"><col style="width:170px"><col><col style="width:72px"><col style="width:132px"></colgroup>
+      <thead><tr><th>Giờ</th><th>Server</th><th>Profile</th><th>Tool</th><th>Tham số / Query</th><th>ms</th><th>Trạng thái</th></tr></thead><tbody id="rows"></tbody></table></div>`;
+  let last = '';
   const open = new Set();
   const load = async () => {
     const params = new URLSearchParams({ date: $('#date').value || '', server: $('#srv').value, q: $('#q').value });
     let rs = await api('logs?' + params);
     if ($('#calls').checked) rs = rs.filter((r) => r.dir === 'call');
-    $('#rows').innerHTML = rs.map((r, i) => {
+    const html = rs.map((r) => {
       const key = r.session + ':' + r.id + ':' + r.ts;
       const st = r.dir === 'event' ? `<span class="tag">${esc(r.event)}</span>` : r.error || r.result?.isError ? '<span class="tag bad">lỗi</span>' : r.dir === 'req' ? '<span class="tag warn">đang chạy</span>' : '<span class="tag ok">ok</span>';
-      const head = `<tr class="row" data-k="${esc(key)}"><td>${r.ts.slice(11, 19)}</td><td>${esc(r.server)}</td><td>${esc(r.profile || '')}</td><td>${esc(r.tool || r.method || '')}</td><td>${fmtArgs(r.args)}</td><td>${r.ms ?? ''}</td><td>${st} ${r.masked ? '<span class="tag acc">đã che</span>' : ''}</td></tr>`;
+      const head = `<tr class="row${open.has(key) ? ' open' : ''}" data-k="${esc(key)}"><td>${r.ts.slice(11, 19)}</td><td>${esc(r.server)}</td><td>${esc(r.profile || '—')}</td><td>${esc(r.tool || r.method || '')}</td><td>${fmtArgs(r.args)}</td><td>${r.ms ?? ''}</td><td><div class="st">${st}${r.masked ? '<span class="tag acc">đã che</span>' : ''}</div></td></tr>`;
       if (!open.has(key)) return head;
-      return head + `<tr class="detail"><td colspan="7"><div class="cols">
-        <div><b>Tham số</b><pre>${esc(JSON.stringify(r.args, null, 2))}</pre></div>
-        <div><b>Gửi cho AI</b> <span class="muted">${r.masked ? '(sau khi che)' : ''}</span><pre>${esc(r.error ? JSON.stringify(r.error, null, 2) : resultText(r.result))}</pre></div>
-        <div><b>Dữ liệu gốc từ server</b><pre>${r.raw ? esc(resultText(r.raw)) : '<span class="muted">giống bên trái (không có gì bị che)</span>'}</pre></div>
-      </div></td></tr>`;
-    }).join('') || '<tr><td colspan="7" class="muted">Chưa có log. Bấm "Cài vào omp" ở tab MCP servers rồi mở session omp mới.</td></tr>';
+      const sent = r.error ? `<pre>${esc(JSON.stringify(r.error, null, 2))}</pre>` : showResult(resultText(r.result));
+      return head + `<tr class="detail"><td colspan="7">
+        <b>Tham số</b><pre>${esc(JSON.stringify(r.args, null, 2))}</pre>
+        <div class="cols">
+          <div><b>Gửi cho AI</b> <span class="muted">${r.masked ? '(sau khi che, ô xanh = đã che)' : ''}</span>${sent}</div>
+          <div><b>Dữ liệu gốc từ server</b>${r.raw ? showResult(resultText(r.raw)) : '<p class="muted">Giống bên trái (không có gì bị che).</p>'}</div>
+        </div></td></tr>`;
+    }).join('') || '<tr><td colspan="7" class="muted">Chưa có log. Vào tab Agents bấm "Cài proxy" rồi mở session mới của agent.</td></tr>';
+    if (html === last) return; // keep scroll position / text selection when nothing changed
+    last = html; $('#rows').innerHTML = html;
   };
   $('#rows').onclick = (e) => { const tr = e.target.closest('tr.row'); if (!tr) return; const k = tr.dataset.k; open.has(k) ? open.delete(k) : open.add(k); load(); };
   for (const id of ['date', 'srv', 'calls']) $('#' + id).onchange = load;
@@ -194,8 +245,8 @@ async function logs() {
 }
 
 // ---------- servers ----------
-const envRows = (env) => Object.entries(env || {}).map(([k, v]) => `<div class="kv"><input value="${esc(k)}"><input value="${esc(v)}"><button class="danger" data-rm>×</button></div>`).join('');
-const readEnv = (box) => Object.fromEntries([...box.querySelectorAll('.kv')].map((r) => [...r.querySelectorAll('input')].map((i) => i.value)).filter(([k]) => k));
+const envRows = (env) => Object.entries(env || {}).map(([k, v]) => `<div class="kv env-row"><input value="${esc(k)}" placeholder="TÊN"><input value="${esc(v)}" placeholder="giá trị"><button class="danger" data-rm title="Xoá">×</button></div>`).join('');
+const readEnv = (box) => Object.fromEntries([...box.querySelectorAll('.env-row')].map((r) => [...r.querySelectorAll('input')].map((i) => i.value.trim())).filter(([k]) => k));
 function servers() {
   const names = Object.keys(cfg.servers);
   $('#main').innerHTML = `
@@ -210,12 +261,12 @@ function servers() {
           ${cfg.installed[n].length ? `<span class="tag acc">${esc(cfg.installed[n].join(' · '))}</span>` : '<span class="tag">chưa cài vào agent</span>'}
           <label><input type="checkbox" data-f="enabled" ${s.enabled !== false ? 'checked' : ''}> bật</label>
           <span style="flex:1"></span><button class="primary" data-save>Lưu</button><button class="danger" data-del>Xoá</button></div>
-        <div class="kv"><span>Dùng cho agent</span><span>${cfg.agents.map((a) => `<label style="margin-right:14px"><input type="checkbox" data-agent="${a.id}" ${s.agents?.includes(a.id) ? "checked" : ""}> ${esc(a.name)}</label>`).join("")}</span></div>
+        <div class="kv"><span>Dùng cho agent</span><div class="checks">${cfg.agents.map((a) => `<label><input type="checkbox" data-agent="${a.id}" ${s.agents?.includes(a.id) ? "checked" : ""}>${esc(a.name)}</label>`).join("")}</div></div>
         <div class="kv"><span>command</span><input data-f="command" value="${esc(s.command)}"></div>
         <div class="kv"><span>args (JSON)</span><input data-f="args" value="${esc(JSON.stringify(s.args || []))}"></div>
         <div class="kv"><span>cwd</span><input data-f="cwd" value="${esc(s.cwd || '')}"></div>
         <div class="kv"><span>timeout (ms)</span><input data-f="timeout" value="${esc(s.timeout || '')}"></div>
-        <div class="muted">env (giá trị *** = giữ nguyên bí mật)</div><div data-env>${envRows(s.env)}</div><button data-addenv>+ env</button>
+        <div class="muted" style="margin-top:16px">env (giá trị *** = giữ nguyên bí mật)</div><div data-env>${envRows(s.env)}</div><button data-addenv>+ env</button>
       </div>`;
     }).join('')}</div>`;
   $('#add').onclick = async () => { const n = prompt('Tên server'); if (n) { await api('servers/' + encodeURIComponent(n), { method: 'PUT', body: { command: "node", args: [], env: {}, enabled: true, agents: [] } }); render(); } };
