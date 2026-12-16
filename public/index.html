@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="vi">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <title>MCP Manager</title>
@@ -124,18 +124,18 @@ const api = async (path, opt = {}) => {
 const toast = (t) => { const e = $('#toast'); e.textContent = t; e.style.display = 'block'; setTimeout(() => (e.style.display = 'none'), 2500); };
 let cfg, tab = 'logs', timer;
 
-const TABS = { logs: "Nhật ký gọi", agents: "Agents", servers: "MCP servers", sql: "SQL profiles", mask: "Che dữ liệu" };
+const TABS = { logs: "Call log", agents: "Agents", servers: "MCP servers", sql: "SQL profiles", mask: "Data masking" };
 const HERO = {
-  logs: ["Nhật ký gọi.", "Mọi query MCP chạy và dữ liệu trả về — trước khi tới AI."],
-  agents: ["Agents.", "Một bộ MCP, dùng chung cho omp, Claude Code, Codex và Antigravity."],
-  servers: ["MCP servers.", "Thêm, sửa, bật tắt. Áp dụng cho mọi agent đã cài."],
-  sql: ["SQL profiles.", "Nhiều server, đổi ngay trong session."],
-  mask: ["Che dữ liệu.", "Thông tin nhạy cảm được che trước khi rời máy."],
+  logs: ["Call log.", "Every MCP query and the data it returned — before it reaches the AI."],
+  agents: ["Agents.", "One MCP setup, shared by omp, Claude Code, Codex and Antigravity."],
+  servers: ["MCP servers.", "Add, edit, enable or disable. Applies to every installed agent."],
+  sql: ["SQL profiles.", "Multiple servers, switchable mid-session."],
+  mask: ["Data masking.", "Sensitive values are masked before they leave this machine."],
 };
 function nav() {
   $('#nav').innerHTML = Object.entries(TABS).map(([k, v]) => `<button data-t="${k}" class="${k === tab ? 'on' : ''}">${v}</button>`).join(' ');
   $('#nav').onclick = (e) => { if (e.target.dataset.t) { tab = e.target.dataset.t; render(); } };
-  $('#sqlActive').textContent = cfg.sql.active ? `SQL mặc định: ${cfg.sql.active}` : '';
+  $('#sqlActive').textContent = cfg.sql.active ? `Default SQL: ${cfg.sql.active}` : '';
   $("#tabTitle").textContent = "MCP"; $("#heroTitle").textContent = HERO[tab][0]; $("#heroSub").textContent = HERO[tab][1];
 }
 async function reload() { cfg = await api('config'); }
@@ -143,30 +143,30 @@ async function render() { clearInterval(timer); await reload(); nav(); ({ logs, 
 
 // ---------- agents ----------
 function agents() {
-  $('#main').innerHTML = `<p class="muted">Dữ liệu (config, log): ${esc(cfg.dataDir)} · mỗi lần ghi file cấu hình agent đều tạo bản <code>.bak-&lt;thời gian&gt;</code>. Cài xong phải khởi động lại agent đó.</p>
+  $('#main').innerHTML = `<p class="muted">Data (config, logs): ${esc(cfg.dataDir)} · every write to an agent config leaves a <code>.bak-&lt;timestamp&gt;</code> copy. Restart the agent after installing.</p>
     <div class="grid">${cfg.agents.map((a) => `<div class="card" data-a="${a.id}">
       <div class="toolbar"><b>${esc(a.name)}</b>
-        ${a.detected ? (a.proxied.length ? '<span class="tag acc">đang qua proxy</span>' : '<span class="tag">có trên máy</span>') : '<span class="tag ok">không thấy</span>'}
-        ${a.skill ? '<span class="tag">có skill</span>' : ''}</div>
-      <div class="kv"><span>Cấu hình</span><code>${esc(a.file)}</code></div>
-      <div class="kv"><span>Qua proxy</span><span>${esc(a.proxied.join(', ') || '—')}</span></div>
-      <div class="kv"><span>MCP khác</span><span>${esc(a.other.join(', ') || '—')}</span></div>
-      ${a.importable.length ? `<div class="kv"><span>Chưa nhập</span><span>${esc(a.importable.join(', '))}</span></div>` : ''}
-      ${a.error ? `<p class="muted">Lỗi đọc: ${esc(a.error)}</p>` : ''}
+        ${a.detected ? (a.proxied.length ? '<span class="tag acc">proxied</span>' : '<span class="tag">detected</span>') : '<span class="tag ok">not found</span>'}
+        ${a.skill ? '<span class="tag">skill installed</span>' : ''}</div>
+      <div class="kv"><span>Config</span><code>${esc(a.file)}</code></div>
+      <div class="kv"><span>Proxied</span><span>${esc(a.proxied.join(', ') || '—')}</span></div>
+      <div class="kv"><span>Other MCPs</span><span>${esc(a.other.join(', ') || '—')}</span></div>
+      ${a.importable.length ? `<div class="kv"><span>Not imported</span><span>${esc(a.importable.join(', '))}</span></div>` : ''}
+      ${a.error ? `<p class="muted">Read error: ${esc(a.error)}</p>` : ''}
       <div class="toolbar" style="margin:16px 0 0">
-        <button class="primary" data-op="install">Cài proxy</button>
-        ${a.importable.length ? '<button class="ghost" data-op="import">Nhập MCP</button>' : ''}
-        <button data-op="skill">${a.skill ? 'Cập nhật skill' : 'Cài skill'}</button>
-        ${a.proxied.length ? '<button class="danger" data-op="uninstall">Gỡ proxy</button>' : ''}
+        <button class="primary" data-op="install">Install proxy</button>
+        ${a.importable.length ? '<button class="ghost" data-op="import">Import MCPs</button>' : ''}
+        <button data-op="skill">${a.skill ? 'Update skill' : 'Install skill'}</button>
+        ${a.proxied.length ? '<button class="danger" data-op="uninstall">Remove proxy</button>' : ''}
       </div></div>`).join('')}</div>`;
   $('#main').onclick = async (e) => {
     const op = e.target.dataset.op; const card = e.target.closest('[data-a]');
     if (!op || !card) return;
     const name = cfg.agents.find((a) => a.id === card.dataset.a).name;
-    const ask = { install: `Cho ${name} chạy mọi MCP đang bật qua proxy?`, uninstall: `Khôi phục lệnh gốc cho ${name}?` }[op];
+    const ask = { install: `Route every enabled MCP of ${name} through the proxy?`, uninstall: `Restore the original commands for ${name}?` }[op];
     if (ask && !confirm(ask)) return;
-    try { await api(`agents/${card.dataset.a}/${op}`, { method: 'POST' }); toast(`${name}: xong. Khởi động lại ${name} để áp dụng.`); }
-    catch (err) { toast('Lỗi: ' + err.message); }
+    try { await api(`agents/${card.dataset.a}/${op}`, { method: 'POST' }); toast(`${name}: done. Restart ${name} to apply.`); }
+    catch (err) { toast('Error: ' + err.message); }
     render();
   };
 }
@@ -201,20 +201,20 @@ function showResult(text) {
   if (!t) return `<pre>${esc(text)}</pre>`;
   return `<div class="datawrap"><table class="data"><thead><tr>${t.cols.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>${
     t.rows.map((r) => `<tr>${r.map((v) => `<td class="${v.includes('***') ? 'm' : ''}" title="${esc(v)}">${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
-    <div class="rowsnote">${t.rows.length} dòng · ${t.cols.length} cột${t.note ? ' · ' + esc(t.note) : ''}</div>`;
+    <div class="rowsnote">${t.rows.length} rows · ${t.cols.length} columns${t.note ? ' · ' + esc(t.note) : ''}</div>`;
 }
 async function logs() {
   const dates = await api('log-dates');
   $('#main').innerHTML = `
     <div class="toolbar">
       <select id="date">${dates.map((d) => `<option>${d}</option>`).join('')}</select>
-      <select id="srv"><option value="">Tất cả server</option>${Object.keys(cfg.servers).map((n) => `<option>${n}</option>`).join('')}</select>
-      <input id="q" placeholder="tìm trong query / kết quả">
-      <label><input type="checkbox" id="calls" checked> chỉ lời gọi tool</label>
-      <label><input type="checkbox" id="live" checked> tự cập nhật</label>
+      <select id="srv"><option value="">All servers</option>${Object.keys(cfg.servers).map((n) => `<option>${n}</option>`).join('')}</select>
+      <input id="q" placeholder="search queries / results">
+      <label><input type="checkbox" id="calls" checked> tool calls only</label>
+      <label><input type="checkbox" id="live" checked> auto-refresh</label>
     </div>
-    <div class="table-card"><table class="log"><colgroup><col style="width:104px"><col style="width:120px"><col style="width:140px"><col style="width:170px"><col><col style="width:72px"><col style="width:132px"></colgroup>
-      <thead><tr><th>Giờ</th><th>Server</th><th>Profile</th><th>Tool</th><th>Tham số / Query</th><th>ms</th><th>Trạng thái</th></tr></thead><tbody id="rows"></tbody></table></div>`;
+    <div class="table-card"><table class="log"><colgroup><col style="width:104px"><col style="width:120px"><col style="width:140px"><col style="width:170px"><col><col style="width:72px"><col style="width:170px"></colgroup>
+      <thead><tr><th>Time</th><th>Server</th><th>Profile</th><th>Tool</th><th>Arguments / Query</th><th>ms</th><th>Status</th></tr></thead><tbody id="rows"></tbody></table></div>`;
   let last = '';
   const open = new Set();
   const load = async () => {
@@ -223,17 +223,17 @@ async function logs() {
     if ($('#calls').checked) rs = rs.filter((r) => r.dir === 'call');
     const html = rs.map((r) => {
       const key = r.session + ':' + r.id + ':' + r.ts;
-      const st = r.dir === 'event' ? `<span class="tag">${esc(r.event)}</span>` : r.error || r.result?.isError ? '<span class="tag bad">lỗi</span>' : r.dir === 'req' ? '<span class="tag warn">đang chạy</span>' : '<span class="tag ok">ok</span>';
-      const head = `<tr class="row${open.has(key) ? ' open' : ''}" data-k="${esc(key)}"><td>${r.ts.slice(11, 19)}</td><td>${esc(r.server)}</td><td>${esc(r.profile || '—')}</td><td>${esc(r.tool || r.method || '')}</td><td>${fmtArgs(r.args)}</td><td>${r.ms ?? ''}</td><td><div class="st">${st}${r.masked ? '<span class="tag acc">đã che</span>' : ''}</div></td></tr>`;
+      const st = r.dir === 'event' ? `<span class="tag">${esc(r.event)}</span>` : r.error || r.result?.isError ? '<span class="tag bad">error</span>' : r.dir === 'req' ? '<span class="tag warn">running</span>' : '<span class="tag ok">ok</span>';
+      const head = `<tr class="row${open.has(key) ? ' open' : ''}" data-k="${esc(key)}"><td>${r.ts.slice(11, 19)}</td><td>${esc(r.server)}</td><td>${esc(r.profile || '—')}</td><td>${esc(r.tool || r.method || '')}</td><td>${fmtArgs(r.args)}</td><td>${r.ms ?? ''}</td><td><div class="st">${st}${r.masked ? '<span class="tag acc">masked</span>' : ''}</div></td></tr>`;
       if (!open.has(key)) return head;
       const sent = r.error ? `<pre>${esc(JSON.stringify(r.error, null, 2))}</pre>` : showResult(resultText(r.result));
       return head + `<tr class="detail"><td colspan="7">
-        <b>Tham số</b><pre>${esc(JSON.stringify(r.args, null, 2))}</pre>
+        <b>Arguments</b><pre>${esc(JSON.stringify(r.args, null, 2))}</pre>
         <div class="cols">
-          <div><b>Gửi cho AI</b> <span class="muted">${r.masked ? '(sau khi che, ô xanh = đã che)' : ''}</span>${sent}</div>
-          <div><b>Dữ liệu gốc từ server</b>${r.raw ? showResult(resultText(r.raw)) : '<p class="muted">Giống bên trái (không có gì bị che).</p>'}</div>
+          <div><b>Sent to AI</b> <span class="muted">${r.masked ? '(after masking, blue cells = masked)' : ''}</span>${sent}</div>
+          <div><b>Raw data from server</b>${r.raw ? showResult(resultText(r.raw)) : '<p class="muted">Same as left (nothing masked).</p>'}</div>
         </div></td></tr>`;
-    }).join('') || '<tr><td colspan="7" class="muted">Chưa có log. Vào tab Agents bấm "Cài proxy" rồi mở session mới của agent.</td></tr>';
+    }).join('') || '<tr><td colspan="7" class="muted">No logs yet. In the Agents tab click "Install proxy", then start a new agent session.</td></tr>';
     if (html === last) return; // keep scroll position / text selection when nothing changed
     last = html; $('#rows').innerHTML = html;
   };
@@ -245,46 +245,46 @@ async function logs() {
 }
 
 // ---------- servers ----------
-const envRows = (env) => Object.entries(env || {}).map(([k, v]) => `<div class="kv env-row"><input value="${esc(k)}" placeholder="TÊN"><input value="${esc(v)}" placeholder="giá trị"><button class="danger" data-rm title="Xoá">×</button></div>`).join('');
+const envRows = (env) => Object.entries(env || {}).map(([k, v]) => `<div class="kv env-row"><input value="${esc(k)}" placeholder="NAME"><input value="${esc(v)}" placeholder="value"><button class="danger" data-rm title="Remove">×</button></div>`).join('');
 const readEnv = (box) => Object.fromEntries([...box.querySelectorAll('.env-row')].map((r) => [...r.querySelectorAll('input')].map((i) => i.value.trim())).filter(([k]) => k));
 function servers() {
   const names = Object.keys(cfg.servers);
   $('#main').innerHTML = `
     <div class="toolbar">
-      <button id="add" class="primary">+ Thêm server</button>
-      <span class="muted">Sửa xong, vào tab Agents bấm "Cài proxy" nếu đổi bật/tắt hoặc thêm server.</span>
+      <button id="add" class="primary">+ Add server</button>
+      <span class="muted">After enabling/disabling or adding a server, click "Install proxy" in the Agents tab.</span>
     </div>
     <div class="grid">${names.map((n) => {
       const s = cfg.servers[n];
       return `<div class="card" data-n="${esc(n)}">
         <div class="toolbar"><b>${esc(n)}</b>
-          ${cfg.installed[n].length ? `<span class="tag acc">${esc(cfg.installed[n].join(' · '))}</span>` : '<span class="tag">chưa cài vào agent</span>'}
-          <label><input type="checkbox" data-f="enabled" ${s.enabled !== false ? 'checked' : ''}> bật</label>
-          <span style="flex:1"></span><button class="primary" data-save>Lưu</button><button class="danger" data-del>Xoá</button></div>
-        <div class="kv"><span>Dùng cho agent</span><div class="checks">${cfg.agents.map((a) => `<label><input type="checkbox" data-agent="${a.id}" ${s.agents?.includes(a.id) ? "checked" : ""}>${esc(a.name)}</label>`).join("")}</div></div>
+          ${cfg.installed[n].length ? `<span class="tag acc">${esc(cfg.installed[n].join(' · '))}</span>` : '<span class="tag">not installed</span>'}
+          <label><input type="checkbox" data-f="enabled" ${s.enabled !== false ? 'checked' : ''}> enabled</label>
+          <span style="flex:1"></span><button class="primary" data-save>Save</button><button class="danger" data-del>Delete</button></div>
+        <div class="kv"><span>Agents</span><div class="checks">${cfg.agents.map((a) => `<label><input type="checkbox" data-agent="${a.id}" ${s.agents?.includes(a.id) ? "checked" : ""}>${esc(a.name)}</label>`).join("")}</div></div>
         <div class="kv"><span>command</span><input data-f="command" value="${esc(s.command)}"></div>
         <div class="kv"><span>args (JSON)</span><input data-f="args" value="${esc(JSON.stringify(s.args || []))}"></div>
         <div class="kv"><span>cwd</span><input data-f="cwd" value="${esc(s.cwd || '')}"></div>
         <div class="kv"><span>timeout (ms)</span><input data-f="timeout" value="${esc(s.timeout || '')}"></div>
-        <div class="muted" style="margin-top:16px">env (giá trị *** = giữ nguyên bí mật)</div><div data-env>${envRows(s.env)}</div><button data-addenv>+ env</button>
+        <div class="muted" style="margin-top:16px">env (value *** = keep stored secret)</div><div data-env>${envRows(s.env)}</div><button data-addenv>+ env</button>
       </div>`;
     }).join('')}</div>`;
-  $('#add').onclick = async () => { const n = prompt('Tên server'); if (n) { await api('servers/' + encodeURIComponent(n), { method: 'PUT', body: { command: "node", args: [], env: {}, enabled: true, agents: [] } }); render(); } };
+  $('#add').onclick = async () => { const n = prompt('Server name'); if (n) { await api('servers/' + encodeURIComponent(n), { method: 'PUT', body: { command: "node", args: [], env: {}, enabled: true, agents: [] } }); render(); } };
   $('#main').onclick = async (e) => {
     const card = e.target.closest('.card'); if (!card) return;
     const n = card.dataset.n;
     if (e.target.dataset.rm !== undefined) return e.target.parentElement.remove();
     if (e.target.dataset.addenv !== undefined) return $('[data-env]', card).insertAdjacentHTML('beforeend', envRows({ '': '' }));
-    if (e.target.dataset.del !== undefined && confirm('Xoá ' + n + ' khỏi manager?')) { await api('servers/' + encodeURIComponent(n), { method: 'DELETE' }); return render(); }
+    if (e.target.dataset.del !== undefined && confirm('Remove ' + n + ' from the manager?')) { await api('servers/' + encodeURIComponent(n), { method: 'DELETE' }); return render(); }
     if (e.target.dataset.save !== undefined) {
       const f = (k) => $(`[data-f="${k}"]`, card);
-      let args; try { args = JSON.parse(f('args').value || '[]'); } catch { return toast('args phải là JSON array'); }
+      let args; try { args = JSON.parse(f('args').value || '[]'); } catch { return toast('args must be a JSON array'); }
       const body = { command: f('command').value, args, env: readEnv($('[data-env]', card)), enabled: f("enabled").checked, agents: [...card.querySelectorAll("[data-agent]:checked")].map((x) => x.dataset.agent) };
       const old = cfg.servers[n]; if (old.codexExtra) body.codexExtra = old.codexExtra;
       if (f('cwd').value) body.cwd = f('cwd').value;
       if (f('timeout').value) body.timeout = Number(f('timeout').value);
       await api('servers/' + encodeURIComponent(n), { method: 'PUT', body });
-      toast("Đã lưu. Vào tab Agents bấm \"Cài proxy\" cho agent liên quan."); render();
+      toast("Saved. Click \"Install proxy\" in the Agents tab for the affected agents."); render();
     }
   };
 }
@@ -295,26 +295,26 @@ function sql() {
   const ps = cfg.sql.profiles;
   $('#main').innerHTML = `
     <div class="card">MCP SQL: <select id="sqlsrv">${Object.keys(cfg.servers).map((n) => `<option ${n === cfg.sql.server ? 'selected' : ''}>${n}</option>`).join('')}</select>
-      <p class="muted">Trong session omp, AI có thêm 2 tool: <b>mgr_list_sql_servers</b> và <b>mgr_switch_sql_server</b> (đổi riêng cho session đó).
-      Nút "Đặt mặc định" bên dưới đổi cho session mới <i>và</i> chuyển luôn mọi session đang chạy.</p>
-      <button id="addp" class="primary">+ Thêm profile</button></div>
+      <p class="muted">Each agent session gets 2 extra tools: <b>mgr_list_sql_servers</b> and <b>mgr_switch_sql_server</b> (switches that session only).
+      "Set default" below applies to new sessions <i>and</i> switches every running session.</p>
+      <button id="addp" class="primary">+ Add profile</button></div>
     <div class="grid">${Object.entries(ps).map(([n, p]) => `<div class="card" data-n="${esc(n)}">
-      <div class="toolbar"><b>${esc(n)}</b> ${n === cfg.sql.active ? '<span class="tag ok">mặc định</span>' : `<button class="ghost" data-act>Đặt mặc định</button>`}
-        <span style="flex:1"></span><button class="primary" data-save>Lưu</button><button class="danger" data-del>Xoá</button></div>
+      <div class="toolbar"><b>${esc(n)}</b> ${n === cfg.sql.active ? '<span class="tag ok">default</span>' : `<button class="ghost" data-act>Set default</button>`}
+        <span style="flex:1"></span><button class="primary" data-save>Save</button><button class="danger" data-del>Delete</button></div>
       <div data-env>${envRows(Object.fromEntries([...SQL_KEYS.map((k) => [k, p[k] ?? '']), ...Object.entries(p)]))}</div>
-      <button data-addenv>+ biến</button></div>`).join('')}</div>`;
+      <button data-addenv>+ variable</button></div>`).join('')}</div>`;
   $('#sqlsrv').onchange = async (e) => { await api('sql/settings', { method: 'PUT', body: { server: e.target.value } }); render(); };
-  $('#addp').onclick = async () => { const n = prompt('Tên profile (vd: crm-prod)'); if (n) { await api('sql/profiles/' + encodeURIComponent(n), { method: 'PUT', body: { MSSQL_PORT: '1433', MSSQL_ENCRYPT: 'true', MSSQL_READ_ONLY: 'true' } }); render(); } };
+  $('#addp').onclick = async () => { const n = prompt('Profile name (e.g. crm-prod)'); if (n) { await api('sql/profiles/' + encodeURIComponent(n), { method: 'PUT', body: { MSSQL_PORT: '1433', MSSQL_ENCRYPT: 'true', MSSQL_READ_ONLY: 'true' } }); render(); } };
   $('#main').onclick = async (e) => {
     const card = e.target.closest('.card[data-n]'); if (!card) return;
     const n = encodeURIComponent(card.dataset.n);
     if (e.target.dataset.rm !== undefined) return e.target.parentElement.remove();
     if (e.target.dataset.addenv !== undefined) return $('[data-env]', card).insertAdjacentHTML('beforeend', envRows({ '': '' }));
-    if (e.target.dataset.act !== undefined) { await api('sql/active', { method: 'POST', body: { profile: card.dataset.n } }); toast('Đã đổi mặc định'); return render(); }
-    if (e.target.dataset.del !== undefined && confirm('Xoá profile?')) { await api('sql/profiles/' + n, { method: 'DELETE' }); return render(); }
+    if (e.target.dataset.act !== undefined) { await api('sql/active', { method: 'POST', body: { profile: card.dataset.n } }); toast('Default changed'); return render(); }
+    if (e.target.dataset.del !== undefined && confirm('Delete profile?')) { await api('sql/profiles/' + n, { method: 'DELETE' }); return render(); }
     if (e.target.dataset.save !== undefined) {
       const env = Object.fromEntries(Object.entries(readEnv($('[data-env]', card))).filter(([, v]) => v !== ''));
-      await api('sql/profiles/' + n, { method: 'PUT', body: env }); toast('Đã lưu'); render();
+      await api('sql/profiles/' + n, { method: 'PUT', body: env }); toast('Saved'); render();
     }
   };
 }
@@ -323,16 +323,16 @@ function sql() {
 function mask() {
   const m = cfg.mask;
   $('#main').innerHTML = `<div class="card">
-    <label><input type="checkbox" id="men" ${m.enabled ? 'checked' : ''}> Bật che dữ liệu trước khi gửi cho AI</label>
-    <p class="muted">Cột: nếu kết quả là JSON, mọi khoá có tên <i>chứa</i> một trong các từ này sẽ thành ***. Mỗi dòng một từ.</p>
+    <label><input type="checkbox" id="men" ${m.enabled ? 'checked' : ''}> Mask data before sending it to the AI</label>
+    <p class="muted">Columns: any JSON key or table column whose name <i>contains</i> one of these words becomes ***. One word per line.</p>
     <textarea id="mcols">${esc(m.columns.join('\n'))}</textarea>
-    <p class="muted">Mẫu regex: áp lên mọi chuỗi trong kết quả. Mỗi dòng: <code>tên | regex | thay bằng</code></p>
+    <p class="muted">Regex patterns: applied to every string in the result. One per line: <code>name | regex | replacement</code></p>
     <textarea id="mpats" style="min-height:140px">${esc(m.patterns.map((p) => `${p.name} | ${p.regex} | ${p.replace}`).join('\n'))}</textarea>
-    <p><button id="msave" class="primary">Lưu</button> <span class="muted">Proxy đang chạy sẽ áp dụng sau ~1 giây.</span></p></div>`;
+    <p><button id="msave" class="primary">Save</button> <span class="muted">Running proxies pick this up within ~1 second.</span></p></div>`;
   $('#msave').onclick = async () => {
     const patterns = $('#mpats').value.split('\n').filter((l) => l.trim()).map((l) => { const [name, regex, replace] = l.split(' | '); return { name: name.trim(), regex, replace: replace ?? '***' }; });
-    try { await api('mask', { method: 'PUT', body: { enabled: $('#men').checked, columns: $('#mcols').value.split('\n').map((s) => s.trim()).filter(Boolean), patterns } }); toast('Đã lưu'); render(); }
-    catch (e) { toast('Lỗi: ' + e.message); }
+    try { await api('mask', { method: 'PUT', body: { enabled: $('#men').checked, columns: $('#mcols').value.split('\n').map((s) => s.trim()).filter(Boolean), patterns } }); toast('Saved'); render(); }
+    catch (e) { toast('Error: ' + e.message); }
   };
 }
 render();
