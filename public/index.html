@@ -115,9 +115,19 @@
 <script>
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c]));
+// The dashboard opens as /#t=<access code>; keep it for this tab only and take it out of the address bar.
+const accessCode = (() => {
+  const m = location.hash.match(/[#&]t=([\w-]+)/);
+  if (m) { sessionStorage.setItem('mcpm-access', m[1]); history.replaceState(null, '', location.pathname); }
+  return sessionStorage.getItem('mcpm-access') || '';
+})();
 const api = async (path, opt = {}) => {
-  const r = await fetch('/api/' + path, { headers: { 'content-type': 'application/json' }, ...opt, body: opt.body && JSON.stringify(opt.body) });
+  const r = await fetch('/api/' + path, { ...opt, headers: { 'content-type': 'application/json', authorization: 'Bearer ' + accessCode }, body: opt.body && JSON.stringify(opt.body) });
   const j = await r.json();
+  if (r.status === 401) {
+    clearInterval(timer);
+    $('#main').innerHTML = '<div class="card"><b>Access code missing or expired.</b><p class="muted">Open the dashboard with <code>node dashboard.mjs open</code> (or the MCP Manager shortcut), or use the link printed by <code>node dashboard.mjs serve</code>.</p></div>';
+  }
   if (!r.ok) throw new Error(j.error || r.status);
   return j;
 };
@@ -163,7 +173,7 @@ function agents() {
     const op = e.target.dataset.op; const card = e.target.closest('[data-a]');
     if (!op || !card) return;
     const name = cfg.agents.find((a) => a.id === card.dataset.a).name;
-    const ask = { install: `Route every enabled MCP of ${name} through the proxy?`, uninstall: `Restore the original commands for ${name}?` }[op];
+    const ask = { install: `Route every MCP assigned to ${name} through the proxy?`, uninstall: `Restore the original commands for ${name}?` }[op];
     if (ask && !confirm(ask)) return;
     try { await api(`agents/${card.dataset.a}/${op}`, { method: 'POST' }); toast(`${name}: done. Restart ${name} to apply.`); }
     catch (err) { toast('Error: ' + err.message); }
@@ -207,8 +217,8 @@ async function logs() {
   const dates = await api('log-dates');
   $('#main').innerHTML = `
     <div class="toolbar">
-      <select id="date">${dates.map((d) => `<option>${d}</option>`).join('')}</select>
-      <select id="srv"><option value="">All servers</option>${Object.keys(cfg.servers).map((n) => `<option>${n}</option>`).join('')}</select>
+      <select id="date">${dates.map((d) => `<option>${esc(d)}</option>`).join('')}</select>
+      <select id="srv"><option value="">All servers</option>${Object.keys(cfg.servers).map((n) => `<option>${esc(n)}</option>`).join('')}</select>
       <input id="q" placeholder="search queries / results">
       <label><input type="checkbox" id="calls" checked> tool calls only</label>
       <label><input type="checkbox" id="live" checked> auto-refresh</label>
@@ -231,7 +241,6 @@ async function logs() {
         <b>Arguments</b><pre>${esc(JSON.stringify(r.args, null, 2))}</pre>
         <div class="cols">
           <div><b>Sent to AI</b> <span class="muted">${r.masked ? '(after masking, blue cells = masked)' : ''}</span>${sent}</div>
-          <div><b>Raw data from server</b>${r.raw ? showResult(resultText(r.raw)) : '<p class="muted">Same as left (nothing masked).</p>'}</div>
         </div></td></tr>`;
     }).join('') || '<tr><td colspan="7" class="muted">No logs yet. In the Agents tab click "Install proxy", then start a new agent session.</td></tr>';
     if (html === last) return; // keep scroll position / text selection when nothing changed
@@ -294,7 +303,7 @@ const SQL_KEYS = ['MSSQL_SERVER', 'MSSQL_PORT', 'MSSQL_USER', 'MSSQL_PASSWORD', 
 function sql() {
   const ps = cfg.sql.profiles;
   $('#main').innerHTML = `
-    <div class="card">MCP SQL: <select id="sqlsrv">${Object.keys(cfg.servers).map((n) => `<option ${n === cfg.sql.server ? 'selected' : ''}>${n}</option>`).join('')}</select>
+    <div class="card">MCP SQL: <select id="sqlsrv">${Object.keys(cfg.servers).map((n) => `<option ${n === cfg.sql.server ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>
       <p class="muted">Each agent session gets 2 extra tools: <b>mgr_list_sql_servers</b> and <b>mgr_switch_sql_server</b> (switches that session only).
       "Set default" below applies to new sessions <i>and</i> switches every running session.</p>
       <button id="addp" class="primary">+ Add profile</button></div>

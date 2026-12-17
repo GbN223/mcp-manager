@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { UNSAFE_KEYS } from './lib.mjs';
 
 const H = os.homedir();
 
@@ -13,11 +14,15 @@ function readJson(file) {
   const t = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim() : '';
   return t ? JSON.parse(t) : {};
 }
-function writeJson(file, j) {
+/** tmp + rename, so an agent reading its config never sees a half-written file. */
+function writeAtomic(file, text) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   backup(file);
-  fs.writeFileSync(file, JSON.stringify(j, null, 2));
+  const tmp = `${file}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, text);
+  fs.renameSync(tmp, file);
 }
+const writeJson = (file, j) => writeAtomic(file, JSON.stringify(j, null, 2));
 
 /** Agents whose MCP config is a JSON file with a top-level `mcpServers` map. */
 function jsonAgent({ id, name, file, home, skillsDir, toEntry, fromEntry }) {
@@ -27,7 +32,8 @@ function jsonAgent({ id, name, file, home, skillsDir, toEntry, fromEntry }) {
     read() {
       const out = {};
       for (const [n, e] of Object.entries(readJson(file).mcpServers || {})) {
-        if (e.command && (!e.type || e.type === 'stdio')) out[n] = fromEntry(e);
+        if (UNSAFE_KEYS.has(n) || !e || typeof e !== 'object') continue;
+        if (Object.hasOwn(e, 'command') && e.command && (!e.type || e.type === 'stdio')) out[n] = fromEntry(e);
         else out[n] = { remote: true };
       }
       return out;
@@ -60,7 +66,9 @@ function tomlValue(raw) {
 }
 const headerName = (line) => {
   const m = line.match(/^\s*\[\s*mcp_servers\.("(?:[^"\\]|\\.)*"|[A-Za-z0-9_-]+)(\.env)?\s*\]/);
-  return m && { name: m[1].startsWith('"') ? JSON.parse(m[1]) : m[1], env: !!m[2] };
+  const name = m && (m[1].startsWith('"') ? JSON.parse(m[1]) : m[1]);
+  // A section named __proto__ would write into Object.prototype; such sections are ignored.
+  return m && !UNSAFE_KEYS.has(name) && { name, env: !!m[2] };
 };
 /** Remove every [mcp_servers.<name>] / [mcp_servers.<name>.*] section. */
 function stripCodex(text, names) {
@@ -92,6 +100,7 @@ const codex = {
       const kv = cur && line.match(/^\s*("?[\w-]+"?)\s*=\s*(.+)$/);
       if (!kv) continue;
       const k = kv[1].replaceAll('"', '');
+      if (UNSAFE_KEYS.has(k)) continue;
       if (!cur.env && !['command', 'args', 'cwd', 'tool_timeout_sec', 'url'].includes(k)) { (cur.s.codexExtra ||= {})[k] = kv[2].trim(); continue; }
       let v;
       try { v = tomlValue(kv[2]); } catch { continue; }
@@ -119,9 +128,7 @@ const codex = {
       }
       text += `\n${lines.join('\n')}\n`;
     }
-    fs.mkdirSync(path.dirname(CODEX_FILE), { recursive: true });
-    backup(CODEX_FILE);
-    fs.writeFileSync(CODEX_FILE, text);
+    writeAtomic(CODEX_FILE, text);
   },
 };
 

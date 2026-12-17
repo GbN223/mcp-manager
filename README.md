@@ -11,7 +11,7 @@ Proxy + dashboard for MCP servers, shared by **omp, Claude Code, Codex and Antig
 agent ─► node proxy.mjs <server> ─► real MCP server
               │ log + mask
               ▼
-   ~/.mcp-manager/logs ─► dashboard (http://localhost:4500)
+   ~/.mcp-manager/logs ─► dashboard (http://127.0.0.1:4500)
 ```
 
 ## Install (each machine)
@@ -37,8 +37,8 @@ claude plugin install mcp-manager@mcp-manager
 Still run `setup` from the cloned folder so the proxy path stays stable across plugin updates.
 
 ## Daily use
-- Dashboard: Desktop shortcut **MCP Manager**, `Open MCP Manager.cmd`, `./open.sh` or `node dashboard.mjs open`.
-- Tabs: **Call log** (arguments / sent to AI / raw data, results shown as tables), **Agents** (install/uninstall per agent), **MCP servers**, **SQL profiles**, **Data masking**.
+- Dashboard: Desktop shortcut **MCP Manager**, `Open MCP Manager.cmd`, `./open.sh` or `node dashboard.mjs open`. Each run creates a new access code (stored in `~/.mcp-manager/dashboard.token`) and opens the link that carries it; `serve` prints that link instead. Other programs and users on the machine cannot use the dashboard API without it.
+- Tabs: **Call log** (arguments / sent to AI, results shown as tables), **Agents** (install/uninstall per agent), **MCP servers**, **SQL profiles**, **Data masking**.
 
 ## Commands
 | Command | Does |
@@ -62,7 +62,7 @@ Agents and files:
 Every write leaves `<file>.bak-<timestamp>`.
 
 ## Data
-`~/.mcp-manager/config.json` (servers, SQL profiles **with passwords**, masking rules) and `logs/` (raw tool output) stay local and are git-ignored. Set `MCP_MANAGER_HOME` to move them. Remote/HTTP MCP servers cannot be proxied and are left as they are.
+`~/.mcp-manager/config.json` (servers, SQL profiles **with passwords**, masking rules) and `logs/` (masked tool output) stay local and are git-ignored. On macOS/Linux they are created owner-only (`0700`/`0600`). Set `MCP_MANAGER_HOME` to move them. Remote/HTTP MCP servers cannot be proxied and are left as they are.
 
 ## License
 MIT
