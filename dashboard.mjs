@@ -5,22 +5,71 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { loadConfig, saveConfig, redactEnv, validateMask, SECRET_RE, UNSAFE_KEYS, DIR_MODE, FILE_MODE, LOG_DIR, logFile, ROOT, DATA_DIR, CONFIG_PATH } from './lib.mjs';
+import { parseArgs, parseEnv } from 'node:util';
+import { loadConfig, saveConfig, serverSpec, redactEnv, spawnCommand, readHidden, SECRET_RE, UNSAFE_KEYS, DIR_MODE, FILE_MODE, LOG_DIR, logFile, ROOT, DATA_DIR, CONFIG_PATH } from './lib.mjs';
 import { AGENTS, agentById } from './agents.mjs';
+import { detectProjectHosts, installProject, projectKey, projectStatus, uninstallProject, PROJECT_HOST_IDS } from './projects.mjs';
+import { changePassphrase, deleteSecret, exportSecrets, importSecrets, lockVault, protectVault, readAudit, readSecrets, refId, serverEnv, setSecret, setVaultActor, unlockVault, vaultStatus, REF_PREFIX, SECRETS_PATH } from './vault.mjs';
+import { auth as oauthFlow } from '@modelcontextprotocol/sdk/client/auth.js';
+import { checkRemoteUrl, oauthIds, VaultOAuthProvider } from './oauth.mjs';
+import { checkFolder, doctor, listActions, runAction } from './actions.mjs';
+import { maskData, validateMask, MASK_KEY_ID } from './mask.mjs';
+import { approveTool, decideApproval, listApprovals, listQuarantine, validatePolicy } from './guard.mjs';
+import { pruneLogs, statsCsv, usageStats } from './stats.mjs';
 
 // The API needs this token: the loopback port is reachable by every local program and user, not only the browser.
 const TOKEN_FILE = path.join(DATA_DIR, 'dashboard.token');
 let accessCode = null; // set when the dashboard is served
 const httpError = (status, message) => Object.assign(new Error(message), { status });
+const runningActions = new Set(); // one concurrent run per action
+let picking = false; // one native folder dialog at a time
+// Fingerprint of this process's code: `open` replaces a running dashboard whose code differs (e.g. after an update).
+const BUILD = crypto.createHash('sha256')
+  .update(fs.readdirSync(ROOT).filter((f) => f.endsWith('.mjs')).sort().map((f) => f + fs.readFileSync(path.join(ROOT, f), 'utf8')).join('\0'))
+  .digest('hex').slice(0, 16);
 
 const PROXY = path.join(ROOT, 'proxy.mjs').replaceAll('\\', '/');
 const isProxied = (s) => Array.isArray(s?.args) && s.args.some((a) => /[\\/]proxy\.mjs$/.test(String(a)));
 
-/** Keep stored secrets when the client sends back the "***" placeholder. */
-function mergeSecrets(next = {}, prev = {}) {
+/**
+ * Secret values never land in config.json: a new value for a secret-named key goes to the vault as
+ * "<scope>/<KEY>" and the config keeps "vault:<scope>/<KEY>"; "***" keeps what is stored.
+ */
+function mergeSecrets(next = {}, prev = {}, scope) {
   const o = {};
-  for (const [k, v] of Object.entries(next)) o[k] = v === '***' && SECRET_RE.test(k) ? prev[k] : v;
+  for (const [k, v] of Object.entries(next)) {
+    if (!SECRET_RE.test(k) || !v || refId(v) !== null) o[k] = v;
+    else if (v === '***') { if (prev[k] !== undefined) o[k] = prev[k]; }
+    else {
+      setSecret(`${scope}/${k}`, v);
+      o[k] = REF_PREFIX + `${scope}/${k}`;
+    }
+  }
   return o;
+}
+
+/** Plaintext secret-named values still in the config, as [env, key, scope] (legacy configs, hand edits). */
+function plainSecrets(c) {
+  const out = [];
+  const scan = (env, scope) => { for (const [k, v] of Object.entries(env || {})) if (SECRET_RE.test(k) && v && refId(v) === null) out.push([env, k, scope]); };
+  for (const [n, s] of Object.entries(c.servers)) { scan(s.env, `servers/${n}`); scan(s.headers, `servers/${n}/headers`); scan(s.oauth, `servers/${n}/oauth`); }
+  for (const [n, p] of Object.entries(c.sql.profiles)) scan(p, `profiles/${n}`);
+  return out;
+}
+
+/** Vault id -> the env keys that reference it. */
+function secretUsers(c) {
+  const used = new Map();
+  const scan = (env, where) => { for (const [k, v] of Object.entries(env || {})) { const id = refId(v); if (id) used.set(id, [...(used.get(id) || []), `${where}.${k}`]); } };
+  for (const [n, s] of Object.entries(c.servers)) { scan(s.env, `servers.${n}`); scan(s.headers, `servers.${n}.headers`); scan(s.oauth, `servers.${n}.oauth`); }
+  for (const [n, p] of Object.entries(c.sql.profiles)) scan(p, `profiles.${n}`);
+  return used;
+}
+
+/** Delete the vault entries `prevEnv` referenced that the saved config no longer uses. */
+function dropUnused(prevEnv, c) {
+  const used = secretUsers(c);
+  for (const v of Object.values(prevEnv || {})) { const id = refId(v); if (id && !used.has(id)) deleteSecret(id); }
 }
 
 function agentStatus(c) {
@@ -40,12 +89,19 @@ function publicConfig(c) {
   const servers = {};
   // codexExtra holds raw Codex TOML values; an inline `env = { KEY = "…" }` table carries secrets.
   const redactExtra = (x) => x && Object.fromEntries(Object.entries(x).map(([k, v]) => [k, k === 'env' || SECRET_RE.test(k) ? '***' : v]));
-  for (const [n, s] of Object.entries(c.servers)) servers[n] = { ...s, env: redactEnv(s.env), codexExtra: redactExtra(s.codexExtra) };
+  for (const [n, s] of Object.entries(c.servers)) servers[n] = { ...s, env: redactEnv(s.env), headers: s.headers && redactEnv(s.headers), oauth: s.oauth && redactEnv(s.oauth), codexExtra: redactExtra(s.codexExtra) };
   const profiles = {};
   for (const [n, p] of Object.entries(c.sql.profiles)) profiles[n] = redactEnv(p);
   const agents = agentStatus(c);
   const installed = Object.fromEntries(Object.keys(c.servers).map((n) => [n, agents.filter((a) => a.proxied.includes(n)).map((a) => a.name)]));
-  return { ...c, servers, sql: { ...c.sql, profiles }, agents, installed, dataDir: DATA_DIR };
+  const projects = Object.fromEntries(Object.entries(c.projects || {}).map(([d, p]) => {
+    let status = [];
+    try { status = projectStatus(d, c); } catch (e) { status = [{ error: e.message }]; }
+    return [d, { ...p, status }];
+  }));
+  let vault;
+  try { vault = vaultStatus(); } catch (e) { vault = { mode: 'error', error: e.message }; }
+  return { ...c, servers, sql: { ...c.sql, profiles }, agents, installed, projects, projectHosts: PROJECT_HOST_IDS, dataDir: DATA_DIR, vault: { ...c.vault, ...vault } };
 }
 
 /** Pull stdio servers from agent configs. A server found in several agents is assigned to each of them. */
@@ -98,7 +154,8 @@ export function uninstall(id) {
   const c = loadConfig();
   const a = agentById(id);
   const set = {};
-  for (const [n, s] of Object.entries(a.read())) if (isProxied(s) && c.servers[n]) set[n] = originalSpec(c.servers[n]);
+  // A remote server has no command of its own to restore; its proxied entry stays.
+  for (const [n, s] of Object.entries(a.read())) if (isProxied(s) && c.servers[n] && !c.servers[n].url) set[n] = originalSpec(c.servers[n]);
   a.write(set);
   return Object.keys(set);
 }
@@ -181,13 +238,19 @@ function checkName(n) {
 function validateServer(s) {
   const fail = (m) => { throw httpError(400, m); };
   if (!isObj(s)) fail('server must be an object');
-  if (typeof s.command !== 'string' || !s.command.trim()) fail('command is required');
+  if (s.url !== undefined) {
+    if (typeof s.url !== 'string') fail('url must be a string');
+    try { checkRemoteUrl(s.url); } catch (e) { fail(e.message); }
+  } else if (typeof s.command !== 'string' || !s.command.trim()) fail('command (or url, for a remote server) is required');
+  if ((s.headers !== undefined || s.oauth !== undefined) && s.url === undefined) fail('headers and oauth need a url');
   if (s.args !== undefined && !(Array.isArray(s.args) && s.args.every((a) => typeof a === 'string'))) fail('args must be a list of strings');
   if (s.env !== undefined && !strMap(s.env)) fail('env values must be strings');
   if (s.cwd !== undefined && typeof s.cwd !== 'string') fail('cwd must be a string');
   if (s.enabled !== undefined && typeof s.enabled !== 'boolean') fail('enabled must be true or false');
   if (s.timeout !== undefined && !(Number.isFinite(s.timeout) && s.timeout > 0)) fail('timeout must be a positive number');
   if (s.agents !== undefined && !(Array.isArray(s.agents) && s.agents.every((a) => AGENTS.some((x) => x.id === a)))) fail('agents must be known agent ids');
+  if (s.headers !== undefined && !strMap(s.headers)) fail('header values must be strings');
+  if (s.oauth !== undefined && !(strMap(s.oauth) && Object.keys(s.oauth).every((k) => ['clientId', 'clientSecret', 'scope'].includes(k)))) fail('oauth may hold clientId, clientSecret and scope (strings)');
   // Written verbatim into Codex TOML: a line break would inject arbitrary sections.
   if (s.codexExtra !== undefined && !(strMap(s.codexExtra) && Object.values(s.codexExtra).every((v) => !/[\r\n]/.test(v)))) fail('codexExtra values must be single-line strings');
 }
@@ -214,16 +277,78 @@ async function route(req, res) {
   const p = u.pathname.split('/').filter(Boolean).map(decodeURIComponent);
   const m = req.method;
   if (m === 'GET' && u.pathname === '/') return sendPage(res);
+  // The browser returns here from an upstream sign-in; the unguessable state stands in for the access code.
+  if (m === 'GET' && u.pathname === '/oauth/callback') return oauthCallback(u, res);
   if (p[0] !== 'api') return json(res, 404, { error: 'not found' });
   const [, a, b, n] = p;
   const nonce = u.searchParams.get('nonce') || '';
-  if (m === 'GET' && a === 'proof' && accessCode && /^[\w-]{16,128}$/.test(nonce)) return json(res, 200, { proof: proofFor(accessCode, nonce) });
+  if (m === 'GET' && a === 'proof' && accessCode && /^[\w-]{16,128}$/.test(nonce)) return json(res, 200, { proof: proofFor(accessCode, nonce), build: BUILD });
   if (!authorized(req)) return json(res, 401, { error: 'missing or wrong access code; open the dashboard with `node dashboard.mjs open`' });
+  if (m === 'POST' && a === 'shutdown') {
+    res.on('finish', () => process.exit(0));
+    return json(res, 200, { ok: true });
+  }
   const c = loadConfig();
 
   if (m === 'GET' && a === 'config') return json(res, 200, publicConfig(c));
   if (m === 'GET' && a === 'logs') return json(res, 200, readLogs(Object.fromEntries(u.searchParams)));
   if (m === 'GET' && a === 'log-dates') return json(res, 200, fs.existsSync(LOG_DIR) ? fs.readdirSync(LOG_DIR).filter((f) => f.endsWith('.jsonl')).map((f) => f.slice(0, -6)).sort().reverse() : []);
+  if (m === 'GET' && a === 'doctor') return json(res, 200, maskData(await doctor(c), c.mask));
+  if (m === 'GET' && a === 'actions' && !b) return json(res, 200, listActions(c));
+  if (m === 'POST' && a === 'actions' && b) {
+    // Only configured actions run, with their configured command and args; the body may only choose the folder.
+    if (!Object.hasOwn(c.actions || {}, b)) return json(res, 404, { error: `unknown action "${b}"` });
+    const { cwd } = await body(req);
+    if (cwd !== undefined) try { checkFolder(cwd); } catch (e) { throw httpError(400, e.message); }
+    if (runningActions.has(b)) return json(res, 409, { error: `action "${b}" is already running` });
+    runningActions.add(b);
+    try {
+      const { code, output } = await runAction(c, b, [], { cwd });
+      return json(res, 200, { code, output: maskData(output, c.mask) });
+    } finally { runningActions.delete(b); }
+  }
+  if (m === 'POST' && a === 'pick-folder') {
+    const { start } = await body(req);
+    if (picking) return json(res, 409, { error: 'a folder dialog is already open' });
+    picking = true;
+    // A closed tab or reload closes the dialog too, so it never lingers unseen.
+    const gone = new AbortController();
+    res.on('close', () => { if (!res.writableFinished) gone.abort(); });
+    try { return json(res, 200, { path: await pickFolder(typeof start === 'string' ? start : '', gone.signal) }); }
+    catch (e) { throw httpError(501, e.message); }
+    finally { picking = false; }
+  }
+  if (m === 'GET' && a === 'guard') return json(res, 200, { approvals: listApprovals(), quarantine: listQuarantine() });
+  if (m === 'POST' && a === 'approvals' && b) {
+    const { verdict } = await body(req);
+    try { decideApproval(b, verdict); } catch (e) { throw httpError(400, e.message); }
+    return json(res, 200, { approvals: listApprovals() });
+  }
+  if (m === 'POST' && a === 'quarantine' && b) {
+    const { name, fp } = await body(req);
+    try { approveTool(b, name, fp); } catch (e) { throw httpError(409, e.message); }
+    return json(res, 200, { quarantine: listQuarantine() });
+  }
+  if (m === 'PUT' && a === 'policy') {
+    const pol = await body(req);
+    try { validatePolicy(pol); } catch (e) { throw httpError(400, e.message); }
+    c.policy = { writes: pol.writes, rules: pol.rules.map(({ server, tool, action }) => ({ server, tool, action })), quarantine: pol.quarantine, validate: pol.validate };
+    saveConfig(c);
+    return json(res, 200, publicConfig(c));
+  }
+  if (m === 'GET' && a === 'stats') {
+    const st = usageStats(u.searchParams.get('days')); // built from logs, which hold masked data only
+    if (u.searchParams.get('format') !== 'csv') return json(res, 200, st);
+    res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': 'text/csv; charset=utf-8', 'content-disposition': `attachment; filename="mcp-usage-${st.from}_${st.to}.csv"` });
+    return res.end(statsCsv(st));
+  }
+  if (m === 'PUT' && a === 'retention') {
+    const { days } = await body(req);
+    if (!(Number.isInteger(days) && days >= 1 && days <= 3650)) throw httpError(400, 'days must be a whole number from 1 to 3650');
+    c.logRetentionDays = days;
+    saveConfig(c);
+    return json(res, 200, { ...publicConfig(c), pruned: pruneLogs(days) });
+  }
   if (a === 'agents' && b && m === 'POST') {
     const ops = { import: () => importFrom([b]), install: () => install(b), uninstall: () => uninstall(b), skill: () => installSkill(b) };
     if (!Object.hasOwn(ops, n)) return json(res, 404, {});
@@ -231,28 +356,70 @@ async function route(req, res) {
     return json(res, 200, { result: ops[n](), config: publicConfig(loadConfig()) });
   }
 
+  if (a === 'vault') {
+    if (m === 'GET' && !b) return json(res, 200, { ...publicConfig(c).vault, audit: readAudit({ date: u.searchParams.get('date') || undefined, limit: 300 }) });
+    if (m !== 'POST' && m !== 'PUT') return json(res, 405, {});
+    const x = await body(req);
+    const hours = c.vault.lockAfterHours;
+    try {
+      if (b === 'unlock') unlockVault(x.passphrase, { share: true, hours });
+      else if (b === 'lock') lockVault();
+      else if (b === 'protect') { protectVault(x.passphrase); unlockVault(x.passphrase, { share: true, hours }); }
+      else if (b === 'passphrase') changePassphrase(x.old, x.passphrase);
+      else if (b === 'settings') {
+        if (!(Number.isFinite(x.lockAfterHours) && x.lockAfterHours > 0 && x.lockAfterHours <= 720)) throw new Error('lockAfterHours must be from 1 to 720');
+        c.vault = { ...c.vault, lockAfterHours: x.lockAfterHours };
+        saveConfig(c);
+      } else return json(res, 404, {});
+    } catch (e) { throw httpError(e.status || 400, e.message); }
+    return json(res, 200, publicConfig(loadConfig()).vault);
+  }
+  if (a === 'servers' && b && n && m === 'POST') {
+    if (!Object.hasOwn(c.servers, b) || !c.servers[b].url) throw httpError(404, `"${b}" is not a remote server`);
+    if (n === 'signout') {
+      for (const id of Object.values(oauthIds(b))) deleteSecret(id);
+      delete c.servers[b].signedInAt;
+      saveConfig(c);
+      return json(res, 200, publicConfig(c));
+    }
+    if (n !== 'signin') return json(res, 404, {});
+    if (!c.servers[b].oauth) throw httpError(400, `"${b}" does not use OAuth`);
+    return json(res, 200, await startSignIn(c, b));
+  }
   if (a === 'servers' && b) {
     checkName(b);
     const prev = Object.hasOwn(c.servers, b) ? c.servers[b] : undefined;
-    if (m === 'DELETE') delete c.servers[b];
-    else if (m === 'PUT') {
+    if (m === 'DELETE') {
+      delete c.servers[b];
+      if (prev?.oauth) for (const id of Object.values(oauthIds(b))) deleteSecret(id);
+    } else if (m === 'PUT') {
       const s = await body(req);
       validateServer(s);
       // The form does not send timeout/codexExtra (codexExtra reaches it redacted); keep the stored ones.
-      c.servers[b] = { timeout: prev?.timeout, codexExtra: prev?.codexExtra, ...s, env: mergeSecrets(s.env, prev?.env) };
+      const next = { timeout: prev?.timeout, codexExtra: prev?.codexExtra, ...s, env: mergeSecrets(s.env, prev?.env, `servers/${b}`) };
+      if (s.headers) next.headers = mergeSecrets(s.headers, prev?.headers, `servers/${b}/headers`);
+      if (s.oauth) next.oauth = mergeSecrets(s.oauth, prev?.oauth, `servers/${b}/oauth`);
+      // Same upstream and client: the stored sign-in still applies.
+      if (prev?.signedInAt && prev.url === s.url && s.oauth?.clientId === prev.oauth?.clientId) next.signedInAt = prev.signedInAt;
+      c.servers[b] = next;
     } else return json(res, 405, {});
     saveConfig(c);
+    for (const k of ['env', 'headers', 'oauth']) dropUnused(prev?.[k], c);
     return json(res, 200, publicConfig(c));
   }
   if (a === 'sql') {
     if (b === 'profiles' && n) {
       checkName(n);
+      const prev = Object.hasOwn(c.sql.profiles, n) ? c.sql.profiles[n] : undefined;
       if (m === 'DELETE') { delete c.sql.profiles[n]; if (c.sql.active === n) c.sql.active = Object.keys(c.sql.profiles)[0] || ''; }
       else if (m === 'PUT') {
         const pr = await body(req);
         if (!strMap(pr)) throw httpError(400, 'profile values must be strings');
-        c.sql.profiles[n] = mergeSecrets(pr, Object.hasOwn(c.sql.profiles, n) ? c.sql.profiles[n] : undefined);
+        c.sql.profiles[n] = mergeSecrets(pr, prev, `profiles/${n}`);
       } else return json(res, 405, {});
+      saveConfig(c);
+      dropUnused(prev, c);
+      return json(res, 200, publicConfig(c));
     } else if (b === 'active' && m === 'POST') {
       const { profile } = await body(req);
       if (typeof profile !== 'string' || !Object.hasOwn(c.sql.profiles, profile)) return json(res, 400, { error: 'unknown profile' });
@@ -265,6 +432,24 @@ async function route(req, res) {
     saveConfig(c);
     return json(res, 200, publicConfig(c));
   }
+  if (a === 'projects' && b) {
+    const dir = projectKey(c, b);
+    if (m === 'PUT') {
+      setProject(c, dir, await body(req));
+      saveConfig(c);
+      return json(res, 200, publicConfig(c));
+    }
+    if (!Object.hasOwn(c.projects || {}, dir)) throw httpError(404, `project "${dir}" not in config`);
+    if (m === 'DELETE') {
+      uninstallProject(dir, c);
+      delete c.projects[dir];
+      saveConfig(c);
+      return json(res, 200, publicConfig(c));
+    }
+    const ops = { install: installProject, uninstall: uninstallProject };
+    if (m !== 'POST' || !Object.hasOwn(ops, n)) return json(res, 404, {});
+    return json(res, 200, { result: ops[n](dir, c), config: publicConfig(c) });
+  }
   if (a === 'mask' && m === 'PUT') {
     const mk = await body(req);
     try { validateMask(mk); } catch (e) { throw httpError(400, e.message); }
@@ -273,6 +458,193 @@ async function route(req, res) {
     return json(res, 200, publicConfig(c));
   }
   json(res, 404, { error: 'not found' });
+}
+
+/**
+ * Windows folder dialog: the Explorer-style one (address bar, paste a path) via IFileOpenDialog with
+ * FOS_PICKFOLDERS. The dashboard is a background process, so Windows will not hand its dialog the
+ * foreground on its own: the dialog is owned by a transparent topmost window on the screen under the
+ * mouse (where Browse… was just clicked), which borrows the foreground window's input queue to take focus.
+ */
+const WIN_PICKER = `Add-Type -AssemblyName System.Windows.Forms
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class FolderPicker {
+  [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")] class FileOpenDialog {}
+  [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IShellItem {
+    void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
+    void GetParent(out IShellItem ppsi);
+    void GetDisplayName(uint sigdn, [MarshalAs(UnmanagedType.LPWStr)] out string name);
+    void GetAttributes(uint mask, out uint attrs);
+    void Compare(IShellItem psi, uint hint, out int order);
+  }
+  [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IFileDialog {
+    [PreserveSig] int Show(IntPtr parent);
+    void SetFileTypes(uint count, IntPtr specs);
+    void SetFileTypeIndex(uint index);
+    void GetFileTypeIndex(out uint index);
+    void Advise(IntPtr events, out uint cookie);
+    void Unadvise(uint cookie);
+    void SetOptions(uint options);
+    void GetOptions(out uint options);
+    void SetDefaultFolder(IShellItem item);
+    void SetFolder(IShellItem item);
+    void GetFolder(out IShellItem item);
+    void GetCurrentSelection(out IShellItem item);
+    void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string name);
+    void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string name);
+    void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string title);
+    void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string text);
+    void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string label);
+    void GetResult(out IShellItem item);
+  }
+  [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+  static extern void SHCreateItemFromParsingName(string path, IntPtr pbc, [MarshalAs(UnmanagedType.LPStruct)] Guid riid, out IShellItem item);
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, IntPtr pid);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] static extern bool AttachThreadInput(uint attach, uint to, bool on);
+  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+  [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hwnd);
+  public static void Front(IntPtr hwnd) {
+    uint fg = GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero), me = GetCurrentThreadId();
+    bool joined = fg != 0 && fg != me && AttachThreadInput(me, fg, true);
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    if (joined) AttachThreadInput(me, fg, false);
+  }
+  public static string Pick(IntPtr owner, string title, string start) {
+    var d = (IFileDialog)new FileOpenDialog();
+    d.SetOptions(0x20 | 0x40 | 0x8); // FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR
+    d.SetTitle(title);
+    if (!String.IsNullOrEmpty(start) && System.IO.Directory.Exists(start)) {
+      IShellItem folder;
+      SHCreateItemFromParsingName(start, IntPtr.Zero, typeof(IShellItem).GUID, out folder);
+      d.SetFolder(folder);
+    }
+    if (d.Show(owner) != 0) return ""; // cancelled
+    IShellItem result; string path;
+    d.GetResult(out result);
+    result.GetDisplayName(0x80058000, out path); // SIGDN_FILESYSPATH
+    return path;
+  }
+}
+'@
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$area = [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position).WorkingArea
+$o = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false; FormBorderStyle = 'None'; Opacity = 0; StartPosition = 'Manual' }
+$o.Bounds = New-Object System.Drawing.Rectangle(($area.X + [int]($area.Width / 2)), ($area.Y + [int]($area.Height / 3)), 1, 1)
+$o.Show(); $o.Hide(); $o.Show() # the first ShowWindow takes the hidden-window flag the dashboard starts us with
+[FolderPicker]::Front($o.Handle)
+[Console]::Out.Write([FolderPicker]::Pick($o.Handle, 'MCP Manager: choose a folder', $env:MCPM_START))`;
+
+/**
+ * Native folder dialog on this machine (the dashboard only listens on 127.0.0.1, so it is the user's).
+ * Resolves the chosen absolute path, or '' when cancelled or aborted by `signal` (or after 10 minutes).
+ * `start` reaches the dialog through the env, never the command line.
+ */
+function pickFolder(start, signal) {
+  const [command, args] = {
+    win32: ['powershell.exe', ['-NoProfile', '-STA', '-EncodedCommand', Buffer.from(WIN_PICKER, 'utf16le').toString('base64')]],
+    darwin: ['osascript', ['-e', 'POSIX path of (choose folder with prompt "MCP Manager: choose a folder")']],
+  }[process.platform] ?? ['zenity', ['--file-selection', '--directory', '--title=MCP Manager: choose a folder', ...(start ? [`--filename=${start}${path.sep}`] : [])]];
+  return new Promise((ok, fail) => {
+    const child = spawn(command, args, { env: { ...process.env, MCPM_START: start }, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, signal, timeout: 600_000 });
+    let out = '';
+    child.stdout.setEncoding('utf8').on('data', (t) => (out += t));
+    child.on('error', (e) => { if (e.name !== 'AbortError') fail(new Error(`no folder dialog available (${command}); type the path instead`)); });
+    // osascript exits 1 and zenity exits 1 on cancel; an empty answer is a cancel too.
+    child.on('close', () => {
+      const p = out.trim();
+      ok(p && p !== path.parse(p).root ? p.replace(/[\\/]+$/, '') : p); // keep "C:\" and "/" as they are
+    });
+  });
+}
+
+// ---------- upstream OAuth sign-in ----------
+const signIns = new Map(); // state -> { name, provider, url, until }
+
+/**
+ * Start (or silently finish, when stored tokens still work) the OAuth sign-in to a remote server.
+ * Returns { signedIn: true } or { url } for the browser to open; the provider waits for /oauth/callback.
+ */
+async function startSignIn(c, name) {
+  const s = c.servers[name];
+  for (const [k, v] of signIns) if (v.until < Date.now() || v.name === name) signIns.delete(k);
+  let authUrl = null;
+  const provider = new VaultOAuthProvider(name, s, { port: c.dashboardPort, onRedirect: (u) => { authUrl = String(u); } });
+  let result;
+  try { result = await oauthFlow(provider, { serverUrl: s.url, scope: s.oauth.scope || undefined }); }
+  catch (e) { throw httpError(502, `sign-in to ${s.url} failed: ${e.message}`); }
+  if (result === 'AUTHORIZED') { markSignedIn(name); return { signedIn: true }; }
+  if (!authUrl) throw httpError(502, 'the authorization server gave no sign-in page');
+  signIns.set(provider.state(), { name, provider, url: s.url, until: Date.now() + 10 * 60_000 });
+  return { url: authUrl };
+}
+
+function markSignedIn(name) {
+  const c = loadConfig();
+  if (!c.servers[name]) return;
+  c.servers[name].signedInAt = new Date().toISOString();
+  saveConfig(c);
+}
+
+async function oauthCallback(u, res) {
+  const page = (code, text) => {
+    res.writeHead(code, { ...SECURITY_HEADERS, 'content-type': 'text/html; charset=utf-8', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'" });
+    res.end(`<!doctype html><meta charset="utf-8"><title>MCP Manager</title><body style="font:16px system-ui;margin:48px"><p>${text.replace(/[&<>"]/g, (ch) => `&#${ch.charCodeAt(0)};`)}</p></body>`);
+  };
+  const st = signIns.get(u.searchParams.get('state') || '');
+  if (!st || st.until < Date.now()) return page(400, 'This sign-in link is unknown or expired. Start it again from MCP Manager.');
+  signIns.delete(u.searchParams.get('state'));
+  const err = u.searchParams.get('error');
+  if (err) return page(400, `Sign-in to ${st.name} was refused: ${err} ${u.searchParams.get('error_description') || ''}`);
+  try {
+    const r = await oauthFlow(st.provider, { serverUrl: st.url, authorizationCode: u.searchParams.get('code') || '' });
+    if (r !== 'AUTHORIZED') throw new Error('no token issued');
+  } catch (e) { return page(502, `Sign-in to ${st.name} failed: ${e.message}`); }
+  markSignedIn(st.name);
+  page(200, `Signed in to ${st.name}. You can close this tab; agents use the new sign-in on their next call.`);
+}
+
+/** Validate and store config.projects[dir] = { hosts, servers }; dir must be an existing absolute folder. */
+function setProject(c, dir, { hosts, servers } = {}) {
+  if (!path.isAbsolute(dir) || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw httpError(400, `"${dir}" is not an existing absolute folder`);
+  if (!Array.isArray(hosts) || !hosts.every((h) => PROJECT_HOST_IDS.includes(h))) throw httpError(400, `hosts must be a list of: ${PROJECT_HOST_IDS.join(', ')}`);
+  if (!Array.isArray(servers) || !servers.every((s) => typeof s === 'string' && Object.hasOwn(c.servers, s))) throw httpError(400, 'servers must be a list of configured server names');
+  (c.projects ||= {})[dir] = { hosts: [...new Set(hosts)], servers: [...new Set(servers)] };
+}
+
+/** `project add|install|uninstall|remove <dir>` and `projects`. */
+function projectCli(cmd, args) {
+  const c = loadConfig();
+  if (cmd === 'projects') {
+    for (const dir of Object.keys(c.projects || {})) {
+      console.log(dir);
+      for (const s of projectStatus(dir, c)) console.log(`    ${s.host.padEnd(9)} ${Object.entries(s.servers).map(([n, v]) => `${n}: ${v}`).join(', ') || '-'}${s.error ? `  ERROR ${s.error}` : ''}`);
+    }
+    if (!Object.keys(c.projects || {}).length) console.log('no projects; add one with: project add <dir>');
+    return;
+  }
+  const { positionals: [sub, d], values } = parseArgs({ args, allowPositionals: true, options: { hosts: { type: 'string' }, servers: { type: 'string' } } });
+  if (!d || !['add', 'install', 'uninstall', 'remove'].includes(sub)) throw new Error('usage: project add|install|uninstall|remove <dir>');
+  const dir = projectKey(c, d);
+  const list = (v) => v.split(',').map((x) => x.trim()).filter(Boolean);
+  if (sub === 'add') {
+    const prev = c.projects?.[dir];
+    const hosts = values.hosts !== undefined ? list(values.hosts) : prev?.hosts ?? detectProjectHosts(dir);
+    setProject(c, dir, { hosts, servers: values.servers !== undefined ? list(values.servers) : prev?.servers ?? [] });
+    saveConfig(c);
+    console.log(`${dir}: hosts ${hosts.join(', ') || '-'}; servers ${c.projects[dir].servers.join(', ') || '-'} (run: project install)`);
+    return;
+  }
+  if (!Object.hasOwn(c.projects || {}, dir)) throw new Error(`project "${dir}" not in config`);
+  const changed = sub === 'install' ? installProject(dir, c) : uninstallProject(dir, c);
+  if (sub === 'remove') { delete c.projects[dir]; saveConfig(c); }
+  console.log(changed.length ? `changed (backups *.bak-<ts>): ${changed.join(', ')}` : 'nothing to change');
 }
 
 const HELP = `mcp-manager <command>
@@ -284,17 +656,194 @@ const HELP = `mcp-manager <command>
   uninstall <agent...>  restore original commands
   skill <agent...>      copy the mcp-manager skill into the agent's skills folder
   agents                list agents, config files and proxied servers
+  run <server> [--profile P] -- <command...>
+                        run a command with the server's env, secrets decrypted (no .env files)
+  import-env <server|profile:NAME> <file>
+                        copy KEY=VALUE lines into a server or SQL profile; secret-named keys go to the vault
+  secrets list          vault ids and the env keys that use them
+  secrets set <id>      store a value (prompted, or piped on stdin); reference it as "vault:<id>"
+  secrets delete <id>
+  secrets migrate       move plaintext secret-named values from config.json into the vault
+  secrets protect       require a passphrase: agents can use MCP servers only while MCP Manager is open and unlocked
+  secrets passphrase    change the vault passphrase
+  secrets lock          lock the vault now (stops servers in running agents within ~5 s)
+  secrets audit [date]  who decrypted or changed which secrets (YYYY-MM-DD, default today)
+  secrets export <file> passphrase-encrypted backup of the vault
+  secrets import <file> merge a backup into the vault (also restores a lost master key's data)
+  project add <dir> [--hosts a,b] [--servers s1,s2]
+                        manage a repo's project-level MCP configs (hosts default: detected marker folders)
+  project install|uninstall <dir>
+                        write / remove the proxied entries in the project's host configs
+  project remove <dir>  uninstall, then drop the project from config.json
+  projects              list projects, hosts and per-server status
+  doctor [server...]    check the vault, start each enabled server (MCP handshake, tools/list, SQL SELECT 1), project configs
+  actions               list configured actions (config.json "actions")
+  action <name> [--cwd <dir>] [-- args...]
+                        run a configured action with its server's env (in <dir> instead of its configured cwd); exit code passes through
+project hosts: ${PROJECT_HOST_IDS.join(', ')}
 agents: ${AGENTS.map((a) => a.id).join(', ')}`;
 
+async function promptNew(label) {
+  const a = await readHidden(`${label}: `);
+  if (!process.stdin.isTTY) return a;
+  if (a !== (await readHidden(`${label} (again): `))) throw new Error('values do not match');
+  return a;
+}
+
+/** CLI commands that touch secrets or run programs; returns the exit code. */
+async function secretCli(cmd, args) {
+  if (cmd === 'run') {
+    const sep = args.indexOf('--');
+    if (sep < 1 || sep === args.length - 1) throw new Error('usage: run <server> [--profile P] -- <command...>');
+    const { positionals: [name], values } = parseArgs({ args: args.slice(0, sep), allowPositionals: true, options: { profile: { type: 'string' } } });
+    const c = loadConfig();
+    if (!Object.hasOwn(c.servers, name)) throw new Error(`unknown server "${name}"`);
+    if (values.profile && !Object.hasOwn(c.sql.profiles, values.profile)) throw new Error(`unknown profile "${values.profile}"`);
+    const env = serverEnv(c, name, values.profile ?? c.sql.active);
+    const [command, ...rest] = args.slice(sep + 1);
+    // MCP_MANAGER_ROOT lets scripts start a built-in server themselves (e.g. gen_db_index.py).
+    const child = spawnCommand(command, rest, { stdio: 'inherit', env: { ...process.env, MCP_MANAGER_ROOT: ROOT, ...env } });
+    const { promise, resolve } = Promise.withResolvers();
+    child.on('error', (e) => { console.error(e.message); resolve(127); });
+    child.on('exit', (code) => resolve(code ?? 1));
+    return promise;
+  }
+  if (cmd === 'import-env') {
+    const [target, file] = args;
+    if (!target || !file) throw new Error('usage: import-env <server|profile:NAME> <file>');
+    const c = loadConfig();
+    const profile = target.startsWith('profile:') ? target.slice(8) : null;
+    checkName(profile ?? target);
+    if (!profile && !Object.hasOwn(c.servers, target)) throw new Error(`unknown server "${target}"`);
+    const env = profile ? (c.sql.profiles[profile] ||= {}) : (c.servers[target].env ||= {});
+    const scope = profile ? `profiles/${profile}` : `servers/${target}`;
+    const vars = parseEnv(fs.readFileSync(file, 'utf8'));
+    for (const [k, v] of Object.entries(vars)) {
+      if (UNSAFE_KEYS.has(k) || !v) continue;
+      if (SECRET_RE.test(k)) { setSecret(`${scope}/${k}`, v); env[k] = REF_PREFIX + `${scope}/${k}`; }
+      else env[k] = v;
+    }
+    saveConfig(c);
+    console.log(`${scope}: ${Object.keys(vars).map((k) => (SECRET_RE.test(k) ? `${k} (vault)` : k)).join(', ')}`);
+    return 0;
+  }
+  const [sub, arg] = args;
+  if (sub === 'protect') {
+    protectVault(await promptNew('New vault passphrase (min 8 characters)'));
+    console.log('the vault now needs the passphrase: open MCP Manager and unlock it before agents can use MCP servers');
+    return 0;
+  }
+  if (sub === 'passphrase') {
+    const old = await readHidden('Current passphrase: ');
+    changePassphrase(old, await promptNew('New passphrase'));
+    console.log('passphrase changed');
+    return 0;
+  }
+  if (sub === 'lock') { lockVault(); console.log('vault locked'); return 0; }
+  if (sub === 'audit') {
+    for (const r of readAudit({ date: arg }).reverse()) console.log(`${r.ts} ${r.op.padEnd(17)} ${String(r.actor).padEnd(22)} ${r.ok === false ? `FAILED ${r.error}` : Array.isArray(r.ids) ? r.ids.join(', ') : r.ids ?? ''}`);
+    return 0;
+  }
+  if (sub === 'list') {
+    const c = loadConfig();
+    const used = secretUsers(c);
+    const ids = Object.keys(readSecrets()).sort();
+    for (const id of ids) console.log(`${id}  ${used.has(id) ? '← ' + used.get(id).join(', ') : id === MASK_KEY_ID ? '← data masking (internal)' : '(unused)'}`);
+    for (const [id, users] of used) if (!ids.includes(id)) console.log(`${id}  MISSING ← ${users.join(', ')}`);
+    for (const [, k, scope] of plainSecrets(c)) console.log(`${scope}/${k}  PLAINTEXT in config.json (run: secrets migrate)`);
+    if (!ids.length && !used.size) console.log(`vault empty (${SECRETS_PATH})`);
+    return 0;
+  }
+  if (sub === 'set' && arg) {
+    const value = await promptNew(`Value for ${arg}`);
+    if (!value) throw new Error('empty value');
+    setSecret(arg, value);
+    console.log(`stored ${arg}; reference it as "${REF_PREFIX}${arg}"`);
+    return 0;
+  }
+  if (sub === 'delete' && arg) {
+    const users = secretUsers(loadConfig()).get(arg);
+    if (users) throw new Error(`${arg} is still used by ${users.join(', ')}`);
+    if (arg === MASK_KEY_ID) throw new Error(`${arg} keys the masking tokens; deleting it changes every token`);
+    console.log(deleteSecret(arg) ? `deleted ${arg}` : `${arg} not in the vault`);
+    return 0;
+  }
+  if (sub === 'migrate') {
+    const c = loadConfig();
+    const found = plainSecrets(c);
+    for (const [env, k, scope] of found) { setSecret(`${scope}/${k}`, env[k]); env[k] = REF_PREFIX + `${scope}/${k}`; }
+    if (found.length) saveConfig(c);
+    console.log(found.length ? `moved to the vault: ${found.map(([, k, s]) => `${s}/${k}`).join(', ')}` : 'no plaintext secrets in config.json');
+    return 0;
+  }
+  if (sub === 'export' && arg) {
+    const blob = exportSecrets(await promptNew('Backup passphrase'));
+    fs.writeFileSync(arg, JSON.stringify(blob), { mode: FILE_MODE, flag: 'wx' });
+    console.log(`wrote ${arg} (${Object.keys(readSecrets()).length} secrets; keep the passphrase, it is not stored)`);
+    return 0;
+  }
+  if (sub === 'import' && arg) {
+    const blob = JSON.parse(fs.readFileSync(arg, 'utf8'));
+    console.log(`imported ${importSecrets(blob, await readHidden('Backup passphrase: '))} secrets into ${SECRETS_PATH}`);
+    return 0;
+  }
+  console.log(HELP);
+  return 2;
+}
+
+/** `doctor`, `actions`, `action`: returns the exit code. */
+async function toolCli(cmd, args) {
+  const c = loadConfig();
+  if (cmd === 'doctor') {
+    const { ok, checks } = await doctor(c, args);
+    const w = Math.max(...checks.map((x) => x.check.length));
+    for (const x of checks) console.log(`${{ pass: '✓', fail: '✗', skip: '-' }[x.status]} ${x.check.padEnd(w)}  ${x.detail}`);
+    return ok ? 0 : 1;
+  }
+  if (cmd === 'actions') {
+    const list = listActions(c);
+    for (const x of list) console.log(`${x.name.padEnd(16)} ${x.label}${x.server ? `  [env: ${x.server}]` : ''}\n    ${[x.command, ...x.args].join(' ')}`);
+    if (!list.length) console.log(`no actions in ${CONFIG_PATH}`);
+    return 0;
+  }
+  const [name, ...rest] = args;
+  let cwd;
+  const usage = 'usage: action <name> [--cwd <dir>] [-- args...]';
+  if (rest[0] === '--cwd') {
+    if (!rest[1]) throw new Error(usage);
+    cwd = path.resolve(rest[1]);
+    rest.splice(0, 2);
+  }
+  const [sep, ...extra] = rest;
+  if (!name || (sep !== undefined && sep !== '--')) throw new Error(usage);
+  const { code } = await runAction(c, name, extra, { cwd, onOutput: (t, s) => process[s].write(t) });
+  return code;
+}
+
 const self = process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fs.realpathSync(path.join(ROOT, 'dashboard.mjs'));
-if (self) {
-  const [cmd = 'serve', ...ids] = process.argv.slice(2);
+const [cmd = 'serve', ...ids] = self ? process.argv.slice(2) : [];
+if (self) setVaultActor(['open', 'serve'].includes(cmd) ? 'dashboard' : `cli:${cmd}`);
+/** A locked passphrase vault asks for the passphrase in a terminal; the key stays in this process only. */
+async function cliUnlock() {
+  if (!process.stdin.isTTY || !vaultStatus().locked) return;
+  unlockVault(await readHidden('Vault passphrase: '));
+}
+if (self && ['run', 'import-env', 'secrets', 'doctor', 'actions', 'action'].includes(cmd)) {
+  const needsKey = !(cmd === 'secrets' && ['protect', 'passphrase', 'lock', 'audit'].includes(ids[0])) && cmd !== 'actions';
+  (needsKey ? cliUnlock() : Promise.resolve())
+    .then(() => (['run', 'import-env', 'secrets'].includes(cmd) ? secretCli : toolCli)(cmd, ids))
+    .then((code) => process.exit(code), (e) => { console.error(e.message); process.exit(1); });
+} else if (self) {
   const each = (fn) => { for (const id of ids) console.log(id, '→', fn(id)); process.exit(0); };
   if (cmd === 'help' || cmd === '--help' || cmd === '-h') { console.log(HELP); process.exit(0); }
   if (cmd === 'import') { console.log('imported:', importFrom(ids.length ? ids : undefined)); process.exit(0); }
   if (cmd === 'install') each(install);
   if (cmd === 'uninstall') each(uninstall);
   if (cmd === 'skill') each(installSkill);
+  if (cmd === 'project' || cmd === 'projects') {
+    try { projectCli(cmd, ids); } catch (e) { console.error(e.message); process.exit(1); }
+    process.exit(0);
+  }
   if (cmd === 'agents') { for (const a of agentStatus(loadConfig())) console.log(`${a.detected ? '●' : '○'} ${a.id.padEnd(12)} ${a.file}\n    proxied: ${a.proxied.join(', ') || '-'}  skill: ${a.skill ? 'yes' : 'no'}`); process.exit(0); }
   if (cmd === 'setup') {
     const added = importFrom(ids.length ? ids : undefined);
@@ -315,8 +864,15 @@ if (self) {
     spawn(c, a, { detached: true, stdio: 'ignore', windowsHide: true }).unref();
   };
   const srv = http.createServer((req, res) => route(req, res).catch((e) => json(res, e.status || 500, { error: e.message })));
+  const listen = () => srv.listen(port, '127.0.0.1');
+  let retries = 0; // > 0 while waiting for a replaced dashboard to free the port
   srv.on('error', async (e) => {
     if (e.code !== 'EADDRINUSE') throw e;
+    if (retries) {
+      if (retries++ < 40) return setTimeout(listen, 100);
+      console.log(`Port ${port} is still in use after stopping the previous dashboard.`);
+      return process.exit(1);
+    }
     // Only a server that proves it holds the code we wrote is ours. The code itself is never sent,
     // so another program on the port learns nothing and the browser is not pointed at it.
     let code = '';
@@ -324,16 +880,30 @@ if (self) {
     const nonce = crypto.randomBytes(24).toString('base64url');
     const proof = await fetch(`${base}/api/proof?nonce=${nonce}`).then((r) => r.json(), () => null).catch(() => null);
     const ours = !!code && typeof proof?.proof === 'string' && proof.proof === proofFor(code, nonce);
-    if (ours) { console.log(`MCP Manager already running: ${linkFor(code)}`); openBrowser(code); }
+    if (ours && proof.build === BUILD) { console.log(`MCP Manager already running: ${linkFor(code)}`); openBrowser(code); }
+    else if (ours) {
+      // Same data folder, different code: stop it so the page and the API come from this version.
+      const r = await fetch(`${base}/api/shutdown`, { method: 'POST', headers: { authorization: `Bearer ${code}`, 'content-type': 'application/json' } }).catch(() => null);
+      if (r?.ok) { console.log('Replacing a dashboard running different code…'); retries = 1; return setTimeout(listen, 100); }
+      console.log(`A dashboard running older code is on ${base} and cannot be stopped from here; end that "node dashboard.mjs" process and run again.`);
+    }
     else console.log(`Port ${port} is used by another program. Set "dashboardPort" in ${CONFIG_PATH} to a free port.`);
-    setTimeout(() => process.exit(ours ? 0 : 1), 300);
+    setTimeout(() => process.exit(ours && proof.build === BUILD ? 0 : 1), 300);
   });
-  srv.listen(port, '127.0.0.1', () => {
+  listen();
+  srv.once('listening', () => {
+    // The vault unlock lives as long as this process: lock on every way out.
+    process.on('exit', () => { try { lockVault({ ownOnly: true }); } catch {} });
+    for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) process.on(sig, () => process.exit(0));
     accessCode = crypto.randomBytes(32).toString('base64url');
     fs.mkdirSync(DATA_DIR, { recursive: true, mode: DIR_MODE });
     fs.writeFileSync(TOKEN_FILE, accessCode, { mode: FILE_MODE });
     fs.chmodSync(TOKEN_FILE, FILE_MODE);
     console.log(`MCP Manager: ${linkFor(accessCode)}`);
     openBrowser(accessCode);
+    // Log retention: now and once a day while the dashboard runs.
+    const prune = () => { try { pruneLogs(loadConfig().logRetentionDays); } catch (e) { console.error(`log cleanup failed: ${e.message}`); } };
+    prune();
+    setInterval(prune, 86400_000).unref();
   });
 }

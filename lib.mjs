@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -8,7 +9,8 @@ export const ROOT = path.dirname(fileURLToPath(import.meta.url));
 export const DATA_DIR = process.env.MCP_MANAGER_HOME || path.join(os.homedir(), '.mcp-manager');
 export const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 export const LOG_DIR = path.join(DATA_DIR, 'logs');
-export const SECRET_RE = /(PASS|PWD|SECRET|TOKEN|KEY|AUTH|CREDENTIAL|CONN)/i;
+// Env names whose values are secrets: kept in the vault, shown as *** (not KEYS lists or CONNECT_TIMEOUT).
+export const SECRET_RE = /(PASS|PWD|SECRET|TOKEN|KEY(?!S)|AUTH|CREDENTIAL|CONN_?STR|CONNECTION_?STRING)/i;
 // Owner-only permissions on POSIX for config (passwords), logs and the dashboard token; Windows uses the profile ACL.
 export const DIR_MODE = 0o700;
 export const FILE_MODE = 0o600;
@@ -18,22 +20,23 @@ export const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 export const DEFAULT_CONFIG = {
   dashboardPort: 4500,
   logMaxChars: 200000,
+  logRetentionDays: 90, // older call logs are deleted by the dashboard
   servers: {},
-  sql: { server: 'sqlserver', active: '', profiles: {} },
-  mask: {
-    enabled: true,
-    columns: ['phone', 'mobile', 'sdt', 'email', 'cmnd', 'cccd', 'password', 'address'],
-    patterns: [
-      { name: 'email', regex: '[\\w.+-]+@[\\w-]+\\.[\\w.]+', replace: '***@***' },
-      { name: 'phone-vn', regex: '(?<!\\d)(\\+?84|0)\\d{9,10}(?!\\d)', replace: '0*********' },
-    ],
-  },
+  sql: { server: 'sql-server', active: '', profiles: {} },
+  // Built-in rules (mask.mjs) cover emails, phones, names, addresses, IDs, cards, VINs, secrets;
+  // columns: extra words masked as PII; keep: words never masked; patterns: regex -> replacement.
+  mask: { enabled: true, columns: ['sdt', 'cmnd', 'cccd'], keep: [], patterns: [] },
+  // Tool calls: writes = what non-read-only tools get without a rule (allow | ask | deny); rules = { server, tool, action }
+  // ("*" = any); quarantine = hide new/changed tool definitions until approved; validate = check arguments against inputSchema.
+  policy: { writes: 'allow', rules: [], quarantine: true, validate: true },
+  // Passphrase vault: an unlock lasts while the dashboard runs, at most this long.
+  vault: { lockAfterHours: 12 },
 };
 
 export function loadConfig() {
   if (!fs.existsSync(CONFIG_PATH)) return structuredClone(DEFAULT_CONFIG);
   const c = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
-  return { ...structuredClone(DEFAULT_CONFIG), ...c, sql: { ...DEFAULT_CONFIG.sql, ...c.sql }, mask: { ...DEFAULT_CONFIG.mask, ...c.mask } };
+  return { ...structuredClone(DEFAULT_CONFIG), ...c, sql: { ...DEFAULT_CONFIG.sql, ...c.sql }, mask: { ...DEFAULT_CONFIG.mask, ...c.mask }, policy: { ...structuredClone(DEFAULT_CONFIG.policy), ...c.policy }, vault: { ...DEFAULT_CONFIG.vault, ...c.vault } };
 }
 
 export function saveConfig(c) {
@@ -44,102 +47,19 @@ export function saveConfig(c) {
   fs.renameSync(tmp, CONFIG_PATH);
 }
 
-/** Effective spawn spec for a server, applying the active SQL profile. */
+// Built-in servers live in this folder; config paths say {{MCP_MANAGER_ROOT}} so a moved checkout keeps working.
+const ROOT_MARK = '{{MCP_MANAGER_ROOT}}';
+export const expandRoot = (v) => (typeof v === 'string' ? v.replaceAll(ROOT_MARK, ROOT.replaceAll('\\', '/')) : v);
+
+/** Effective spawn spec for a server: active SQL profile applied, {{MCP_MANAGER_ROOT}} expanded. */
 export function serverSpec(c, name, active = c.sql.active) {
   const s = c.servers[name];
   if (!s) throw new Error(`server "${name}" not in ${CONFIG_PATH}`);
   let env = { ...(s.env || {}) };
   if (name === c.sql.server && active && c.sql.profiles[active]) env = { ...env, ...c.sql.profiles[active] };
-  return { ...s, env };
-}
-
-// ---------- masking ----------
-/** Throws when mask rules are malformed; a bad rule must not be saved, because every proxy compiles it. */
-export function validateMask(mask) {
-  if (typeof mask?.enabled !== 'boolean') throw new Error('mask.enabled must be true or false');
-  if (!Array.isArray(mask.columns) || !mask.columns.every((x) => typeof x === 'string' && x.trim())) throw new Error('mask.columns must be a list of names');
-  if (!Array.isArray(mask.patterns)) throw new Error('mask.patterns must be a list');
-  for (const p of mask.patterns) {
-    if (typeof p?.regex !== 'string' || !p.regex || typeof p.replace !== 'string') throw new Error(`pattern "${p?.name ?? ''}" needs "name | regex | replacement"`);
-    new RegExp(p.regex, 'g');
-  }
-}
-function compile(mask) {
-  const cols = mask.columns.map((x) => x.toLowerCase());
-  const pats = mask.patterns.map((p) => ({ re: new RegExp(p.regex, 'g'), replace: p.replace }));
-  return { cols, pats };
-}
-const isCol = (name, m) => { const n = String(name).trim().toLowerCase(); return !!n && m.cols.some((c) => n.includes(c)); };
-
-/** Splits one table row on `delim`, keeping each cell's raw text; quotes protect delimiters (CSV). */
-function splitRow(line, delim) {
-  const cells = [];
-  let cur = '';
-  let quoted = false;
-  for (const ch of line) {
-    if (ch === '"' && delim !== '|') quoted = !quoted;
-    if (ch === delim && !quoted) { cells.push(cur); cur = ''; } else cur += ch;
-  }
-  cells.push(cur);
-  return cells;
-}
-const unquote = (s) => s.trim().replace(/^"(.*)"$/, '$1');
-const MD_SEP = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
-
-/** Masks cells of markdown / CSV / TSV tables whose header names a masked column. */
-function maskTables(text, m) {
-  if (!m.cols.length) return text;
-  const lines = text.split('\n');
-  const maskRow = (line, delim, hit) => splitRow(line, delim).map((cell, i) => (hit.has(i) && cell.trim() ? cell.replace(/\S.*\S|\S/, '***') : cell)).join(delim);
-  // Markdown: header row, separator row, then rows starting with "|".
-  for (let i = 0; i + 1 < lines.length; i++) {
-    if (!lines[i].includes('|') || !MD_SEP.test(lines[i + 1])) continue;
-    const hit = new Set(splitRow(lines[i], '|').flatMap((h, j) => (isCol(h, m) ? [j] : [])));
-    let j = i + 2;
-    for (; j < lines.length && lines[j].includes('|'); j++) if (hit.size) lines[j] = maskRow(lines[j], '|', hit);
-    i = j - 1;
-  }
-  // CSV/TSV: the whole text is one table whose first line is the header.
-  const rows = lines.filter((l) => l.trim());
-  const delim = rows[0]?.includes('\t') ? '\t' : ',';
-  const header = rows[0] ? splitRow(rows[0], delim) : [];
-  if (header.length > 1 && rows.length > 1 && rows.every((l) => splitRow(l, delim).length === header.length)) {
-    const hit = new Set(header.flatMap((h, j) => (isCol(unquote(h), m) ? [j] : [])));
-    if (hit.size) {
-      let seenHeader = false;
-      return lines.map((l) => (!l.trim() || !seenHeader ? ((seenHeader ||= !!l.trim()), l) : maskRow(l, delim, hit))).join('\n');
-    }
-  }
-  return lines.join('\n');
-}
-function maskString(s, m) {
-  // Tool output is often JSON or a table serialized into a string: mask it by structure first.
-  const t = s.trim();
-  if ((t.startsWith('{') || t.startsWith('[')) && t.length > 1) {
-    try {
-      const parsed = JSON.parse(t);
-      const masked = maskValue(parsed, m);
-      if (JSON.stringify(masked) !== JSON.stringify(parsed)) return JSON.stringify(masked, null, 2);
-    } catch {}
-  }
-  s = maskTables(s, m);
-  for (const p of m.pats) s = s.replace(p.re, p.replace);
-  return s;
-}
-function maskValue(v, m) {
-  if (typeof v === 'string') return maskString(v, m);
-  if (Array.isArray(v)) return v.map((x) => maskValue(x, m));
-  // fromEntries defines own properties, so a "__proto__" key from server JSON stays data.
-  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, x != null && typeof x !== 'object' && isCol(k, m) ? '***' : maskValue(x, m)]));
-  return v;
-}
-/**
- * Masks any JSON value (tool results and errors, args, log payloads) into a copy: every nested
- * string, including JSON and tables serialized inside strings. Returns the input when masking is off.
- */
-export function maskData(value, mask) {
-  if (!mask.enabled || value === undefined) return value;
-  return maskValue(value, compile(mask));
+  // A remote server runs as the stdio bridge remote.mjs, which reads url/headers/oauth from the config itself.
+  if (s.url) return { ...s, command: process.execPath, args: [path.join(ROOT, 'remote.mjs'), name], cwd: undefined, env };
+  return { ...s, command: expandRoot(s.command), args: (s.args || []).map(expandRoot), cwd: expandRoot(s.cwd), env };
 }
 
 // ---------- logging ----------
@@ -163,4 +83,43 @@ export function redactEnv(env = {}) {
   const o = {};
   for (const [k, v] of Object.entries(env)) o[k] = SECRET_RE.test(k) && v ? '***' : v;
   return o;
+}
+
+/** Spawn a server or a user command; Windows needs a shell for .cmd/.bat shims such as npx. */
+export function spawnCommand(command, args = [], opts = {}) {
+  const needsShell = process.platform === 'win32' && !/\.(exe|com)$/i.test(command) && !/(^|[\\/])node$/i.test(command);
+  if (!needsShell) return spawn(command, args, opts);
+  const q = (a) => (/[\s"&|<>^]/.test(a) ? `"${String(a).replaceAll('"', '\\"')}"` : a);
+  return spawn([command, ...args].map(q).join(' '), [], { ...opts, shell: true });
+}
+
+/** Read one line from the terminal without echoing it; piped stdin is read as-is. */
+export async function readHidden(prompt) {
+  const stdin = process.stdin;
+  if (!stdin.isTTY) {
+    let data = '';
+    for await (const chunk of stdin) data += chunk;
+    return data.replace(/\r?\n$/, '');
+  }
+  process.stderr.write(prompt);
+  stdin.setRawMode(true);
+  stdin.setEncoding('utf8');
+  stdin.resume();
+  const { promise, resolve, reject } = Promise.withResolvers();
+  let value = '';
+  const finish = () => {
+    stdin.off('data', onData);
+    stdin.setRawMode(false);
+    stdin.pause();
+    process.stderr.write('\n');
+  };
+  const onData = (chunk) => {
+    for (const ch of chunk) {
+      if (ch === '\r' || ch === '\n') return finish(), resolve(value);
+      if (ch === '\u0003') return finish(), reject(new Error('cancelled'));
+      value = ch === '\u007f' || ch === '\b' ? value.slice(0, -1) : value + ch;
+    }
+  };
+  stdin.on('data', onData);
+  return promise;
 }

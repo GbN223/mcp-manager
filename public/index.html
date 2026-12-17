@@ -127,6 +127,7 @@ const api = async (path, opt = {}) => {
   if (r.status === 401) {
     clearInterval(timer);
     $('#main').innerHTML = '<div class="card"><b>Access code missing or expired.</b><p class="muted">Open the dashboard with <code>node dashboard.mjs open</code> (or the MCP Manager shortcut), or use the link printed by <code>node dashboard.mjs serve</code>.</p></div>';
+    throw Object.assign(new Error(j.error), { shown: true });
   }
   if (!r.ok) throw new Error(j.error || r.status);
   return j;
@@ -134,13 +135,17 @@ const api = async (path, opt = {}) => {
 const toast = (t) => { const e = $('#toast'); e.textContent = t; e.style.display = 'block'; setTimeout(() => (e.style.display = 'none'), 2500); };
 let cfg, tab = 'logs', timer;
 
-const TABS = { logs: "Call log", agents: "Agents", servers: "MCP servers", sql: "SQL profiles", mask: "Data masking" };
+const TABS = { logs: "Call log", approvals: "Approvals", health: "Health", agents: "Agents", servers: "MCP servers", sql: "SQL profiles", mask: "Data masking", vault: "Vault", tools: "Tools" };
 const HERO = {
   logs: ["Call log.", "Every MCP query and the data it returned — before it reaches the AI."],
   agents: ["Agents.", "One MCP setup, shared by omp, Claude Code, Codex and Antigravity."],
   servers: ["MCP servers.", "Add, edit, enable or disable. Applies to every installed agent."],
   sql: ["SQL profiles.", "Multiple servers, switchable mid-session."],
   mask: ["Data masking.", "Sensitive values are masked before they leave this machine."],
+  tools: ["Tools.", "Health checks and one-click actions, run with each server's env."],
+  approvals: ["Approvals.", "Held calls, quarantined tool definitions, and the policy that decides them."],
+  health: ["Health.", "Calls, errors and latency per tool, from the call log."],
+  vault: ["Vault.", "Where secrets are kept, who decrypted them, and when."],
 };
 function nav() {
   $('#nav').innerHTML = Object.entries(TABS).map(([k, v]) => `<button data-t="${k}" class="${k === tab ? 'on' : ''}">${v}</button>`).join(' ');
@@ -149,7 +154,18 @@ function nav() {
   $("#tabTitle").textContent = "MCP"; $("#heroTitle").textContent = HERO[tab][0]; $("#heroSub").textContent = HERO[tab][1];
 }
 async function reload() { cfg = await api('config'); }
-async function render() { clearInterval(timer); await reload(); nav(); ({ logs, agents, servers, sql, mask })[tab](); }
+async function render() {
+  clearInterval(timer);
+  try {
+    await reload(); nav();
+    if (cfg.vault.locked) return unlockScreen();
+    await ({ logs, approvals, health, agents, servers, sql, mask, vault, tools })[tab]();
+  }
+  catch (e) {
+    if (e.shown) return;
+    $('#main').innerHTML = `<div class="card"><b>Could not load this tab.</b><p class="muted">${esc(e.message)}. If the dashboard was just updated, run <code>node dashboard.mjs open</code> again to restart it.</p></div>`;
+  }
+}
 
 // ---------- agents ----------
 function agents() {
@@ -168,8 +184,9 @@ function agents() {
         ${a.importable.length ? '<button class="ghost" data-op="import">Import MCPs</button>' : ''}
         <button data-op="skill">${a.skill ? 'Update skill' : 'Install skill'}</button>
         ${a.proxied.length ? '<button class="danger" data-op="uninstall">Remove proxy</button>' : ''}
-      </div></div>`).join('')}</div>`;
+      </div></div>`).join('')}</div>${projectsHtml()}`;
   $('#main').onclick = async (e) => {
+    if (e.target.dataset.pop) return projectOp(e.target);
     const op = e.target.dataset.op; const card = e.target.closest('[data-a]');
     if (!op || !card) return;
     const name = cfg.agents.find((a) => a.id === card.dataset.a).name;
@@ -179,6 +196,44 @@ function agents() {
     catch (err) { toast('Error: ' + err.message); }
     render();
   };
+}
+
+// Project-level host configs (.mcp.json, .opencode, .codex, .grok, .zcode inside a repo).
+const projTag = { proxied: 'acc', missing: 'warn', other: '' };
+function projectsHtml() {
+  const ps = Object.entries(cfg.projects || {});
+  return `<div class="toolbar" style="margin:28px 0 8px"><b>Projects</b><button data-pop="add">+ Add project</button></div>
+    <p class="muted">Repo-level MCP configs; every entry launches the proxy, so secrets and masking stay here.</p>
+    <div class="grid">${ps.map(([d, p]) => `<div class="card" data-p="${esc(d)}">
+      <div class="toolbar"><code>${esc(d)}</code></div>
+      <div class="kv"><span>Hosts</span><div class="checks">${cfg.projectHosts.map((h) => `<label><input type="checkbox" data-ph="${h}" ${p.hosts.includes(h) ? 'checked' : ''}>${h}</label>`).join('')}</div></div>
+      <div class="kv"><span>Servers</span><div class="checks">${Object.keys(cfg.servers).map((n) => `<label><input type="checkbox" data-ps="${esc(n)}" ${p.servers.includes(n) ? 'checked' : ''}>${esc(n)}</label>`).join('')}</div></div>
+      ${p.status.map((s) => s.host ? `<div class="kv"><span>${esc(s.host)}</span><span>${Object.entries(s.servers).map(([n, v]) => `<span class="tag ${projTag[v] ?? ''}">${esc(n)}: ${v}</span>`).join(' ') || '—'}${s.error ? ` <span class="tag bad">${esc(s.error)}</span>` : ''}</span></div>` : `<p class="muted">${esc(s.error)}</p>`).join('')}
+      <div class="toolbar" style="margin:16px 0 0">
+        <button data-pop="save">Save</button>
+        <button class="primary" data-pop="install">Install</button>
+        <button class="ghost" data-pop="uninstall">Uninstall</button>
+        <button class="danger" data-pop="remove">Remove</button>
+      </div></div>`).join('')}</div>`;
+}
+async function projectOp(btn) {
+  const op = btn.dataset.pop;
+  const card = btn.closest('[data-p]');
+  try {
+    if (op === 'add') {
+      const d = prompt('Absolute project folder');
+      if (!d) return;
+      await api('projects/' + encodeURIComponent(d), { method: 'PUT', body: { hosts: [], servers: [] } });
+      toast('Added. Pick hosts and servers, then Save and Install.');
+    } else {
+      const url = 'projects/' + encodeURIComponent(card.dataset.p);
+      if (op === 'save') await api(url, { method: 'PUT', body: { hosts: [...card.querySelectorAll('[data-ph]:checked')].map((x) => x.dataset.ph), servers: [...card.querySelectorAll('[data-ps]:checked')].map((x) => x.dataset.ps) } });
+      else if (op === 'remove') { if (!confirm('Remove the proxy entries and forget this project?')) return; await api(url, { method: 'DELETE' }); }
+      else await api(`${url}/${op}`, { method: 'POST' });
+      toast(op === 'save' ? 'Saved. Click Install to write the host configs.' : 'Done. Restart the agents opened in that folder.');
+    }
+  } catch (err) { toast('Error: ' + err.message); }
+  render();
 }
 
 // ---------- logs ----------
@@ -233,7 +288,7 @@ async function logs() {
     if ($('#calls').checked) rs = rs.filter((r) => r.dir === 'call');
     const html = rs.map((r) => {
       const key = r.session + ':' + r.id + ':' + r.ts;
-      const st = r.dir === 'event' ? `<span class="tag">${esc(r.event)}</span>` : r.error || r.result?.isError ? '<span class="tag bad">error</span>' : r.dir === 'req' ? '<span class="tag warn">running</span>' : '<span class="tag ok">ok</span>';
+      const st = r.dir === 'event' ? `<span class="tag">${esc(r.event)}</span>` : r.blocked ? `<span class="tag warn">${esc(r.blocked)}</span>` : r.error || r.result?.isError ? '<span class="tag bad">error</span>' : r.dir === 'req' ? '<span class="tag warn">running</span>' : '<span class="tag ok">ok</span>';
       const head = `<tr class="row${open.has(key) ? ' open' : ''}" data-k="${esc(key)}"><td>${r.ts.slice(11, 19)}</td><td>${esc(r.server)}</td><td>${esc(r.profile || '—')}</td><td>${esc(r.tool || r.method || '')}</td><td>${fmtArgs(r.args)}</td><td>${r.ms ?? ''}</td><td><div class="st">${st}${r.masked ? '<span class="tag acc">masked</span>' : ''}</div></td></tr>`;
       if (!open.has(key)) return head;
       const sent = r.error ? `<pre>${esc(JSON.stringify(r.error, null, 2))}</pre>` : showResult(resultText(r.result));
@@ -271,11 +326,16 @@ function servers() {
           <label><input type="checkbox" data-f="enabled" ${s.enabled !== false ? 'checked' : ''}> enabled</label>
           <span style="flex:1"></span><button class="primary" data-save>Save</button><button class="danger" data-del>Delete</button></div>
         <div class="kv"><span>Agents</span><div class="checks">${cfg.agents.map((a) => `<label><input type="checkbox" data-agent="${a.id}" ${s.agents?.includes(a.id) ? "checked" : ""}>${esc(a.name)}</label>`).join("")}</div></div>
-        <div class="kv"><span>command</span><input data-f="command" value="${esc(s.command)}"></div>
+        <div class="kv"><span>url (remote)</span><input data-f="url" value="${esc(s.url || '')}" placeholder="https://… — a Streamable HTTP MCP server; leave empty for a local command"></div>
+        ${s.url ? `<div class="kv"><span>headers</span><div><div data-headers>${envRows(s.headers)}</div><button data-addhdr>+ header</button></div></div>
+        <div class="kv"><span>OAuth</span><div><div class="toolbar" style="margin:0"><label><input type="checkbox" data-f="oauthOn" ${s.oauth ? 'checked' : ''}> sign in with OAuth</label>
+          ${s.oauth ? `${s.signedInAt ? `<span class="tag ok">signed in ${esc(s.signedInAt.slice(0, 10))}</span>` : '<span class="tag warn">not signed in</span>'}<button class="primary" data-signin>Sign in</button>${s.signedInAt ? '<button class="ghost" data-signout>Sign out</button>' : ''}` : ''}</div>
+          <div class="toolbar" style="margin:6px 0 0"><input data-f="clientId" value="${esc(s.oauth?.clientId || '')}" placeholder="client id (empty: register automatically)"><input data-f="clientSecret" value="${esc(s.oauth?.clientSecret || '')}" placeholder="client secret (optional)"><input data-f="scope" value="${esc(s.oauth?.scope || '')}" placeholder="scope (optional)"></div></div></div>` : ''}
+        <div class="kv"><span>command</span><input data-f="command" value="${esc(s.command || '')}"></div>
         <div class="kv"><span>args (JSON)</span><input data-f="args" value="${esc(JSON.stringify(s.args || []))}"></div>
         <div class="kv"><span>cwd</span><input data-f="cwd" value="${esc(s.cwd || '')}"></div>
         <div class="kv"><span>timeout (ms)</span><input data-f="timeout" value="${esc(s.timeout || '')}"></div>
-        <div class="muted" style="margin-top:16px">env (value *** = keep stored secret)</div><div data-env>${envRows(s.env)}</div><button data-addenv>+ env</button>
+        <div class="muted" style="margin-top:16px">env (values of *PASS* / *TOKEN* / *KEY* / *SECRET*… names are stored encrypted in the vault; *** = keep stored)</div><div data-env>${envRows(s.env)}</div><button data-addenv>+ env</button>
       </div>`;
     }).join('')}</div>`;
   $('#add').onclick = async () => { const n = prompt('Server name'); if (n) { await api('servers/' + encodeURIComponent(n), { method: 'PUT', body: { command: "node", args: [], env: {}, enabled: true, agents: [] } }); render(); } };
@@ -284,12 +344,30 @@ function servers() {
     const n = card.dataset.n;
     if (e.target.dataset.rm !== undefined) return e.target.parentElement.remove();
     if (e.target.dataset.addenv !== undefined) return $('[data-env]', card).insertAdjacentHTML('beforeend', envRows({ '': '' }));
+    if (e.target.dataset.addhdr !== undefined) return $('[data-headers]', card).insertAdjacentHTML('beforeend', envRows({ '': '' }));
     if (e.target.dataset.del !== undefined && confirm('Remove ' + n + ' from the manager?')) { await api('servers/' + encodeURIComponent(n), { method: 'DELETE' }); return render(); }
+    if (e.target.dataset.signout !== undefined) { try { await api(`servers/${encodeURIComponent(n)}/signout`, { method: 'POST' }); toast('Signed out'); } catch (err) { toast('Error: ' + err.message); } return render(); }
+    if (e.target.dataset.signin !== undefined) {
+      // Open the tab now: a window opened after the request returns would be blocked as a pop-up.
+      const w = window.open('about:blank', '_blank');
+      try {
+        const r = await api(`servers/${encodeURIComponent(n)}/signin`, { method: 'POST' });
+        if (r.signedIn) { w?.close(); toast('Already signed in'); return render(); }
+        if (w) w.location = r.url; else location.assign(r.url);
+        toast('Finish the sign-in in the new tab, then come back here.');
+      } catch (err) { w?.close(); toast('Error: ' + err.message); }
+      return;
+    }
     if (e.target.dataset.save !== undefined) {
       const f = (k) => $(`[data-f="${k}"]`, card);
       let args; try { args = JSON.parse(f('args').value || '[]'); } catch { return toast('args must be a JSON array'); }
       const body = { command: f('command').value, args, env: readEnv($('[data-env]', card)), enabled: f("enabled").checked, agents: [...card.querySelectorAll("[data-agent]:checked")].map((x) => x.dataset.agent) };
       const old = cfg.servers[n]; if (old.codexExtra) body.codexExtra = old.codexExtra;
+      if (f('url').value.trim()) {
+        body.url = f('url').value.trim();
+        if ($('[data-headers]', card)) body.headers = readEnv($('[data-headers]', card));
+        if (f('oauthOn')?.checked) body.oauth = Object.fromEntries(['clientId', 'clientSecret', 'scope'].map((k) => [k, f(k).value.trim()]).filter(([, v]) => v));
+      }
       if (f('cwd').value) body.cwd = f('cwd').value;
       if (f('timeout').value) body.timeout = Number(f('timeout').value);
       await api('servers/' + encodeURIComponent(n), { method: 'PUT', body });
@@ -300,6 +378,8 @@ function servers() {
 
 // ---------- sql profiles ----------
 const SQL_KEYS = ['MSSQL_SERVER', 'MSSQL_PORT', 'MSSQL_USER', 'MSSQL_PASSWORD', 'MSSQL_DATABASE', 'MSSQL_ENCRYPT', 'MSSQL_READ_ONLY'];
+// Template rows: the variables existing profiles use (e.g. DB_* for the DBA plugin), else the MSSQL_* set.
+const sqlKeys = () => { const ks = [...new Set(Object.values(cfg.sql.profiles).flatMap(Object.keys))]; return ks.length ? ks : SQL_KEYS; };
 function sql() {
   const ps = cfg.sql.profiles;
   $('#main').innerHTML = `
@@ -310,7 +390,7 @@ function sql() {
     <div class="grid">${Object.entries(ps).map(([n, p]) => `<div class="card" data-n="${esc(n)}">
       <div class="toolbar"><b>${esc(n)}</b> ${n === cfg.sql.active ? '<span class="tag ok">default</span>' : `<button class="ghost" data-act>Set default</button>`}
         <span style="flex:1"></span><button class="primary" data-save>Save</button><button class="danger" data-del>Delete</button></div>
-      <div data-env>${envRows(Object.fromEntries([...SQL_KEYS.map((k) => [k, p[k] ?? '']), ...Object.entries(p)]))}</div>
+      <div data-env>${envRows(Object.fromEntries([...sqlKeys().map((k) => [k, p[k] ?? '']), ...Object.entries(p)]))}</div>
       <button data-addenv>+ variable</button></div>`).join('')}</div>`;
   $('#sqlsrv').onchange = async (e) => { await api('sql/settings', { method: 'PUT', body: { server: e.target.value } }); render(); };
   $('#addp').onclick = async () => { const n = prompt('Profile name (e.g. crm-prod)'); if (n) { await api('sql/profiles/' + encodeURIComponent(n), { method: 'PUT', body: { MSSQL_PORT: '1433', MSSQL_ENCRYPT: 'true', MSSQL_READ_ONLY: 'true' } }); render(); } };
@@ -333,17 +413,199 @@ function mask() {
   const m = cfg.mask;
   $('#main').innerHTML = `<div class="card">
     <label><input type="checkbox" id="men" ${m.enabled ? 'checked' : ''}> Mask data before sending it to the AI</label>
-    <p class="muted">Columns: any JSON key or table column whose name <i>contains</i> one of these words becomes ***. One word per line.</p>
-    <textarea id="mcols">${esc(m.columns.join('\n'))}</textarea>
-    <p class="muted">Regex patterns: applied to every string in the result. One per line: <code>name | regex | replacement</code></p>
+    <p class="muted">Built in: columns / JSON keys / table headers named like emails, phones, names, addresses, birth dates, ID and card numbers, VINs become keyed tokens (<code>EMAIL_1a2b3c4d5e</code>: equal input, equal token); passwords, tokens and keys become <code>[REDACTED]</code>; emails, phones and card numbers inside any other text become tokens. ID, flag and metadata columns (<code>…Id</code>, <code>Is…</code>, <code>…Type</code>, <code>…Date</code>, <code>…Code</code>) stay.</p>
+    <p class="muted">Extra columns: a name that <i>contains</i> one of these words is also masked (as <code>PII_…</code>). One word per line.</p>
+    <textarea id="mcols">${esc((m.columns || []).join('\n'))}</textarea>
+    <p class="muted">Keep: a name that <i>contains</i> one of these words is never masked. One word per line.</p>
+    <textarea id="mkeep">${esc((m.keep || []).join('\n'))}</textarea>
+    <p class="muted">Regex patterns: applied last to every string. One per line: <code>name | regex | replacement</code></p>
     <textarea id="mpats" style="min-height:140px">${esc(m.patterns.map((p) => `${p.name} | ${p.regex} | ${p.replace}`).join('\n'))}</textarea>
     <p><button id="msave" class="primary">Save</button> <span class="muted">Running proxies pick this up within ~1 second.</span></p></div>`;
   $('#msave').onclick = async () => {
     const patterns = $('#mpats').value.split('\n').filter((l) => l.trim()).map((l) => { const [name, regex, replace] = l.split(' | '); return { name: name.trim(), regex, replace: replace ?? '***' }; });
-    try { await api('mask', { method: 'PUT', body: { enabled: $('#men').checked, columns: $('#mcols').value.split('\n').map((s) => s.trim()).filter(Boolean), patterns } }); toast('Saved'); render(); }
+    const lines = (id) => $(id).value.split('\n').map((s) => s.trim()).filter(Boolean);
+    try { await api('mask', { method: 'PUT', body: { enabled: $('#men').checked, columns: lines('#mcols'), keep: lines('#mkeep'), patterns } }); toast('Saved'); render(); }
     catch (e) { toast('Error: ' + e.message); }
   };
 }
+
+// ---------- approvals ----------
+async function approvals() {
+  const p = cfg.policy;
+  $('#main').innerHTML = `<div class="card"><div class="toolbar"><b>Held calls</b><span class="muted">The agent was told to retry after you decide. An approval covers that exact call (same arguments) once, for 10 minutes.</span></div><div id="held"></div></div>
+    <div class="card"><div class="toolbar"><b>Quarantined tools</b><span class="muted">New or changed tool definitions stay hidden from agents until approved. A server's first listing is trusted.</span></div><div id="quar"></div></div>
+    <div class="card"><b>Policy</b>
+      <div class="kv"><span>Tools not marked read-only</span><select id="pwrites">${['allow', 'ask', 'deny'].map((v) => `<option ${p.writes === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+      <div class="kv"><span>Checks</span><div class="checks"><label><input type="checkbox" id="pquar" ${p.quarantine ? 'checked' : ''}> quarantine new/changed tools</label><label><input type="checkbox" id="pval" ${p.validate ? 'checked' : ''}> validate arguments against the tool schema</label></div></div>
+      <p class="muted">Rules, one per line: <code>server | tool | allow|ask|deny</code>; <code>*</code> = any. Most specific wins: server+tool, then server+*, then *+tool. Example: <code>sql-server | execute_sql_query | ask</code></p>
+      <textarea id="prules">${esc(p.rules.map((r) => `${r.server} | ${r.tool} | ${r.action}`).join('\n'))}</textarea>
+      <p><button id="psave" class="primary">Save policy</button> <span class="muted">Running proxies pick this up within ~1 second.</span></p></div>`;
+  let last = '';
+  const load = async () => {
+    const g = await api('guard');
+    const html = (g.approvals.length ? `<table class="data"><thead><tr><th>Time</th><th>Server</th><th>Tool</th><th>Arguments</th><th>Status</th><th></th></tr></thead><tbody>${g.approvals.map((a) =>
+      `<tr data-ap="${esc(a.id)}"><td>${esc(a.ts.slice(11, 19))}</td><td>${esc(a.server)}</td><td>${esc(a.tool)}</td><td>${fmtArgs(a.args)}</td><td><span class="tag ${a.status === 'pending' ? 'warn' : a.status === 'approved' ? 'ok' : 'bad'}">${esc(a.status)}</span></td>
+        <td>${a.status === 'pending' ? '<button class="primary" data-v="approve">Approve once</button> <button class="danger" data-v="deny">Deny</button>' : ''}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Nothing waiting.</p>')
+      + '\u0000' + (g.quarantine.length ? `<table class="data"><thead><tr><th>Server</th><th>Tool</th><th>Change</th><th>Definition</th><th></th></tr></thead><tbody>${g.quarantine.map((q) =>
+      `<tr data-qs="${esc(q.server)}" data-qn="${esc(q.name)}" data-qf="${esc(q.fp)}"><td>${esc(q.server)}</td><td>${esc(q.name)}</td><td><span class="tag warn">${esc(q.kind)}</span></td>
+        <td><details><summary>${esc((q.tool.description || '').slice(0, 160))}</summary><pre>${esc(JSON.stringify(q.tool, null, 2))}</pre></details></td><td><button class="primary" data-q>Approve</button></td></tr>`).join('')}</tbody></table>` : '<p class="muted">No quarantined tools.</p>');
+    if (html === last) return;
+    last = html;
+    const [held, quar] = html.split('\u0000');
+    $('#held').innerHTML = held; $('#quar').innerHTML = quar;
+  };
+  $('#main').onclick = async (e) => {
+    const t = e.target;
+    try {
+      if (t.dataset.v) { await api('approvals/' + t.closest('[data-ap]').dataset.ap, { method: 'POST', body: { verdict: t.dataset.v } }); toast(t.dataset.v === 'approve' ? 'Approved. The agent can retry the call now.' : 'Denied.'); }
+      else if (t.dataset.q !== undefined) { const r = t.closest('[data-qs]'); await api('quarantine/' + encodeURIComponent(r.dataset.qs), { method: 'POST', body: { name: r.dataset.qn, fp: r.dataset.qf } }); toast('Approved. Agents see the tool after they re-list.'); }
+      else if (t.id === 'psave') {
+        const rules = $('#prules').value.split('\n').filter((l) => l.trim()).map((l) => { const [server, tool, action] = l.split('|').map((s) => s.trim()); return { server, tool, action }; });
+        await api('policy', { method: 'PUT', body: { writes: $('#pwrites').value, quarantine: $('#pquar').checked, validate: $('#pval').checked, rules } });
+        toast('Policy saved'); return render();
+      } else return;
+      last = ''; await load();
+    } catch (err) { toast('Error: ' + err.message); }
+  };
+  await load();
+  timer = setInterval(load, 2000);
+}
+
+// ---------- health ----------
+async function health() {
+  $('#main').innerHTML = `<div class="toolbar">
+      <select id="days">${[[1, 'Today'], [7, 'Last 7 days'], [31, 'Last 31 days']].map(([d, l]) => `<option value="${d}" ${d === 7 ? 'selected' : ''}>${l}</option>`).join('')}</select>
+      <button data-x="json">Export JSON</button><button data-x="csv">Export CSV</button>
+      <span style="flex:1"></span><span class="muted">Keep call logs for</span><input id="ret" type="number" min="1" max="3650" style="width:80px" value="${esc(cfg.logRetentionDays)}"><span class="muted">days</span><button id="retsave">Save</button>
+    </div><div id="hres"></div>`;
+  const load = async () => {
+    const s = await api('stats?days=' + $('#days').value);
+    const sum = s.tools.reduce((o, t) => ({ calls: o.calls + t.calls, errors: o.errors + t.errors, blocked: o.blocked + t.blocked }), { calls: 0, errors: 0, blocked: 0 });
+    const max = Math.max(1, ...s.daily.map((d) => d.calls));
+    $('#hres').innerHTML = `<div class="grid">
+        <div class="card"><b>${sum.calls}</b><div class="muted">calls ${esc(s.from)} – ${esc(s.to)}</div></div>
+        <div class="card"><b>${sum.errors}</b><div class="muted">errors (${sum.calls ? (100 * sum.errors / sum.calls).toFixed(1) : 0}%)</div></div>
+        <div class="card"><b>${sum.blocked}</b><div class="muted">blocked by policy, quarantine or validation</div></div>
+        <div class="card"><b>${s.servers.reduce((n, x) => n + x.exits + x.startFailures, 0)}</b><div class="muted">server exits / failed starts${s.servers.length ? ': ' + esc(s.servers.map((x) => `${x.server} ${x.exits}/${x.startFailures}`).join(', ')) : ''}</div></div></div>
+      ${s.daily.length > 1 ? `<div class="card"><b>Per day</b><table class="data"><tbody>${s.daily.map((d) => `<tr><td style="width:110px">${esc(d.date)}</td><td><div style="height:10px;background:#0071e3;border-radius:3px;width:${(100 * d.calls / max).toFixed(1)}%"></div></td><td style="width:220px">${d.calls} calls · ${d.errors} errors · ${d.blocked} blocked</td></tr>`).join('')}</tbody></table></div>` : ''}
+      <div class="table-card"><table class="data"><thead><tr><th>Server</th><th>Tool</th><th>Calls</th><th>Errors</th><th>Blocked</th><th>p50 ms</th><th>p95 ms</th><th>max ms</th><th>Last error</th></tr></thead><tbody>${s.tools.map((t) =>
+        `<tr><td>${esc(t.server)}</td><td>${esc(t.tool)}</td><td>${t.calls}</td><td>${t.errors ? `<span class="tag bad">${t.errors} · ${(100 * t.errorRate).toFixed(0)}%</span>` : 0}</td><td>${t.blocked}</td><td>${t.p50 ?? ''}</td><td>${t.p95 ?? ''}</td><td>${t.max ?? ''}</td>
+        <td title="${esc(t.lastError?.text)}">${t.lastError ? `${esc(t.lastError.ts.slice(0, 16).replace('T', ' '))} ${esc(t.lastError.text.slice(0, 120))}` : ''}</td></tr>`).join('') || '<tr><td colspan="9" class="muted">No tool calls in this period.</td></tr>'}</tbody></table></div>`;
+  };
+  $('#days').onchange = load;
+  $('#retsave').onclick = async () => {
+    try { const r = await api('retention', { method: 'PUT', body: { days: Number($('#ret').value) } }); toast(`Saved${r.pruned.length ? `; deleted ${r.pruned.length} old log files` : ''}`); }
+    catch (err) { toast('Error: ' + err.message); }
+  };
+  $('#main').onclick = async (e) => {
+    const x = e.target.dataset.x; if (!x) return;
+    try {
+      const r = await fetch(`/api/stats?days=${$('#days').value}&format=${x}`, { headers: { authorization: 'Bearer ' + accessCode } });
+      if (!r.ok) throw new Error((await r.json()).error);
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(await r.blob()); a.download = `mcp-usage-${$('#days').value}d.${x}`; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    } catch (err) { toast('Error: ' + err.message); }
+  };
+  await load();
+}
+
+// ---------- vault ----------
+function unlockScreen() {
+  $('#main').innerHTML = `<div class="card" style="max-width:520px"><b>The vault is locked.</b>
+    <p class="muted">Agents cannot use any MCP server until you unlock it. The unlock lasts while this dashboard runs, at most ${esc(cfg.vault.lockAfterHours)} hours.</p>
+    <div class="toolbar"><input id="vpass" type="password" placeholder="Vault passphrase" autocomplete="current-password" style="flex:1"><button id="vgo" class="primary">Unlock</button></div></div>`;
+  const go = async () => {
+    try { await api('vault/unlock', { method: 'POST', body: { passphrase: $('#vpass').value } }); toast('Unlocked'); render(); }
+    catch (err) { toast('Error: ' + err.message); $('#vpass').select(); }
+  };
+  $('#vgo').onclick = go;
+  $('#vpass').onkeydown = (e) => { if (e.key === 'Enter') go(); };
+  $('#vpass').focus();
+}
+async function vault() {
+  const v = await api('vault');
+  const mode = { none: 'no vault yet', os: 'key in the Windows / OS credential store (opens without a prompt)', passphrase: 'passphrase (unlocked in this dashboard)', error: 'error: ' + v.error }[v.mode];
+  $('#main').innerHTML = `<div class="card">
+      <div class="kv"><span>Protection</span><span>${esc(mode)}</span></div>
+      ${v.mode === 'passphrase' ? `<div class="kv"><span>Unlocked until</span><span>${esc(v.until ? v.until.replace('T', ' ').slice(0, 16) + ' UTC, or until this dashboard stops' : '—')}</span></div>` : ''}
+      <div class="kv"><span>Lock after (hours)</span><div class="toolbar" style="margin:0"><input id="vhours" type="number" min="1" max="720" style="width:90px" value="${esc(cfg.vault.lockAfterHours)}"><button id="vhsave">Save</button></div></div>
+      ${v.mode === 'passphrase'
+        ? `<div class="kv"><span>Change passphrase</span><div class="toolbar" style="margin:0"><input id="vold" type="password" placeholder="current" autocomplete="current-password"><input id="vnew" type="password" placeholder="new (min 8)" autocomplete="new-password"><input id="vnew2" type="password" placeholder="new, again" autocomplete="new-password"><button id="vchange">Change</button></div></div>
+           <p><button id="vlock" class="danger">Lock now</button> <span class="muted">Running agents lose their MCP servers within ~5 seconds.</span></p>`
+        : `<div class="kv"><span>Require a passphrase</span><div class="toolbar" style="margin:0"><input id="vnew" type="password" placeholder="passphrase (min 8)" autocomplete="new-password"><input id="vnew2" type="password" placeholder="again" autocomplete="new-password"><button id="vprotect" class="primary">Protect</button></div></div>
+           <p class="muted">Afterwards agents can use MCP servers only while MCP Manager is open and unlocked. The passphrase is stored nowhere: if you forget it, only a backup (<code>secrets export</code>) brings the secrets back.</p>`}
+    </div>
+    <div class="table-card"><table class="data"><thead><tr><th>Time (UTC)</th><th>Operation</th><th>By</th><th>Secrets</th><th>Result</th></tr></thead><tbody>${v.audit.map((r) =>
+      `<tr><td>${esc(r.ts.slice(11, 19))}</td><td>${esc(r.op)}</td><td>${esc(r.actor)} <span class="muted">#${esc(r.pid)}</span></td><td>${esc(Array.isArray(r.ids) ? r.ids.join(', ') : r.ids ?? '')}</td><td>${r.ok === false ? `<span class="tag bad">${esc(r.error)}</span>` : '<span class="tag ok">ok</span>'}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">No vault access today.</td></tr>'}</tbody></table></div>`;
+  const twice = () => { if ($('#vnew').value !== $('#vnew2').value) throw new Error('the two new passphrases differ'); return $('#vnew').value; };
+  $('#main').onclick = async (e) => {
+    try {
+      if (e.target.id === 'vprotect') { if (!confirm('Require the passphrase from now on?')) return; await api('vault/protect', { method: 'POST', body: { passphrase: twice() } }); toast('Protected and unlocked'); }
+      else if (e.target.id === 'vchange') { await api('vault/passphrase', { method: 'POST', body: { old: $('#vold').value, passphrase: twice() } }); toast('Passphrase changed'); }
+      else if (e.target.id === 'vlock') { await api('vault/lock', { method: 'POST' }); toast('Locked'); }
+      else if (e.target.id === 'vhsave') { await api('vault/settings', { method: 'PUT', body: { lockAfterHours: Number($('#vhours').value) } }); toast('Saved; applies at the next unlock'); }
+      else return;
+      render();
+    } catch (err) { toast('Error: ' + err.message); }
+  };
+}
+
+// ---------- tools ----------
+async function tools() {
+  const acts = await api('actions');
+  $('#main').innerHTML = `<div class="card">
+      <div class="toolbar"><b>Doctor</b><button id="doc" class="primary">Run doctor</button><span class="muted" id="docnote">Starts every enabled server once; may take tens of seconds.</span></div>
+      <div id="docres"></div></div>
+    <div class="grid">${acts.map((a) => `<div class="card" data-act="${esc(a.name)}">
+      <div class="toolbar"><b>${esc(a.label)}</b>${a.server ? `<span class="tag">env: ${esc(a.server)}</span>` : ''}<span style="flex:1"></span><button class="primary" data-run>Run</button></div>
+      <code>${esc([a.command, ...a.args].join(' '))}</code>
+      <div class="kv"><span>Folder</span><div class="toolbar" style="margin:0">
+        <input data-cwd data-default="${esc(a.cwd)}" list="cwds-${esc(a.name)}" style="flex:1" value="${esc(recentCwds(a.name)[0] || a.cwd)}" placeholder="${esc(a.cwd || 'the dashboard folder')}">
+        <datalist id="cwds-${esc(a.name)}">${[...new Set([...recentCwds(a.name), a.cwd].filter(Boolean))].map((d) => `<option value="${esc(d)}">`).join('')}</datalist>
+        <button data-pick>Browse…</button></div></div>
+      <pre data-out hidden></pre></div>`).join('') || '<p class="muted">No actions. Add them to <code>"actions"</code> in config.json: <code>{ "name": { "label", "server", "cwd", "command", "args" } }</code>.</p>'}</div>`;
+  $('#doc').onclick = async (e) => {
+    e.target.disabled = true; $('#docnote').textContent = 'Running…';
+    try {
+      const r = await api('doctor');
+      $('#docnote').textContent = r.ok ? 'All checks passed.' : 'Some checks failed.';
+      $('#docres').innerHTML = `<table class="data"><thead><tr><th>Check</th><th>Status</th><th>Detail</th></tr></thead><tbody>${r.checks.map((c) =>
+        `<tr><td>${esc(c.check)}</td><td><span class="tag ${c.status === 'fail' ? 'bad' : c.status === 'pass' ? 'ok' : ''}">${esc(c.status)}</span></td><td>${esc(c.detail)}</td></tr>`).join('')}</tbody></table>`;
+    } catch (err) { $('#docnote').textContent = 'Error: ' + err.message; }
+    e.target.disabled = false;
+  };
+  $('#main').onclick = async (e) => {
+    const card = e.target.closest('[data-act]');
+    if (!card) return;
+    const name = card.dataset.act, input = $('[data-cwd]', card);
+    if (e.target.dataset.pick !== undefined) {
+      const btn = e.target;
+      btn.disabled = true; btn.textContent = 'Choose in the folder window…';
+      try { const r = await api('pick-folder', { method: 'POST', body: { start: input.value.trim() } }); if (r.path) input.value = r.path; }
+      catch (err) { toast('Error: ' + err.message); }
+      btn.disabled = false; btn.textContent = 'Browse…';
+      return;
+    }
+    if (e.target.dataset.run === undefined) return;
+    // Empty or the configured cwd (which may hold placeholders the server expands): run where configured.
+    const out = $('[data-out]', card), v = input.value.trim(), cwd = v && v !== input.dataset.default ? v : undefined;
+    e.target.disabled = true; out.hidden = false; out.textContent = `Running in ${v || input.placeholder}…`;
+    try {
+      const r = await api('actions/' + encodeURIComponent(name), { method: 'POST', body: { cwd } });
+      out.textContent = `${r.output}\n[exit ${r.code}]`;
+      if (v) localStorage.setItem('mcpm-cwds:' + name, JSON.stringify([v, ...recentCwds(name).filter((d) => d !== v)].slice(0, 8)));
+    }
+    catch (err) { out.textContent = 'Error: ' + err.message; }
+    e.target.disabled = false;
+  };
+}
+// Folders an action last ran in (this browser only), most recent first.
+function recentCwds(name) {
+  try { const v = JSON.parse(localStorage.getItem('mcpm-cwds:' + name) || '[]'); return Array.isArray(v) ? v.filter((d) => typeof d === 'string') : []; }
+  catch { return []; }
+}
+
 render();
 </script>
 </body>

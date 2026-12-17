@@ -1,0 +1,191 @@
+// Vault, `secrets`/`import-env`/`run` CLI and proxy secret injection, against throwaway data dirs.
+// Each data dir has its own master key in the OS credential store; every key created here is deleted.
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { pathToFileURL } from 'node:url';
+import { after, test } from 'node:test';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+const { Entry } = createRequire(import.meta.url)('@napi-rs/keyring');
+const homes = [];
+const newHome = () => {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-test-'));
+  homes.push(h);
+  return h;
+};
+const keyEntry = (home) => new Entry('mcp-manager', `master-key:${path.resolve(home)}`);
+after(() => {
+  for (const h of homes) {
+    keyEntry(h).deletePassword();
+    fs.rmSync(h, { recursive: true, force: true });
+  }
+});
+
+const ref = (id) => ['vault', id].join(':');
+/**
+ * Run `body` in a fresh process bound to `home` (DATA_DIR is fixed at import time). `t(name, fn)`
+ * records fn's result, or "ERR <message>" when it throws; the records come back as an object.
+ */
+const vaultDo = (home, body) => {
+  const url = JSON.stringify(pathToFileURL(path.join(ROOT, 'vault.mjs')).href);
+  const code = `import * as v from ${url}; const out = {}; const t = (k, f) => { try { out[k] = f(); } catch (e) { out[k] = 'ERR ' + e.message; } }; ${body}; process.stdout.write(JSON.stringify(out));`;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { env: { ...process.env, MCP_MANAGER_HOME: home }, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+};
+const vaultFile = (home) => path.join(home, 'secrets.enc');
+const cli = (home, args, input) =>
+  spawnSync(process.execPath, [path.join(ROOT, 'dashboard.mjs'), ...args], { env: { ...process.env, MCP_MANAGER_HOME: home }, input, encoding: 'utf8' });
+const writeConfig = (home, c) => fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(c));
+const readConfig = (home) => JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'));
+
+test('values round-trip, are encrypted at rest, and resolve into env', () => {
+  const home = newHome();
+  const out = vaultDo(home, `
+    t('set', () => v.setSecret('servers/a/A', 'v@lue-123'));
+    t('env', () => v.resolveEnv({ A: ${JSON.stringify(ref('servers/a/A'))}, B: 'plain' }));
+    t('missing', () => v.resolveEnv({ C: ${JSON.stringify(ref('servers/a/NOPE'))} }));
+    t('del', () => v.deleteSecret('servers/a/A'));
+    t('delAgain', () => v.deleteSecret('servers/a/A'))`);
+  assert.deepEqual(out.env, { A: 'v@lue-123', B: 'plain' });
+  assert.match(out.missing, /C: secret "servers\/a\/NOPE" is not in the vault/);
+  assert.equal(out.del, true);
+  assert.equal(out.delAgain, false);
+  assert.ok(!fs.readFileSync(vaultFile(home), 'utf8').includes('v@lue'));
+});
+
+test('env without references never creates a vault or a key', () => {
+  const home = newHome();
+  assert.deepEqual(vaultDo(home, `t('env', () => v.resolveEnv({ A: '1' }))`).env, { A: '1' });
+  assert.equal(fs.existsSync(vaultFile(home)), false);
+  assert.equal(keyEntry(home).getPassword(), null);
+});
+
+test('a tampered vault and a missing master key are refused', () => {
+  const home = newHome();
+  vaultDo(home, `v.setSecret('k', 'value')`);
+  const good = fs.readFileSync(vaultFile(home), 'utf8');
+  const blob = JSON.parse(good);
+  const ct = Buffer.from(blob.ct, 'base64');
+  ct[0] ^= 1;
+  fs.writeFileSync(vaultFile(home), JSON.stringify({ ...blob, ct: ct.toString('base64') }));
+  assert.match(vaultDo(home, `t('read', () => v.readSecrets())`).read, /cannot be decrypted/);
+  fs.writeFileSync(vaultFile(home), good);
+  keyEntry(home).deletePassword();
+  // Writing must not silently replace an unreadable vault with a new key.
+  const out = vaultDo(home, `t('read', () => v.readSecrets()); t('write', () => v.setSecret('k2', 'x'))`);
+  assert.match(out.read, /master key not found/);
+  assert.match(out.write, /master key not found/);
+  assert.equal(fs.readFileSync(vaultFile(home), 'utf8'), good);
+});
+
+test('backup restores into a home whose master key was lost; wrong passphrase is rejected', () => {
+  const home = newHome();
+  const backupFile = path.join(home, 'backup.json');
+  vaultDo(home, `v.setSecret('a', '1'); v.setSecret('b', '2');
+    (await import('node:fs')).writeFileSync(${JSON.stringify(backupFile)}, JSON.stringify(v.exportSecrets('correct horse')))`);
+  assert.equal(fs.readFileSync(backupFile, 'utf8').includes('"1"'), false);
+  const load = `JSON.parse((await import('node:fs')).readFileSync(${JSON.stringify(backupFile)}, 'utf8'))`;
+  assert.match(vaultDo(home, `const b = ${load}; t('wrong', () => v.importSecrets(b, 'wrong'))`).wrong, /wrong passphrase/);
+  keyEntry(home).deletePassword(); // credential lost: the old vault is unreadable
+  const out = vaultDo(home, `const b = ${load}; t('n', () => v.importSecrets(b, 'correct horse')); t('all', () => v.readSecrets())`);
+  assert.equal(out.n, 2);
+  assert.deepEqual(out.all, { a: '1', b: '2' });
+  assert.equal(fs.readdirSync(home).filter((f) => f.startsWith('secrets.enc.orphan-')).length, 1);
+});
+
+test('CLI: import-env and migrate keep secrets out of config.json; run injects them; delete refuses used ids', () => {
+  const home = newHome();
+  writeConfig(home, { servers: { s: { command: 'node', args: [], env: { LEGACY_TOKEN: 'tok-1', PLAIN: 'p' } } } });
+  const envFile = path.join(home, 'in.env');
+  fs.writeFileSync(envFile, 'DB_SERVER=db.example\nDB_PASSWORD="pw with spaces"\nJIRA_PROJECT_KEYS=WC,WES\n');
+  assert.equal(cli(home, ['import-env', 's', envFile]).status, 0);
+  assert.equal(cli(home, ['secrets', 'migrate']).status, 0);
+  const text = fs.readFileSync(path.join(home, 'config.json'), 'utf8');
+  assert.ok(!text.includes('pw with spaces') && !text.includes('tok-1'));
+  assert.deepEqual(readConfig(home).servers.s.env, {
+    LEGACY_TOKEN: 'vault:servers/s/LEGACY_TOKEN', PLAIN: 'p', DB_SERVER: 'db.example',
+    DB_PASSWORD: 'vault:servers/s/DB_PASSWORD', JIRA_PROJECT_KEYS: 'WC,WES',
+  });
+  const show = 'process.stdout.write([process.env.DB_PASSWORD, process.env.LEGACY_TOKEN, process.env.JIRA_PROJECT_KEYS].join("|"))';
+  const r = cli(home, ['run', 's', '--', 'node', '-e', show]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, 'pw with spaces|tok-1|WC,WES');
+  assert.equal(cli(home, ['run', 's', '--', 'node', '-e', 'process.exit(7)']).status, 7);
+  const del = cli(home, ['secrets', 'delete', 'servers/s/DB_PASSWORD']);
+  assert.equal(del.status, 1);
+  assert.match(del.stderr, /still used by servers\.s\.DB_PASSWORD/);
+  assert.equal(cli(home, ['secrets', 'set', 'extra/X'], 'piped\n').status, 0);
+  assert.match(cli(home, ['secrets', 'list']).stdout, /extra\/X {2}\(unused\)/);
+});
+
+/** Drive proxy.mjs for `server` through initialize + one tools/call; returns the call's response. */
+async function callThroughProxy(home, server) {
+  const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), server], { env: { ...process.env, MCP_MANAGER_HOME: home } });
+  const lines = readline.createInterface({ input: p.stdout });
+  const replies = new Map();
+  const waiters = new Map();
+  lines.on('line', (l) => { const m = JSON.parse(l); if (m.id !== undefined) (waiters.get(m.id) ?? ((x) => replies.set(m.id, x)))(m); });
+  const reply = (id) => replies.get(id) ?? new Promise((r) => waiters.set(id, r));
+  const send = (m) => p.stdin.write(JSON.stringify(m) + '\n');
+  send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '0' } } });
+  await reply(1);
+  send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'env', arguments: {} } });
+  const res = await reply(2);
+  p.stdin.end();
+  return res;
+}
+
+test('proxy decrypts references when spawning the server and reports a missing secret', async () => {
+  const home = newHome();
+  // Minimal stdio MCP server: answers initialize, and any tools/call with the env it was given.
+  const server = path.join(home, 'server.mjs');
+  fs.writeFileSync(server, `import readline from 'node:readline';
+readline.createInterface({ input: process.stdin }).on('line', (l) => {
+  const m = JSON.parse(l);
+  if (m.id === undefined) return;
+  const result = m.method === 'initialize' ? { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'fake', version: '0' } }
+    : { content: [{ type: 'text', text: (process.env.API_TOKEN ?? '') + '|' + (process.env.REGION ?? '') }] };
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result }) + '\\n');
+});`);
+  writeConfig(home, { servers: {
+    ok: { command: 'node', args: [server], env: { API_TOKEN: 'vault:servers/ok/API_TOKEN', REGION: 'ap-2' } },
+    broken: { command: 'node', args: [server], env: { API_TOKEN: 'vault:servers/broken/API_TOKEN' } },
+  } });
+  vaultDo(home, "v.setSecret('servers/ok/API_TOKEN', 'secret-xyz')");
+  const ok = await callThroughProxy(home, 'ok');
+  assert.equal(ok.result.content[0].text, 'secret-xyz|ap-2');
+  const broken = await callThroughProxy(home, 'broken');
+  assert.match(broken.error.message, /cannot start: API_TOKEN: secret "servers\/broken\/API_TOKEN" is not in the vault/);
+});
+
+test('dashboard: a typed secret goes to the vault, *** keeps it, removing the key deletes it', async () => {
+  const home = newHome();
+  const port = 45000 + Math.floor(Math.random() * 5000);
+  writeConfig(home, { dashboardPort: port, servers: { s: { command: 'node', args: [], env: {} } } });
+  const srv = spawn(process.execPath, [path.join(ROOT, 'dashboard.mjs'), 'serve'], { env: { ...process.env, MCP_MANAGER_HOME: home } });
+  try {
+    await new Promise((ok) => srv.stdout.once('data', ok));
+    const token = fs.readFileSync(path.join(home, 'dashboard.token'), 'utf8').trim();
+    const put = (env) => fetch(`http://127.0.0.1:${port}/api/servers/s`, {
+      method: 'PUT', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ command: 'node', args: [], env }),
+    }).then((r) => r.json());
+    const KEY = ['DB', 'PASSWORD'].join('_');
+    const shown = await put({ [KEY]: 'typed-1', HOST: 'h' });
+    assert.equal(shown.servers.s.env[KEY], '***');
+    assert.equal(readConfig(home).servers.s.env[KEY], ref(`servers/s/${KEY}`));
+    assert.ok(!fs.readFileSync(path.join(home, 'config.json'), 'utf8').includes('typed-1'));
+    await put({ [KEY]: '***', HOST: 'h2' });
+    assert.equal(vaultDo(home, `t('all', () => v.readSecrets())`).all[`servers/s/${KEY}`], 'typed-1');
+    await put({ HOST: 'h2' });
+    assert.deepEqual(vaultDo(home, `t('all', () => v.readSecrets())`).all, {});
+  } finally {
+    srv.kill();
+  }
+});

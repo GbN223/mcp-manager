@@ -3,9 +3,13 @@
 Proxy + dashboard for MCP servers, shared by **omp, Claude Code, Codex and Antigravity**.
 
 - See every tool call: the SQL a database MCP ran and the rows it returned, **before** the data reaches the AI provider.
-- Mask sensitive data (column names, regex) before it leaves the machine.
-- Switch SQL Server profiles inside a running session (`mgr_switch_sql_server`).
-- Add/edit/enable MCP servers once; install them into any agent.
+- Mask sensitive data before it leaves the machine: one engine, keyed tokens that keep equality (`EMAIL_1a2b3c4d5e`).
+- Built-in SQL Server MCP server (`execute_sql_query`, `list_tables`, `describe_table`); switch SQL profiles inside a running session (`mgr_switch_sql_server`).
+- Add/edit/enable MCP servers once; install them into any agent, user-level or per repo (`.mcp.json`, `.opencode`, `.codex`, `.grok`, `.zcode`).
+- Keep server secrets (passwords, tokens) in an encrypted vault instead of `.env` files or agent configs; run any other command with the same env (`run`, configured `actions`).
+- `doctor`: vault, every server's handshake (and `SELECT 1` on the SQL server), per-repo host registrations.
+- Guard every call: allow/ask/deny policies with held calls you approve on the dashboard, quarantine of new or changed tool definitions, argument checks against each tool's JSON Schema.
+- Health: calls, errors, blocked calls and p50/p95 latency per tool, exportable as JSON/CSV; call logs kept `logRetentionDays` (90).
 
 ```
 agent ─► node proxy.mjs <server> ─► real MCP server
@@ -15,11 +19,12 @@ agent ─► node proxy.mjs <server> ─► real MCP server
 ```
 
 ## Install (each machine)
-Needs Node.js 18+ and git.
+Needs Node.js 22+ and git.
 
 ```sh
 git clone https://github.com/GbN223/mcp-manager.git ~/mcp-manager
 cd ~/mcp-manager
+npm install --omit=dev              # native module for the OS credential store
 node dashboard.mjs setup            # every detected agent
 # or: node dashboard.mjs setup omp codex
 ```
@@ -27,7 +32,7 @@ Windows: double-click **Setup.cmd** instead (also creates a Desktop shortcut).
 
 `setup` imports stdio MCP servers from the agents' configs, points those agents at the proxy, and installs the `mcp-manager` skill. Restart the agents afterwards. Keep the folder where it is: agent configs reference `proxy.mjs` by absolute path.
 
-Update: `git pull` — your data in `~/.mcp-manager/` is untouched.
+Update: `git pull && npm install --omit=dev` — your data in `~/.mcp-manager/` is untouched.
 
 ### Claude Code plugin (optional: `/mcp-manager` command + skill)
 ```sh
@@ -38,7 +43,33 @@ Still run `setup` from the cloned folder so the proxy path stays stable across p
 
 ## Daily use
 - Dashboard: Desktop shortcut **MCP Manager**, `Open MCP Manager.cmd`, `./open.sh` or `node dashboard.mjs open`. Each run creates a new access code (stored in `~/.mcp-manager/dashboard.token`) and opens the link that carries it; `serve` prints that link instead. Other programs and users on the machine cannot use the dashboard API without it.
-- Tabs: **Call log** (arguments / sent to AI, results shown as tables), **Agents** (install/uninstall per agent), **MCP servers**, **SQL profiles**, **Data masking**.
+- Tabs: **Call log** (arguments / sent to AI, results shown as tables), **Agents** (install/uninstall per agent; per-repo **Projects**), **MCP servers**, **SQL profiles**, **Data masking**, **Tools** (doctor, actions).
+
+## Built-in SQL server
+`servers/sql-server/main.mjs` (formerly the `@gbn223/dba-workflow` plugin). Configure it as a server named like
+`sql.server` (default `sql-server`) with `command: node`, `args: ["{{MCP_MANAGER_ROOT}}/servers/sql-server/main.mjs"]`
+(the placeholder expands to this folder). Connection settings come only from env: `DB_SERVER`, `DB_USER`,
+`DB_PASSWORD` (a vault secret), `DB_DATABASE_NAME`, `DB_ENCRYPT`, `DB_TRUST_SERVER_CERTIFICATE`; keep them in a SQL
+profile to switch servers per session. `execute_sql_query` runs the batch as given; the login's grants are the only
+limit. Live check: `node dashboard.mjs run sql-server -- node test/sql-server.live.mjs`.
+
+## Masking
+`mask.mjs` is the only engine: the proxy applies it to everything a server sends towards the AI (and to the call
+log); the SQL server applies it to result rows before formatting, so column names are exact. A column, JSON key or
+table header named like an email, phone, name, address, birth date, ID/card number or VIN turns its values into
+keyed tokens (equal input, equal token; join and group on them, filter on raw values in SQL); passwords, tokens and
+keys become `[REDACTED]`; emails, AU/VN phones and Luhn-valid card numbers inside any other text become tokens.
+`…Id`, `Is…`/`Has…` and metadata columns (`…Type`, `…Status`, `…Date`, `…Code`, …) stay. Settings (Data masking
+tab): extra column words (masked as `PII_…`), keep words (never masked), regex patterns (applied last). The HMAC key
+is the vault entry `mask/hmac-key`, created on first use; tokens already masked are never masked again.
+
+## Call guard
+Settings in the Approvals tab (`policy` in config.json); running proxies apply changes within ~1 s.
+- **Policy**: rules `server | tool | allow|ask|deny` (`*` = any; server+tool beats server+`*` beats `*`+tool). Without a rule, tools the server marks `readOnlyHint` are allowed and every other tool gets `writes` (default `allow`).
+- **Held calls**: an `ask` call is not run; the agent is told to ask you. Approve once (that exact call, same arguments, retried within 10 minutes) or deny it in the Approvals tab.
+- **Quarantine**: the first tool listing of a server is trusted; afterwards a new tool, or one whose name, description, schemas or annotations changed, is hidden until you approve that exact definition.
+- **Validation**: arguments that do not match the tool's `inputSchema` are refused before the server sees them.
+State: `~/.mcp-manager/guard/` (`approvals/`, `catalog/<server>.json`).
 
 ## Commands
 | Command | Does |
@@ -49,6 +80,16 @@ Still run `setup` from the cloned folder so the proxy path stays stable across p
 | `import [agent...]` | import stdio MCP servers |
 | `install <agent...>` / `uninstall <agent...>` | route through proxy / restore original commands |
 | `skill <agent...>` | install the skill into the agent's skills folder |
+| `run <server> [--profile P] -- <command...>` | run a command with the server's env (active SQL profile applied, secrets decrypted) |
+| `import-env <server\|profile:NAME> <file>` | copy `KEY=VALUE` lines into a server or SQL profile; secret-named keys go to the vault |
+| `secrets list` / `set <id>` / `delete <id>` | vault ids and their users / store a value (prompted) / remove an unused one |
+| `secrets migrate` | move plaintext secret-named values out of `config.json` into the vault |
+| `secrets export <file>` / `import <file>` | passphrase-encrypted backup / merge a backup back |
+| `project add <dir> [--hosts a,b] [--servers s1,s2]` | register a repo for project-level configs (hosts `opencode`, `claude`, `codex`, `grok`, `zcode`; default: detected `.<host>` folders) |
+| `project install <dir>` / `uninstall <dir>` / `remove <dir>` | write proxied entries into `.opencode/opencode.json`, `.mcp.json`, `.codex/config.toml`, `.grok/config.toml`, `.zcode/mcp.json` / remove them / remove and forget the project |
+| `projects` | each project's hosts and per-server status (`proxied`, `missing`, `other`) |
+| `doctor [server...]` | check vault references, start each enabled server (MCP handshake + `tools/list`, `SELECT 1` on the SQL server), check project configs; exit 1 on any failure |
+| `actions` / `action <name> [--cwd <dir>] [-- args...]` | list / run a configured action (`config.json` `"actions": { name: { label, server, cwd, command, args } }`) with its server's env, in `<dir>` instead of its `cwd` when given (the Tools tab has a folder field and **Browse…** for this); exit code passes through |
 
 Agents and files:
 
@@ -61,8 +102,41 @@ Agents and files:
 
 Every write leaves `<file>.bak-<timestamp>`.
 
+## Secrets
+Env values whose name contains `PASS`, `PWD`, `SECRET`, `TOKEN`, `KEY` (not `KEYS`), `AUTH`, `CREDENTIAL` or `CONN_STR`
+never stay in `config.json`: typed in the dashboard (or brought in by `import-env` / `secrets migrate`) they go to
+`~/.mcp-manager/secrets.enc`, and the config keeps a reference `vault:<scope>/<KEY>`. The proxy and `run` decrypt the
+references when they start a process; nothing else sees the values (the dashboard shows `***`).
+
+- `secrets.enc`: AES-256-GCM over the `{ id: value }` map, a fresh 12-byte IV per save.
+- Master key: 32 random bytes in the OS credential store (Windows Credential Manager, macOS Keychain, Secret Service),
+  service `mcp-manager`, account `master-key:<data dir>`. It is never written to disk, so the vault file alone (OneDrive,
+  backups, a stray commit) is useless. Any program running as your OS user can still ask the store for it.
+- Backup: `secrets export <file>` encrypts the secrets with a passphrase (PBKDF2-SHA256, 600 000 iterations, random salt,
+  AES-256-GCM). `secrets import <file>` merges it back; on a new machine, or after the credential was lost, it creates a
+  new master key and keeps the unreadable old vault as `secrets.enc.orphan-<ts>`. Without the master key and without a
+  backup the secrets are gone.
+- Passphrase mode (`secrets protect`, or Vault tab → Protect): the key becomes PBKDF2-SHA256(passphrase, salt in the
+  file) and the OS-stored master key is deleted. The vault is locked until you open MCP Manager and type the passphrase;
+  the unlock lives as a session key in the credential store, tied to the dashboard process and `vault.lockAfterHours`
+  (12), and ends when the dashboard stops, on Lock, or at expiry. While locked the proxy starts no server at all and
+  stops running ones within ~5 s; CLI commands ask for the passphrase in a terminal. A passphrase vault file can be
+  copied to another machine and opened there with the same passphrase.
+- Audit: every decryption, change, unlock (also failed ones) and lock is appended to `audit/vault-<date>.jsonl` with
+  the ids, the process (`proxy:<server>`, `remote:<server>`, `dashboard`, `cli:<cmd>`) and its pid; never the values.
+  See the Vault tab or `secrets audit [date]`.
+
+## Remote servers
+A server with `url` (Streamable HTTP; `https://`, or `http://` to localhost) runs through the proxy as the bridge
+`remote.mjs`, so logging, masking and the call guard apply. `headers` values may be vault references (an
+`Authorization` header typed in the dashboard goes to the vault). With `oauth` (`clientId`, `clientSecret`, `scope`,
+all optional) the MCP servers tab shows **Sign in**: authorization code + PKCE in your browser, dynamic client
+registration when no client id is set, redirect to `http://127.0.0.1:<port>/oauth/callback`. Tokens and the registered
+client live in the vault (`oauth/<server>/tokens`, `oauth/<server>/client`) and are refreshed there.
+
 ## Data
-`~/.mcp-manager/config.json` (servers, SQL profiles **with passwords**, masking rules) and `logs/` (masked tool output) stay local and are git-ignored. On macOS/Linux they are created owner-only (`0700`/`0600`). Set `MCP_MANAGER_HOME` to move them. Remote/HTTP MCP servers cannot be proxied and are left as they are.
+`~/.mcp-manager/config.json` (servers, SQL profiles, masking rules; secret values only as `vault:` references),
+`secrets.enc` (the vault) and `logs/` (masked tool output) stay local and are git-ignored. On macOS/Linux they are created owner-only (`0700`/`0600`). Set `MCP_MANAGER_HOME` to move them (each data dir gets its own master key). Remote servers found in agent configs are not imported; add them in the MCP servers tab with a url.
 
 ## License
 MIT

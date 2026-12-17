@@ -2,16 +2,21 @@
 // Stdio MCP proxy: omp <-> proxy <-> real MCP server.
 // Logs every tool call, masks everything the server sends towards the AI, and for the SQL server
 // adds tools to list/switch connection profiles inside one session.
+// Env values "vault:<id>" are decrypted from the vault only when the server is spawned.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import readline from 'node:readline';
-import { loadConfig, serverSpec, maskData, writeLog, CONFIG_PATH } from './lib.mjs';
+import { loadConfig, serverSpec, writeLog, spawnCommand, CONFIG_PATH } from './lib.mjs';
+import { maskData } from './mask.mjs';
+import { argsError, catalogFile, checkApproval, decide, screenTools } from './guard.mjs';
+import { refId, resolveEnv, setVaultActor, vaultLocked, LOCKED_MESSAGE, SECRETS_PATH } from './vault.mjs';
 
 const NAME = process.argv[2];
 if (!NAME) {
   process.stderr.write('usage: node proxy.mjs <serverName>\n');
   process.exit(2);
 }
+setVaultActor(`proxy:${NAME}`);
 let cfg = loadConfig();
 const isSql = NAME === cfg.sql.server;
 let active = cfg.sql.active; // session-local SQL profile
@@ -33,26 +38,27 @@ let initReq = null; // replayed after a restart
 let initializedNote = null;
 const pending = new Map(); // id -> { method, tool, t0, internal?, resolve? }
 let internalId = 0;
-// Identity of what the child runs with; a change in the config means the child must be restarted.
+// Identity of what the child runs with; a change in the config (or in the vault, when the env
+// references it) means the child must be restarted.
 const keyOf = (c) => {
   const s = c.servers[NAME];
   if (!s || s.enabled === false) return null;
-  const { command, args, cwd, env } = serverSpec(c, NAME, active);
-  return JSON.stringify([command, args, cwd, env]);
+  const { command, args, cwd, env, url, headers, oauth } = serverSpec(c, NAME, active);
+  const vaultStamp = [...Object.values(env), ...Object.values(headers || {}), oauth?.clientSecret].some(refId) && fs.existsSync(SECRETS_PATH) ? fs.statSync(SECRETS_PATH).mtimeMs : 0;
+  return JSON.stringify([command, args, cwd, env, url, headers, oauth, vaultStamp]);
 };
 let seenKey = null; // key the running child (or the last config seen) corresponds to
 
+/** Throws when a referenced secret cannot be read; the caller answers the pending request with that error. */
 function startChild() {
   seenKey = keyOf(cfg);
+  // A passphrase-protected vault gates every server, not only those with secrets: MCP Manager must be open and unlocked.
+  if (vaultLocked()) throw new Error(LOCKED_MESSAGE);
   const spec = serverSpec(cfg, NAME, active);
-  const win = process.platform === 'win32';
-  const needsShell = win && !/\.(exe|com)$/i.test(spec.command) && !/(^|[\\/])node$/i.test(spec.command);
-  const q = (a) => (/[\s"&|<>^]/.test(a) ? `"${String(a).replaceAll('"', '\\"')}"` : a);
-  const c = spawn(needsShell ? [spec.command, ...(spec.args || [])].map(q).join(' ') : spec.command, needsShell ? [] : spec.args || [], {
+  const c = spawnCommand(spec.command, spec.args || [], {
     cwd: spec.cwd || undefined,
-    env: { ...process.env, ...spec.env },
+    env: { ...process.env, ...resolveEnv(spec.env) },
     stdio: ['pipe', 'pipe', 'pipe'],
-    shell: needsShell,
     windowsHide: true,
   });
   // Agents keep server stderr in their own log files, so it is masked like any other output.
@@ -79,14 +85,17 @@ function startChild() {
 
 function toChild(msg) {
   if (!child) {
-    if (keyOf(cfg) === null) {
+    let reason = keyOf(cfg) === null ? `MCP server "${NAME}" is disabled or removed in MCP Manager` : null;
+    if (!reason) {
+      try { startChild(); } catch (e) { reason = `MCP server "${NAME}" cannot start: ${e.message}`; log({ dir: 'event', event: 'start-failed', error: e.message }); }
+    }
+    if (reason) {
       if (msg.id !== undefined) {
         pending.delete(msg.id);
-        send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: `MCP server "${NAME}" is disabled or removed in MCP Manager` } });
+        send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: reason } });
       }
       return;
     }
-    startChild();
   }
   child.stdin.write(JSON.stringify(msg) + '\n');
 }
@@ -107,7 +116,7 @@ function stopChild(reason) {
 
 function restartChild(reason = `MCP server "${NAME}" restarted; retry the request`) {
   stopChild(reason);
-  startChild(); // replays the handshake when one was seen
+  try { startChild(); } catch (e) { log({ dir: 'event', event: 'start-failed', error: e.message }); } // replays the handshake when one was seen
 }
 
 // ---------- extra SQL tools ----------
@@ -124,7 +133,7 @@ const SQL_TOOLS = [
   },
 ];
 const profileList = () =>
-  Object.entries(cfg.sql.profiles).map(([name, p]) => ({ name, server: p.MSSQL_SERVER, database: p.MSSQL_DATABASE, readOnly: p.MSSQL_READ_ONLY, active: name === active }));
+  Object.entries(cfg.sql.profiles).map(([name, p]) => ({ name, server: p.MSSQL_SERVER ?? p.DB_SERVER, database: p.MSSQL_DATABASE ?? p.DB_DATABASE_NAME, readOnly: p.MSSQL_READ_ONLY, active: name === active }));
 const textResult = (obj) => ({ content: [{ type: 'text', text: JSON.stringify(obj, null, 2) }] });
 
 async function handleSqlTool(msg) {
@@ -145,12 +154,50 @@ async function handleSqlTool(msg) {
   send({ jsonrpc: '2.0', id: msg.id, result });
 }
 
+// ---------- guard: quarantine, argument validation, policy ----------
+const toolDefs = new Map(); // name -> definition from the server's latest tools/list
+const quarantined = new Set(); // names hidden from the client until approved on the dashboard
+
+function refuse(msg, blocked, text) {
+  const result = { isError: true, content: [{ type: 'text', text }] };
+  log({ dir: 'call', id: msg.id, method: 'tools/call', tool: msg.params?.name, args: msg.params?.arguments, result, blocked, ms: 0 });
+  send({ jsonrpc: '2.0', id: msg.id, result });
+  return false;
+}
+
+/** True when the call may go to the server; otherwise it has been answered here and never reaches it. */
+function guardCall(msg) {
+  const tool = msg.params?.name, args = msg.params?.arguments ?? {};
+  const pol = cfg.policy;
+  const where = `MCP Manager (dashboard http://127.0.0.1:${cfg.dashboardPort}/, Approvals tab)`;
+  if (pol.quarantine && quarantined.has(tool)) return refuse(msg, 'quarantine', `Tool "${tool}" of MCP server "${NAME}" is new or changed its definition, so it is quarantined. Ask the user to review and approve it in ${where}.`);
+  const def = toolDefs.get(tool);
+  const bad = pol.validate ? argsError(def, args) : null;
+  if (bad) return refuse(msg, 'invalid', `Invalid arguments for "${tool}": ${bad}. Nothing was sent to the server; fix the arguments and call again.`);
+  const action = decide(pol, NAME, tool, def);
+  if (action === 'deny') return refuse(msg, 'policy', `The MCP Manager policy denies "${tool}" on server "${NAME}". Do not retry; tell the user.`);
+  if (action === 'ask') {
+    const a = checkApproval(NAME, tool, args, maskData(args, cfg.mask));
+    if (a.state === 'denied') return refuse(msg, 'denied', `The user denied this exact call of "${tool}". Do not retry it.`);
+    if (a.state === 'held') return refuse(msg, 'held', `This call of "${tool}" needs the user's approval and was NOT run. Ask the user to approve it in ${where}, then retry the exact same call (same arguments) within 10 minutes of the approval.`);
+  }
+  return true;
+}
+
+// The dashboard approved or quarantined a tool: let the client re-list.
+fs.watchFile(catalogFile(NAME), { interval: 1000 }, () => send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }));
+
 // ---------- message routing ----------
 function onClientLine(line) {
   if (!line.trim()) return;
   let msg;
   try { msg = JSON.parse(line); } catch { return log({ dir: 'event', event: 'bad-client-json', raw: line }); }
   if (isSql && msg.method === 'tools/call' && SQL_TOOLS.some((t) => t.name === msg.params?.name)) return void handleSqlTool(msg);
+  if (msg.method === 'tools/call' && msg.id !== undefined) {
+    let ok;
+    try { ok = guardCall(msg); } catch (e) { ok = refuse(msg, 'error', `MCP Manager could not check this call (${e.message}); it was not run.`); }
+    if (!ok) return;
+  }
   if (msg.id !== undefined && msg.method) {
     pending.set(msg.id, { method: msg.method, tool: msg.params?.name, args: msg.params?.arguments, t0: Date.now() });
     if (msg.method === 'tools/call') log({ dir: 'req', id: msg.id, method: msg.method, tool: msg.params?.name, args: msg.params?.arguments });
@@ -174,31 +221,57 @@ function onChildLine(c, line) {
   // Everything else heads to the AI: results and errors of any call, server notifications and server requests.
   const before = p?.method === 'tools/call' ? JSON.stringify(msg) : '';
   if (!UNMASKED.has(p?.method)) for (const k of ['result', 'error', 'params']) if (msg[k] !== undefined) msg[k] = maskData(msg[k], cfg.mask);
-  if (p?.method === 'tools/list' && isSql && msg.result?.tools) msg.result.tools = [...SQL_TOOLS, ...msg.result.tools];
+  if (p?.method === 'tools/list' && Array.isArray(msg.result?.tools)) {
+    for (const t of msg.result.tools) toolDefs.set(t.name, t);
+    if (cfg.policy.quarantine) {
+      try {
+        const s = screenTools(NAME, msg.result.tools, session);
+        for (const t of msg.result.tools) quarantined.delete(t.name);
+        for (const n of s.quarantined) quarantined.add(n);
+        if (s.quarantined.length) log({ dir: 'event', event: 'quarantined', tools: s.quarantined });
+        msg.result.tools = s.tools;
+      } catch (e) { process.stderr.write(`[proxy] tool catalog check failed: ${e.message}\n`); }
+    }
+    if (isSql) msg.result.tools = [...SQL_TOOLS, ...msg.result.tools];
+  }
   if (p?.method === 'tools/call') log({ dir: 'call', id: msg.id, method: p.method, tool: p.tool, args: p.args, result: msg.result, error: msg.error, masked: JSON.stringify(msg) !== before, ms: Date.now() - p.t0 });
   send(msg);
 }
 
 // Dashboard edits apply live: mask rules, SQL default profile, and this server's command/args/env/enabled.
 // A changed server restarts its child; the client gets list_changed and re-lists tools without an agent restart.
-fs.watchFile(CONFIG_PATH, { interval: 1000 }, () => {
+function onConfigChange() {
   try {
-    const prevDefault = cfg.sql.active;
+    const prevDefault = cfg.sql.active, prevQuarantine = cfg.policy.quarantine;
     cfg = loadConfig();
     if (isSql && cfg.sql.active !== prevDefault) active = cfg.sql.active;
     const key = keyOf(cfg);
-    if (key === seenKey) return;
+    if (key === seenKey) {
+      if (cfg.policy.quarantine !== prevQuarantine) send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+      return;
+    }
     log({ dir: 'event', event: 'config-changed', enabled: key !== null });
     if (key === null) stopChild(`MCP server "${NAME}" is disabled or removed in MCP Manager`);
     else if (child) restartChild();
     seenKey = key;
     send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
   } catch (e) { process.stderr.write(`[proxy] reload failed: ${e.message}\n`); }
-});
+}
+fs.watchFile(CONFIG_PATH, { interval: 1000 }, onConfigChange);
+// Locking the vault (or closing the dashboard that unlocked it) stops the running server too.
+setInterval(() => {
+  if (!child) return;
+  try { if (vaultLocked()) { log({ dir: 'event', event: 'vault-locked' }); stopChild(`MCP server "${NAME}" stopped: ${LOCKED_MESSAGE}`); } }
+  catch (e) { process.stderr.write(`[proxy] vault check failed: ${e.message}\n`); }
+}, 5000).unref();
+fs.watchFile(SECRETS_PATH, { interval: 1000 }, onConfigChange);
 
 readline.createInterface({ input: process.stdin }).on('line', onClientLine).on('close', () => {
   if (child?.pid && process.platform === 'win32') spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
   else child?.kill();
   process.exit(0);
 });
-startChild();
+// A disabled server never starts (its requests get the "disabled" error); enabling it later starts it on the next request.
+if (keyOf(cfg) !== null) {
+  try { startChild(); } catch (e) { process.stderr.write(`[proxy] ${NAME} cannot start: ${e.message}\n`); log({ dir: 'event', event: 'start-failed', error: e.message }); }
+}
