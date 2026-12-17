@@ -150,7 +150,8 @@ const HERO = {
 function nav() {
   $('#nav').innerHTML = Object.entries(TABS).map(([k, v]) => `<button data-t="${k}" class="${k === tab ? 'on' : ''}">${v}</button>`).join(' ');
   $('#nav').onclick = (e) => { if (e.target.dataset.t) { tab = e.target.dataset.t; render(); } };
-  $('#sqlActive').textContent = cfg.sql.active ? `Default SQL: ${cfg.sql.active}` : '';
+  const by = (cfg.bypass || []).length;
+  $('#sqlActive').textContent = (cfg.sql.active ? `Default SQL: ${cfg.sql.active}` : '') + (cfg.exclusive !== 'off' && by ? ` · ⚠ ${by} agent MCP entries bypass MCP Manager (Agents tab)` : '');
   $("#tabTitle").textContent = "MCP"; $("#heroTitle").textContent = HERO[tab][0]; $("#heroSub").textContent = HERO[tab][1];
 }
 async function reload() { cfg = await api('config'); }
@@ -169,7 +170,15 @@ async function render() {
 
 // ---------- agents ----------
 function agents() {
-  $('#main').innerHTML = `<p class="muted">Data (config, logs): ${esc(cfg.dataDir)} · every write to an agent config leaves a <code>.bak-&lt;timestamp&gt;</code> copy. Restart the agent after installing.</p>
+  const by = cfg.bypass || [];
+  $('#main').innerHTML = `<div class="card">
+      <div class="toolbar"><b>Exclusive mode</b>
+        <select id="exmode">${[['off', 'off: agents may have their own MCP entries'], ['warn', 'warn: flag entries that bypass MCP Manager'], ['enforce', 'enforce: import or remove them automatically']].map(([v, l]) => `<option value="${v}" ${cfg.exclusive === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        <button id="exnow" class="ghost">Enforce now</button></div>
+      <p class="muted">Enforce imports every agent MCP entry (stdio and remote) into MCP Manager and routes it through the proxy; entries that cannot be imported are removed. The dashboard re-checks every minute. Restart affected agents afterwards.</p>
+      ${by.length ? `<p><span class="tag ${cfg.exclusive === 'off' ? '' : 'bad'}">${by.length} bypassing</span> ${esc(by.map((b) => `${b.agent}/${b.name}`).join(', '))}</p>` : '<p><span class="tag ok">every agent MCP entry goes through MCP Manager</span></p>'}
+    </div>
+    <p class="muted">Data (config, logs): ${esc(cfg.dataDir)} · every write to an agent config leaves a <code>.bak-&lt;timestamp&gt;</code> copy. Restart the agent after installing.</p>
     <div class="grid">${cfg.agents.map((a) => `<div class="card" data-a="${a.id}">
       <div class="toolbar"><b>${esc(a.name)}</b>
         ${a.detected ? (a.proxied.length ? '<span class="tag acc">proxied</span>' : '<span class="tag">detected</span>') : '<span class="tag ok">not found</span>'}
@@ -185,7 +194,20 @@ function agents() {
         <button data-op="skill">${a.skill ? 'Update skill' : 'Install skill'}</button>
         ${a.proxied.length ? '<button class="danger" data-op="uninstall">Remove proxy</button>' : ''}
       </div></div>`).join('')}</div>${projectsHtml()}`;
+  $('#exmode').onchange = async (e) => {
+    const mode = e.target.value;
+    if (mode === 'enforce' && !confirm('Import every agent MCP entry into MCP Manager and remove the ones that cannot be imported?')) { e.target.value = cfg.exclusive; return; }
+    try { const r = await api('exclusive', { method: 'PUT', body: { mode } }); toast(r.enforced.length ? `Brought ${r.enforced.length} entries under MCP Manager. Restart those agents.` : `Exclusive mode: ${mode}`); }
+    catch (err) { toast('Error: ' + err.message); }
+    render();
+  };
   $('#main').onclick = async (e) => {
+    if (e.target.id === 'exnow') {
+      if (!confirm('Import every bypassing agent MCP entry and remove the ones that cannot be imported?')) return;
+      try { const r = await api('exclusive/enforce', { method: 'POST' }); toast(r.enforced.length ? `Brought ${r.enforced.length} entries under MCP Manager. Restart those agents.` : 'Nothing to do.'); }
+      catch (err) { toast('Error: ' + err.message); }
+      return render();
+    }
     if (e.target.dataset.pop) return projectOp(e.target);
     const op = e.target.dataset.op; const card = e.target.closest('[data-a]');
     if (!op || !card) return;

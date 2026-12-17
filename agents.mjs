@@ -24,8 +24,20 @@ function writeAtomic(file, text) {
 }
 const writeJson = (file, j) => writeAtomic(file, JSON.stringify(j, null, 2));
 
+const strMap = (x) => !!x && typeof x === 'object' && !Array.isArray(x) && Object.values(x).every((v) => typeof v === 'string');
+/**
+ * A remote entry: { remote: true, url?, headers?, sse? }. Streamable HTTP is `type: "http"` / `httpUrl` /
+ * `serverUrl`; SSE is `type: "sse"`, or a bare `url` where the agent reads `url` as SSE (Gemini-style configs).
+ */
+function remoteFrom(e, bareUrlIsSse) {
+  const type = String(e.type || e.transport || '').toLowerCase();
+  const url = [e.httpUrl, e.serverUrl, e.url].find((u) => typeof u === 'string' && u);
+  const sse = type === 'sse' || (!type && bareUrlIsSse && !e.httpUrl && !e.serverUrl && !!e.url);
+  return clean({ remote: true, url, headers: strMap(e.headers) ? e.headers : undefined, sse: sse || undefined });
+}
+
 /** Agents whose MCP config is a JSON file with a top-level `mcpServers` map. */
-function jsonAgent({ id, name, file, home, skillsDir, toEntry, fromEntry }) {
+function jsonAgent({ id, name, file, home, skillsDir, toEntry, fromEntry, bareUrlIsSse = false }) {
   return {
     id, name, file, skillsDir,
     detected: () => fs.existsSync(file) || fs.existsSync(home),
@@ -34,7 +46,7 @@ function jsonAgent({ id, name, file, home, skillsDir, toEntry, fromEntry }) {
       for (const [n, e] of Object.entries(readJson(file).mcpServers || {})) {
         if (UNSAFE_KEYS.has(n) || !e || typeof e !== 'object') continue;
         if (Object.hasOwn(e, 'command') && e.command && (!e.type || e.type === 'stdio')) out[n] = fromEntry(e);
-        else out[n] = { remote: true };
+        else out[n] = remoteFrom(e, bareUrlIsSse);
       }
       return out;
     },
@@ -101,15 +113,22 @@ const codex = {
       if (!kv) continue;
       const k = kv[1].replaceAll('"', '');
       if (UNSAFE_KEYS.has(k)) continue;
-      if (!cur.env && !['command', 'args', 'cwd', 'tool_timeout_sec', 'url'].includes(k)) { (cur.s.codexExtra ||= {})[k] = kv[2].trim(); continue; }
+      if (!cur.env && k === 'http_headers') {
+        // Inline table: { "Name" = "value", ... }
+        for (const [, hk, hv] of kv[2].matchAll(/"?([\w-]+)"?\s*=\s*"((?:[^"\\]|\\.)*)"/g)) (cur.s.headers ||= {})[hk] = JSON.parse(`"${hv}"`);
+        continue;
+      }
+      if (!cur.env && !['command', 'args', 'cwd', 'tool_timeout_sec', 'url', 'bearer_token_env_var'].includes(k)) { (cur.s.codexExtra ||= {})[k] = kv[2].trim(); continue; }
       let v;
       try { v = tomlValue(kv[2]); } catch { continue; }
       if (cur.env) (cur.s.env ||= {})[k] = String(v);
       else if (k === 'command' || k === 'args' || k === 'cwd') cur.s[k] = v;
       else if (k === 'tool_timeout_sec') cur.s.timeout = v * 1000;
-      else cur.s.remote = true;
+      else if (k === 'url') cur.s.url = String(v);
+      else cur.s.bearerEnv = String(v);
     }
-    for (const [n, s] of Object.entries(out)) if (!s.command) out[n] = { remote: true };
+    // Codex remote servers are Streamable HTTP; a bearer token comes from the named env var.
+    for (const [n, s] of Object.entries(out)) if (!s.command) out[n] = clean({ remote: true, url: s.url, headers: s.headers, bearerEnv: s.bearerEnv });
     return out;
   },
   /** Codex-only keys (env_vars, startup_timeout_sec, enabled…) are kept verbatim from the current file or spec.codexExtra. */
@@ -151,6 +170,7 @@ export const AGENTS = [
     skillsDir: path.join(H, '.gemini', 'config', 'skills'),
     fromEntry: baseFrom,
     toEntry: (s) => clean({ command: s.command, args: s.args, env: s.env, cwd: s.cwd }),
+    bareUrlIsSse: true,
   }),
 ];
 export const agentById = (id) => {

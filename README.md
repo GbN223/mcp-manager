@@ -126,6 +126,16 @@ references when they start a process; nothing else sees the values (the dashboar
   the ids, the process (`proxy:<server>`, `remote:<server>`, `dashboard`, `cli:<cmd>`) and its pid; never the values.
   See the Vault tab or `secrets audit [date]`.
 
+## Exclusive mode (only through MCP Manager)
+On a new machine: `node dashboard.mjs setup --exclusive`. It imports every MCP entry of every detected agent:
+stdio servers, Streamable HTTP and SSE servers (Claude/omp `type` + `url`, Gemini-style `httpUrl`/`serverUrl`/`url`,
+Codex `url` + `http_headers` + `bearer_token_env_var`, the token read from this machine's env). Secret-named env and
+header values go straight to the vault. Each agent then keeps only proxied entries; entries that cannot be imported
+(no url, plain `http://` to another host) are removed, with `.bak-<ts>` copies of every agent config.
+`config.exclusive` (Agents tab): `off`; `warn` flags entries that bypass MCP Manager (dashboard header, `doctor` fails);
+`enforce` pulls them back every minute while the dashboard runs. `node dashboard.mjs enforce` does it once.
+Restart agents after a change. Project-level configs (`project …`) are not covered.
+
 ## Remote servers
 A server with `url` (Streamable HTTP; `https://`, or `http://` to localhost) runs through the proxy as the bridge
 `remote.mjs`, so logging, masking and the call guard apply. `headers` values may be vault references (an

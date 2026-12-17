@@ -31,6 +31,8 @@ export const DEFAULT_CONFIG = {
   policy: { writes: 'allow', rules: [], quarantine: true, validate: true },
   // Passphrase vault: an unlock lasts while the dashboard runs, at most this long.
   vault: { lockAfterHours: 12 },
+  // Agent configs: off | warn (doctor and dashboard flag MCP entries that bypass MCP Manager) | enforce (pulled back every minute).
+  exclusive: 'off',
 };
 
 export function loadConfig() {

@@ -79,7 +79,7 @@ function agentStatus(c) {
     let error;
     try { servers = detected ? a.read() : {}; } catch (e) { error = e.message; }
     const proxied = Object.entries(servers).filter(([, s]) => isProxied(s)).map(([n]) => n);
-    const importable = Object.entries(servers).filter(([n, s]) => !s.remote && !isProxied(s) && !c.servers[n]).map(([n]) => n);
+    const importable = Object.entries(servers).filter(([n, s]) => !notImportable(s) && !isProxied(s) && !c.servers[n]).map(([n]) => n);
     const skill = fs.existsSync(path.join(a.skillsDir, 'mcp-manager', 'SKILL.md'));
     return { id: a.id, name: a.name, file: a.file, skillsDir: a.skillsDir, detected, proxied, importable, other: Object.keys(servers).filter((n) => !proxied.includes(n)), skill, error };
   });
@@ -101,31 +101,89 @@ function publicConfig(c) {
   }));
   let vault;
   try { vault = vaultStatus(); } catch (e) { vault = { mode: 'error', error: e.message }; }
-  return { ...c, servers, sql: { ...c.sql, profiles }, agents, installed, projects, projectHosts: PROJECT_HOST_IDS, dataDir: DATA_DIR, vault: { ...c.vault, ...vault } };
+  const bypass = agents.flatMap((a) => a.other.map((name) => ({ agent: a.id, name })));
+  return { ...c, servers, sql: { ...c.sql, profiles }, agents, installed, projects, projectHosts: PROJECT_HOST_IDS, dataDir: DATA_DIR, vault: { ...c.vault, ...vault }, bypass };
 }
 
-/** Pull stdio servers from agent configs. A server found in several agents is assigned to each of them. */
+export const EXCLUSIVE_MODES = ['off', 'warn', 'enforce'];
+
+/** Doctor rows for exclusive mode: every agent entry that bypasses MCP Manager fails it. */
+function exclusiveChecks(c) {
+  if (c.exclusive === 'off') return [];
+  const found = bypasses();
+  if (!found.length) return [{ check: 'exclusive', status: 'pass', detail: `mode ${c.exclusive}: every agent MCP entry goes through MCP Manager` }];
+  return found.map((b) => ({ check: `exclusive ${b.agent}/${b.name}`, status: 'fail', detail: `bypasses MCP Manager${b.reason ? ` (${b.reason}; enforce removes it)` : ''}; run: node dashboard.mjs enforce` }));
+}
+
+/**
+ * Why an agent entry cannot come under MCP Manager, or null when it can: stdio servers always can; remote
+ * ones need an http(s) url the bridge accepts.
+ */
+function notImportable(s) {
+  if (!s.remote) return null;
+  if (!s.url) return 'remote entry without a url';
+  try { checkRemoteUrl(s.url); } catch (e) { return e.message; }
+  return null;
+}
+
+/**
+ * Pull servers from agent configs: stdio servers and remote (Streamable HTTP / SSE) ones. A server found in
+ * several agents is assigned to each of them. Secret-named env and header values go straight to the vault;
+ * a Codex `bearer_token_env_var` becomes an Authorization header taken from this machine's env.
+ */
 export function importFrom(ids = AGENTS.filter((a) => a.detected()).map((a) => a.id)) {
   const c = loadConfig();
   const added = [];
   for (const id of ids) {
     for (const [n, s] of Object.entries(agentById(id).read())) {
-      if (s.remote || isProxied(s) || UNSAFE_KEYS.has(n)) continue;
+      if (isProxied(s) || UNSAFE_KEYS.has(n) || notImportable(s)) continue;
       if (Object.hasOwn(c.servers, n)) {
         if (!c.servers[n].agents?.includes(id)) (c.servers[n].agents ||= []).push(id), added.push(`${n} (+${id})`);
         continue;
       }
-      c.servers[n] = { ...s, enabled: true, agents: [id] };
-      added.push(`${n} (${id})`);
-      if (n === c.sql.server && s.env?.MSSQL_SERVER) {
-        const pname = s.env.MSSQL_DATABASE || 'default';
-        c.sql.profiles[pname] = Object.fromEntries(Object.entries(s.env).filter(([k]) => k.startsWith('MSSQL_')));
-        if (!c.sql.active) c.sql.active = pname;
+      if (s.remote) {
+        const headers = { ...s.headers };
+        if (s.bearerEnv && process.env[s.bearerEnv]) headers.Authorization = `Bearer ${process.env[s.bearerEnv]}`;
+        c.servers[n] = { url: s.url, ...(s.sse ? { transport: 'sse' } : {}), ...(Object.keys(headers).length ? { headers: mergeSecrets(headers, {}, `servers/${n}/headers`) } : {}), enabled: true, agents: [id] };
+      } else {
+        c.servers[n] = { ...s, ...(s.env ? { env: mergeSecrets(s.env, {}, `servers/${n}`) } : {}), enabled: true, agents: [id] };
+        if (n === c.sql.server && s.env?.MSSQL_SERVER) {
+          const pname = s.env.MSSQL_DATABASE || 'default';
+          c.sql.profiles[pname] = mergeSecrets(Object.fromEntries(Object.entries(s.env).filter(([k]) => k.startsWith('MSSQL_'))), {}, `profiles/${pname}`);
+          if (!c.sql.active) c.sql.active = pname;
+        }
       }
+      added.push(`${n} (${id})`);
     }
   }
   saveConfig(c);
   return added;
+}
+
+/** Agent entries that do not go through MCP Manager: [{ agent, name, remote, reason? }]. */
+export function bypasses() {
+  const out = [];
+  for (const a of AGENTS) {
+    if (!a.detected()) continue;
+    let servers;
+    try { servers = a.read(); } catch (e) { out.push({ agent: a.id, name: '(config unreadable)', reason: e.message }); continue; }
+    for (const [n, s] of Object.entries(servers)) if (!isProxied(s)) out.push({ agent: a.id, name: n, remote: !!s.remote, reason: notImportable(s) ?? undefined });
+  }
+  return out;
+}
+
+/**
+ * Bring every bypassing entry under MCP Manager: import what can be imported, then reinstall those agents
+ * exclusively (entries that cannot be imported are removed; every agent config keeps a .bak copy).
+ * Returns the entries found; agents must be restarted to pick up the change.
+ */
+export function enforceExclusive() {
+  const found = bypasses().filter((b) => b.name !== '(config unreadable)');
+  if (!found.length) return [];
+  const ids = [...new Set(found.map((b) => b.agent))];
+  importFrom(ids);
+  for (const id of ids) install(id, { exclusive: true });
+  return found;
 }
 
 const originalSpec = ({ enabled, agents, ...spec }) => spec;
@@ -135,7 +193,7 @@ const originalSpec = ({ enabled, agents, ...spec }) => spec;
  * so enabling or disabling it from the dashboard takes effect without restarting the agent.
  * Proxied entries no longer assigned are removed from the agent.
  */
-export function install(id) {
+export function install(id, { exclusive = false } = {}) {
   const c = loadConfig();
   const a = agentById(id);
   const current = a.read();
@@ -145,6 +203,8 @@ export function install(id) {
     if (s.agents?.includes(id)) set[n] = { command: 'node', args: [PROXY, n], timeout: s.timeout, codexExtra: s.codexExtra };
     else if (isProxied(current[n])) remove.push(n);
   }
+  // Exclusive: the agent keeps only MCP Manager's entries.
+  if (exclusive) for (const n of Object.keys(current)) if (!set[n] && !remove.includes(n)) remove.push(n);
   a.write(set, remove);
   return Object.keys(set).filter((n) => isProxied(set[n]));
 }
@@ -242,7 +302,8 @@ function validateServer(s) {
     if (typeof s.url !== 'string') fail('url must be a string');
     try { checkRemoteUrl(s.url); } catch (e) { fail(e.message); }
   } else if (typeof s.command !== 'string' || !s.command.trim()) fail('command (or url, for a remote server) is required');
-  if ((s.headers !== undefined || s.oauth !== undefined) && s.url === undefined) fail('headers and oauth need a url');
+  if ((s.headers !== undefined || s.oauth !== undefined || s.transport !== undefined) && s.url === undefined) fail('headers, oauth and transport need a url');
+  if (s.transport !== undefined && !['http', 'sse'].includes(s.transport)) fail('transport must be http or sse');
   if (s.args !== undefined && !(Array.isArray(s.args) && s.args.every((a) => typeof a === 'string'))) fail('args must be a list of strings');
   if (s.env !== undefined && !strMap(s.env)) fail('env values must be strings');
   if (s.cwd !== undefined && typeof s.cwd !== 'string') fail('cwd must be a string');
@@ -293,7 +354,11 @@ async function route(req, res) {
   if (m === 'GET' && a === 'config') return json(res, 200, publicConfig(c));
   if (m === 'GET' && a === 'logs') return json(res, 200, readLogs(Object.fromEntries(u.searchParams)));
   if (m === 'GET' && a === 'log-dates') return json(res, 200, fs.existsSync(LOG_DIR) ? fs.readdirSync(LOG_DIR).filter((f) => f.endsWith('.jsonl')).map((f) => f.slice(0, -6)).sort().reverse() : []);
-  if (m === 'GET' && a === 'doctor') return json(res, 200, maskData(await doctor(c), c.mask));
+  if (m === 'GET' && a === 'doctor') {
+    const r = await doctor(c);
+    const extra = exclusiveChecks(c);
+    return json(res, 200, maskData({ ok: r.ok && extra.every((x) => x.status !== 'fail'), checks: [...r.checks, ...extra] }, c.mask));
+  }
   if (m === 'GET' && a === 'actions' && !b) return json(res, 200, listActions(c));
   if (m === 'POST' && a === 'actions' && b) {
     // Only configured actions run, with their configured command and args; the body may only choose the folder.
@@ -349,6 +414,18 @@ async function route(req, res) {
     saveConfig(c);
     return json(res, 200, { ...publicConfig(c), pruned: pruneLogs(days) });
   }
+  if (a === 'exclusive') {
+    if (m === 'PUT' && !b) {
+      const { mode } = await body(req);
+      if (!EXCLUSIVE_MODES.includes(mode)) throw httpError(400, `mode must be one of: ${EXCLUSIVE_MODES.join(', ')}`);
+      c.exclusive = mode;
+      saveConfig(c);
+      const found = mode === 'enforce' ? enforceExclusive() : [];
+      return json(res, 200, { enforced: found, config: publicConfig(loadConfig()) });
+    }
+    if (m === 'POST' && b === 'enforce') return json(res, 200, { enforced: enforceExclusive(), config: publicConfig(loadConfig()) });
+    return json(res, 404, {});
+  }
   if (a === 'agents' && b && m === 'POST') {
     const ops = { import: () => importFrom([b]), install: () => install(b), uninstall: () => uninstall(b), skill: () => installSkill(b) };
     if (!Object.hasOwn(ops, n)) return json(res, 404, {});
@@ -396,7 +473,7 @@ async function route(req, res) {
       const s = await body(req);
       validateServer(s);
       // The form does not send timeout/codexExtra (codexExtra reaches it redacted); keep the stored ones.
-      const next = { timeout: prev?.timeout, codexExtra: prev?.codexExtra, ...s, env: mergeSecrets(s.env, prev?.env, `servers/${b}`) };
+      const next = { timeout: prev?.timeout, codexExtra: prev?.codexExtra, transport: s.url && s.url === prev?.url ? prev.transport : undefined, ...s, env: mergeSecrets(s.env, prev?.env, `servers/${b}`) };
       if (s.headers) next.headers = mergeSecrets(s.headers, prev?.headers, `servers/${b}/headers`);
       if (s.oauth) next.oauth = mergeSecrets(s.oauth, prev?.oauth, `servers/${b}/oauth`);
       // Same upstream and client: the stored sign-in still applies.
@@ -650,8 +727,11 @@ function projectCli(cmd, args) {
 const HELP = `mcp-manager <command>
   open                  start dashboard (http://localhost:4500) and open browser
   serve                 start dashboard only
-  setup [agent...]      import + install proxy + install skill (default: every detected agent)
-  import [agent...]     import stdio MCP servers from agent configs
+  setup [agent...] [--exclusive]
+                        import + install proxy + install skill (default: every detected agent);
+                        --exclusive also removes entries that cannot be imported and turns on exclusive mode "enforce"
+  enforce               bring every agent MCP entry that bypasses MCP Manager under it now (import or remove)
+  import [agent...]     import stdio and remote (http/sse) MCP servers from agent configs; secrets go to the vault
   install <agent...>    route agent MCP servers through the proxy
   uninstall <agent...>  restore original commands
   skill <agent...>      copy the mcp-manager skill into the agent's skills folder
@@ -795,7 +875,10 @@ async function secretCli(cmd, args) {
 async function toolCli(cmd, args) {
   const c = loadConfig();
   if (cmd === 'doctor') {
-    const { ok, checks } = await doctor(c, args);
+    const r = await doctor(c, args);
+    const extra = args.length ? [] : exclusiveChecks(c);
+    const checks = [...r.checks, ...extra];
+    const ok = r.ok && extra.every((x) => x.status !== 'fail');
     const w = Math.max(...checks.map((x) => x.check.length));
     for (const x of checks) console.log(`${{ pass: '✓', fail: '✗', skip: '-' }[x.status]} ${x.check.padEnd(w)}  ${x.detail}`);
     return ok ? 0 : 1;
@@ -846,10 +929,21 @@ if (self && ['run', 'import-env', 'secrets', 'doctor', 'actions', 'action'].incl
   }
   if (cmd === 'agents') { for (const a of agentStatus(loadConfig())) console.log(`${a.detected ? '●' : '○'} ${a.id.padEnd(12)} ${a.file}\n    proxied: ${a.proxied.join(', ') || '-'}  skill: ${a.skill ? 'yes' : 'no'}`); process.exit(0); }
   if (cmd === 'setup') {
-    const added = importFrom(ids.length ? ids : undefined);
-    const targets = ids.length ? ids : AGENTS.filter((a) => a.detected()).map((a) => a.id);
-    for (const id of targets) { install(id); installSkill(id); }
+    const exclusive = ids.includes('--exclusive');
+    const agentIds = ids.filter((x) => x !== '--exclusive');
+    let added;
+    try { added = importFrom(agentIds.length ? agentIds : undefined); } catch (e) { console.error(e.message); process.exit(1); }
+    const targets = agentIds.length ? agentIds : AGENTS.filter((a) => a.detected()).map((a) => a.id);
+    for (const id of targets) { install(id, { exclusive }); installSkill(id); }
+    if (exclusive) { const c = loadConfig(); c.exclusive = 'enforce'; saveConfig(c); }
     console.log('imported:', added, '\ninstalled into:', targets.join(', '), '(backups *.bak-<ts>) — restart those agents');
+    if (exclusive) console.log('exclusive mode: enforce — agents keep only MCP Manager entries; the dashboard pulls back any entry added later');
+    process.exit(0);
+  }
+  if (cmd === 'enforce') {
+    const found = enforceExclusive();
+    for (const b of found) console.log(`${b.agent}/${b.name}: ${b.reason ? `removed (${b.reason})` : 'now through MCP Manager'}`);
+    console.log(found.length ? 'restart those agents' : 'every agent MCP entry already goes through MCP Manager');
     process.exit(0);
   }
   if (cmd !== 'open' && cmd !== 'serve') { console.log(HELP); process.exit(2); }
@@ -905,5 +999,15 @@ if (self && ['run', 'import-env', 'secrets', 'doctor', 'actions', 'action'].incl
     const prune = () => { try { pruneLogs(loadConfig().logRetentionDays); } catch (e) { console.error(`log cleanup failed: ${e.message}`); } };
     prune();
     setInterval(prune, 86400_000).unref();
+    // Exclusive mode "enforce": entries added to agent configs later are pulled back under MCP Manager.
+    const guardAgents = () => {
+      try {
+        if (loadConfig().exclusive !== 'enforce') return;
+        const found = enforceExclusive();
+        if (found.length) console.log(`exclusive: brought under MCP Manager ${found.map((b) => `${b.agent}/${b.name}`).join(', ')}; restart those agents`);
+      } catch (e) { console.error(`exclusive check failed: ${e.message}`); }
+    };
+    guardAgents();
+    setInterval(guardAgents, 60_000).unref();
   });
 }
