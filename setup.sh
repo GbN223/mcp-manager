@@ -1,2 +1,2 @@
 #!/bin/sh
-cd "$(dirname "$0")" && node dashboard.mjs setup "$@"
+cd "$(dirname "$0")" && npm install --omit=dev --no-audit --no-fund && node dashboard.mjs setup "$@"

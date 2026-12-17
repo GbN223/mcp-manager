@@ -6,7 +6,7 @@ description: Manage MCP servers through MCP Manager — inspect what each MCP to
 # MCP Manager
 
 Code: `{{MCP_MANAGER_ROOT}}` (in a Claude Code plugin install: `${CLAUDE_PLUGIN_ROOT}`).
-Data: `~/.mcp-manager/` (`config.json` holds secrets — never print it; `logs/<YYYY-MM-DD>.jsonl`). Override with env `MCP_MANAGER_HOME`.
+Data: `~/.mcp-manager/` (`config.json`: servers and SQL profiles, secrets only as `vault:<id>` references; `secrets.enc`: the encrypted vault, master key in the OS credential store; `logs/<YYYY-MM-DD>.jsonl`). Override with env `MCP_MANAGER_HOME`. Never print decrypted secrets or the vault contents.
 
 ## How it works
 Each agent's MCP entry becomes `node <root>/proxy.mjs <server>`. The proxy starts the real server from `config.json`, logs every `tools/call` (args + result), masks everything the server sends towards the AI (results, errors, notifications, stderr; by JSON key, table column and regex), and for the SQL server adds tools:
@@ -22,8 +22,20 @@ Each agent's MCP entry becomes `node <root>/proxy.mjs <server>`. The proxy start
 | Route one agent through the proxy / undo | `node dashboard.mjs install <agent>` / `uninstall <agent>` |
 | Import MCP servers from an agent | `node dashboard.mjs import <agent>` |
 | Install this skill into an agent | `node dashboard.mjs skill <agent>` |
+| Run a command with a server's env (no `.env` files; secrets decrypted) | `node dashboard.mjs run <server> [--profile P] -- <command...>` |
+| Bring a `KEY=VALUE` file into a server / SQL profile (secret keys → vault) | `node dashboard.mjs import-env <server\|profile:NAME> <file>` |
+| Vault: list ids / store a value / remove | `node dashboard.mjs secrets list` / `secrets set <id>` (the user types it) / `secrets delete <id>` |
+| Move plaintext secrets out of config.json | `node dashboard.mjs secrets migrate` |
+| Backup / restore the vault | `node dashboard.mjs secrets export <file>` / `secrets import <file>` (passphrase prompted) |
+| Project-level MCP configs for a repo (opencode, claude, codex, grok, zcode) | `node dashboard.mjs project add <dir> [--hosts a,b] [--servers s1,s2]`, then `project install <dir>`; `project uninstall\|remove <dir>`; status: `projects` |
+| Health check: vault, every enabled server (handshake, tool count, SQL `SELECT 1`), project configs | `node dashboard.mjs doctor [server...]` |
+| List / run a configured action with its server's env | `node dashboard.mjs actions` / `action <name> [-- args...]` |
 
 Agent config files: omp `~/.omp/agent/mcp.json`, Claude Code `~/.claude.json`, Codex `~/.codex/config.toml`, Antigravity `~/.gemini/config/mcp_config.json`. Every write leaves `<file>.bak-<timestamp>`. Restart the agent only after install/uninstall or when assigning a server to a new agent. Editing a server's command, args, env or enabled flag applies live: the proxy restarts the server and the agent re-lists its tools.
+
+## Built-in SQL server and masking
+- `sql-server` runs `servers/sql-server/main.mjs` with the active SQL profile's `DB_*` env (password from the vault); tools `execute_sql_query`, `list_tables`, `describe_table`. Results come back masked as keyed tokens (`EMAIL_…`): compare and group on tokens, filter on raw values in SQL.
+- Masking rules (extra column words, keep words, regex patterns) are in `config.json` `mask` / the Data masking tab; the engine is `mask.mjs`, its HMAC key the vault entry `mask/hmac-key` (never delete it: every token would change).
 
 ## Answering questions about MCP traffic
 - "What did the SQL MCP run / return?" → read today's `~/.mcp-manager/logs/*.jsonl`, filter `dir == "call"` and `server`; `args.query` is the SQL, `result` is what the AI received. While masking is enabled, logs hold only masked data; with masking off they hold the raw values.
