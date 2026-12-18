@@ -16,7 +16,7 @@ import { checkRemoteUrl, oauthIds, VaultOAuthProvider } from './oauth.mjs';
 import { checkFolder, doctor, listActions, runAction } from './actions.mjs';
 import { migrateAll, plainSecrets } from './secrets-migrate.mjs';
 import { maskData, validateMask, MASK_KEY_ID } from './mask.mjs';
-import { renamerFor, revealNames } from './rename.mjs';
+import { decodeMask, renamerFor, revealNames } from './rename.mjs';
 import { approveTool, decideApproval, listApprovals, listQuarantine, listSessionGrants, revokeSessionGrant, validatePolicy } from './guard.mjs';
 import { pruneLogs, statsCsv, usageStats } from './stats.mjs';
 import { accessOf, buildDbServer, dbCatalog, dbTypeOf, profileWithAccess, withAccess } from './databases.mjs';
@@ -451,7 +451,7 @@ async function route(req, res) {
     if (b === 'profiles' && n) {
       checkName(n);
       const prev = Object.hasOwn(c.sql.profiles, n) ? c.sql.profiles[n] : undefined;
-      if (m === 'DELETE') { delete c.sql.profiles[n]; if (c.sql.active === n) c.sql.active = Object.keys(c.sql.profiles)[0] || ''; }
+      if (m === 'DELETE') { delete c.sql.profiles[n]; c.sql.hideAll = (c.sql.hideAll ?? []).filter((p) => p !== n); if (c.sql.active === n) c.sql.active = Object.keys(c.sql.profiles)[0] || ''; }
       else if (m === 'PUT') {
         const pr = await body(req);
         if (!strMap(pr)) throw httpError(400, 'profile values must be strings');
@@ -464,6 +464,10 @@ async function route(req, res) {
       const { profile } = await body(req);
       if (typeof profile !== 'string' || !Object.hasOwn(c.sql.profiles, profile)) return json(res, 400, { error: 'unknown profile' });
       c.sql.active = profile;
+    } else if (b === 'hide-all' && m === 'PUT') {
+      const { profile, on } = await body(req);
+      if (typeof profile !== 'string' || !Object.hasOwn(c.sql.profiles, profile)) return json(res, 400, { error: 'unknown profile' });
+      c.sql.hideAll = (c.sql.hideAll ?? []).filter((p) => p !== profile).concat(on ? [profile] : []);
     } else if (b === 'settings' && m === 'PUT') {
       const { server } = await body(req);
       if (typeof server !== 'string') throw httpError(400, 'server must be a name');
@@ -492,9 +496,9 @@ async function route(req, res) {
   }
   if (a === 'decode' && m === 'POST') {
     const { text } = await body(req);
-    return json(res, 200, { text: revealNames(String(text ?? ''), c.mask) });
+    return json(res, 200, { text: revealNames(String(text ?? ''), decodeMask(c.mask)) });
   }
-  if (a === 'hidden-names' && m === 'GET') return json(res, 200, { names: renamerFor(c.mask)?.names ?? [] });
+  if (a === 'hidden-names' && m === 'GET') return json(res, 200, { names: renamerFor(decodeMask(c.mask))?.names ?? [] });
   if (a === 'mask' && m === 'PUT') {
     const mk = await body(req);
     try { validateMask(mk); } catch (e) { throw httpError(400, e.message); }
@@ -849,7 +853,7 @@ async function toolCli(cmd, args) {
   if (!c) throw new Error(TAMPERED_MESSAGE);
   if (cmd === 'decode') {
     const text = args[0] ? fs.readFileSync(args[0], 'utf8') : fs.readFileSync(0, 'utf8');
-    process.stdout.write(revealNames(text, c.mask));
+    process.stdout.write(revealNames(text, decodeMask(c.mask)));
     return 0;
   }
   if (cmd === 'doctor') {

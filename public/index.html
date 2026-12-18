@@ -311,11 +311,13 @@ async function logs() {
     const html = rs.map((r) => {
       const key = r.session + ':' + r.id + ':' + r.ts;
       const st = r.dir === 'event' ? `<span class="tag">${esc(r.event)}</span>` : r.blocked ? `<span class="tag warn">${esc(r.blocked)}</span>` : r.error || r.result?.isError ? '<span class="tag bad">error</span>' : r.dir === 'req' ? '<span class="tag warn">running</span>' : '<span class="tag ok">ok</span>';
-      const head = `<tr class="row${open.has(key) ? ' open' : ''}" data-k="${esc(key)}"><td>${r.ts.slice(11, 19)}</td><td>${esc(r.server)}</td><td>${esc(r.profile || '—')}</td><td>${esc(r.tool || r.method || '')}</td><td>${fmtArgs(r.args)}</td><td>${r.ms ?? ''}</td><td><div class="st">${st}${r.masked ? '<span class="tag acc">masked</span>' : ''}</div></td></tr>`;
+      const head = `<tr class="row${open.has(key) ? ' open' : ''}" data-k="${esc(key)}"><td>${r.ts.slice(11, 19)}</td><td>${esc(r.server)}</td><td>${esc(r.profile || '—')}</td><td>${esc(r.tool || r.method || '')}</td><td>${fmtArgs(r.args)}</td><td>${r.ms ?? ''}</td><td><div class="st">${st}${r.masked ? '<span class="tag acc">masked</span>' : ''}${r.leaked ? `<span class="tag bad" title="The AI used real hidden names it should only know as aliases: ${esc(r.leaked.join(', '))}">real names</span>` : ''}</div></td></tr>`;
       if (!open.has(key)) return head;
       const sent = r.error ? `<pre>${esc(JSON.stringify(r.error, null, 2))}</pre>` : showResult(resultText(r.result));
       return head + `<tr class="detail"><td colspan="7">
-        <b>Arguments</b><pre>${esc(JSON.stringify(r.args, null, 2))}</pre>
+        ${r.aiArgs ? `<b>AI sent</b> <span class="muted">(before MCP Manager put the real names back)</span><pre>${esc(JSON.stringify(r.aiArgs, null, 2))}</pre>` : ''}
+        ${r.leaked ? `<p><span class="tag bad">real names</span> The AI wrote hidden names directly: <code>${esc(r.leaked.join(', '))}</code>. It learned them outside MCP Manager (chat, files in the repo, an earlier session).</p>` : ''}
+        <b>Arguments</b> <span class="muted">${r.aiArgs ? '(sent to the server)' : ''}</span><pre>${esc(JSON.stringify(r.args, null, 2))}</pre>
         <div class="cols">
           <div><b>Sent to AI</b> <span class="muted">${r.masked ? '(after masking, blue cells = masked)' : ''}</span>${sent}</div>
         </div></td></tr>`;
@@ -497,6 +499,7 @@ function sql() {
       <div class="toolbar"><b>${esc(n)}</b> ${n === cfg.sql.active ? '<span class="tag ok">default</span>' : `<button class="ghost" data-act>Set default</button>`}
         <span style="flex:1"></span><button class="primary" data-save>Save</button><button class="danger" data-del>Delete</button></div>
       ${cfg.sql.access[n] ? `<div class="kv"><span>Access</span>${accessSelect(cfg.sql.access[n])}</div>${scopeRow(p)}` : ''}
+      <div class="kv"><span>Schema names</span><label title="Every table and column name of this profile's database reaches the AI as an alias (t_3fa1c2, c_date_91bc07); its queries are mapped back before they run. Decode answers on the Data masking tab."><input type="checkbox" data-hideall ${(cfg.sql.hideAll || []).includes(n) ? 'checked' : ''}> Hide all table/column names from the AI</label></div>
       <div data-env>${envRows(Object.fromEntries([...sqlKeys().map((k) => [k, p[k] ?? '']), ...Object.entries(p).filter(([k]) => !(cfg.sql.access[n] && ACCESS_KEYS.includes(k)))]))}</div>
       <button data-addenv>+ variable</button></div>`).join('')}</div>`;
   $('#sqlsrv').onchange = async (e) => { await api('sql/settings', { method: 'PUT', body: { server: e.target.value } }); render(); };
@@ -507,6 +510,7 @@ function sql() {
     const name = card.dataset.n;
     try {
       if (e.target.dataset.access !== undefined) return await setAccess(cfg.sql.server, e.target.value, name);
+      if (e.target.dataset.hideall !== undefined) { await api('sql/hide-all', { method: 'PUT', body: { profile: name, on: e.target.checked } }); toast('Saved. Running sessions apply it on their next call.'); return render(); }
       if (e.target.dataset.scope === undefined) return;
       const p = { ...ps[name] };
       const v = e.target.value;

@@ -96,6 +96,12 @@ name otherwise). The agent's own reply to you still carries aliases (MCP Manager
 *Decode* on that tab or run `node dashboard.mjs decode [file]`. Only whole names are replaced; names built inside
 dynamic SQL strings are not caught. Opaque names cost the AI accuracy, so hide only what is sensitive.
 
+**Hide all** (SQL profiles tab, per profile, `sql.hideAll`): every table and column name of that profile's
+database is hidden, without listing them. On the session's first call with that profile the proxy reads the names
+from `INFORMATION_SCHEMA` (not shown to the AI) and keeps them for the session; SQL keywords and names under 3
+characters stay readable. If the names cannot be read the call is refused. Names of other databases referenced by
+three-part names are not covered. Decode knows these names too (`~/.mcp-manager/schema-names/`).
+
 ## Call guard
 Settings in the Approvals tab (`policy` in config.json); running proxies apply changes within ~1 s.
 - **Policy**: rules `server | tool | allow|ask|deny` (`*` = any; server+tool beats server+`*` beats `*`+tool). Without a rule, tools the server marks `readOnlyHint` are allowed and every other tool gets `writes` (default `allow`).

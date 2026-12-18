@@ -22,7 +22,7 @@ export const DEFAULT_CONFIG = {
   logMaxChars: 200000,
   logRetentionDays: 90, // older call logs are deleted by the dashboard
   servers: {},
-  sql: { server: 'sql-server', active: '', profiles: {} },
+  sql: { server: 'sql-server', active: '', profiles: {}, hideAll: [] },
   // Built-in rules (mask.mjs) cover emails, phones, names, addresses, IDs, cards, VINs, secrets;
   // columns: extra words masked as PII; keep: words never masked; patterns: regex -> replacement.
   mask: { enabled: true, columns: ['sdt', 'cmnd', 'cccd'], keep: [], patterns: [] },
