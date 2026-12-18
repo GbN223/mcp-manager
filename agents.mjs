@@ -48,6 +48,8 @@ function jsonAgent({ id, name, file, home, skillsDir, toEntry, fromEntry }) {
     },
   };
 }
+/** An agent entry that runs a server through MCP Manager's proxy. */
+export const isProxied = (s) => Array.isArray(s?.args) && s.args.some((a) => /[\\/]proxy\.mjs$/.test(String(a)));
 const clean = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && !(typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length)));
 const baseFrom = (e) => clean({ command: e.command, args: e.args || [], env: e.env, cwd: e.cwd });
 

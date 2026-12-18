@@ -33,18 +33,24 @@ export const DEFAULT_CONFIG = {
   vault: { lockAfterHours: 12 },
 };
 
-export function loadConfig() {
-  if (!fs.existsSync(CONFIG_PATH)) return structuredClone(DEFAULT_CONFIG);
-  const c = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+/** Config object as code uses it: stored values over the defaults. */
+export function normalizeConfig(c = {}) {
   return { ...structuredClone(DEFAULT_CONFIG), ...c, sql: { ...DEFAULT_CONFIG.sql, ...c.sql }, mask: { ...DEFAULT_CONFIG.mask, ...c.mask }, policy: { ...structuredClone(DEFAULT_CONFIG.policy), ...c.policy }, vault: { ...DEFAULT_CONFIG.vault, ...c.vault } };
 }
 
-export function saveConfig(c) {
+/** The config file as stored, unverified; integrity.mjs `trustedConfig` is what servers must run with. */
+export function loadConfig() {
+  if (!fs.existsSync(CONFIG_PATH)) return structuredClone(DEFAULT_CONFIG);
+  return normalizeConfig(JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')));
+}
+
+/** Atomic owner-only write; MCP Manager's own saves go through integrity.mjs `saveConfig`, which signs. */
+export function writeConfigFile(c, file = CONFIG_PATH) {
   fs.mkdirSync(DATA_DIR, { recursive: true, mode: DIR_MODE });
-  const tmp = CONFIG_PATH + '.tmp';
+  const tmp = file + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(c, null, 2), { mode: FILE_MODE });
   fs.chmodSync(tmp, FILE_MODE); // mode is ignored when tmp already existed
-  fs.renameSync(tmp, CONFIG_PATH);
+  fs.renameSync(tmp, file);
 }
 
 // Built-in servers live in this folder; config paths say {{MCP_MANAGER_ROOT}} so a moved checkout keeps working.

@@ -5,13 +5,18 @@
 import readline from 'node:readline';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js';
-import { loadConfig } from './lib.mjs';
+import { TAMPERED_MESSAGE, trustedConfig } from './integrity.mjs';
 import { checkRemoteUrl, VaultOAuthProvider } from './oauth.mjs';
 import { resolveEnv, setVaultActor } from './vault.mjs';
 
 const NAME = process.argv[2];
 setVaultActor(`remote:${NAME}`);
-const cfg = loadConfig();
+// Never the url/headers of a config edited outside MCP Manager: that could send credentials elsewhere.
+const cfg = trustedConfig().config;
+if (!cfg) {
+  process.stderr.write(`[remote] ${TAMPERED_MESSAGE}\n`);
+  process.exit(2);
+}
 const s = cfg.servers[NAME];
 if (!s?.url) {
   process.stderr.write(`[remote] server "${NAME}" has no url in the MCP Manager config\n`);

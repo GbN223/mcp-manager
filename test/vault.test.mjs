@@ -27,6 +27,8 @@ after(() => {
 });
 
 const ref = (id) => ['vault', id].join(':');
+/** Data dir and user home both in `home`: agent configs (and their backups) are looked up under the home dir. */
+const isolated = (home) => ({ ...process.env, MCP_MANAGER_HOME: home, USERPROFILE: home, HOME: home });
 /**
  * Run `body` in a fresh process bound to `home` (DATA_DIR is fixed at import time). `t(name, fn)`
  * records fn's result, or "ERR <message>" when it throws; the records come back as an object.
@@ -34,13 +36,13 @@ const ref = (id) => ['vault', id].join(':');
 const vaultDo = (home, body) => {
   const url = JSON.stringify(pathToFileURL(path.join(ROOT, 'vault.mjs')).href);
   const code = `import * as v from ${url}; const out = {}; const t = (k, f) => { try { out[k] = f(); } catch (e) { out[k] = 'ERR ' + e.message; } }; ${body}; process.stdout.write(JSON.stringify(out));`;
-  const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { env: { ...process.env, MCP_MANAGER_HOME: home }, encoding: 'utf8' });
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { env: isolated(home), encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
   return JSON.parse(r.stdout);
 };
 const vaultFile = (home) => path.join(home, 'secrets.enc');
 const cli = (home, args, input) =>
-  spawnSync(process.execPath, [path.join(ROOT, 'dashboard.mjs'), ...args], { env: { ...process.env, MCP_MANAGER_HOME: home }, input, encoding: 'utf8' });
+  spawnSync(process.execPath, [path.join(ROOT, 'dashboard.mjs'), ...args], { env: isolated(home), input, encoding: 'utf8' });
 const writeConfig = (home, c) => fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(c));
 const readConfig = (home) => JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'));
 
@@ -105,9 +107,23 @@ test('CLI: import-env and migrate keep secrets out of config.json; run injects t
   const envFile = path.join(home, 'in.env');
   fs.writeFileSync(envFile, 'DB_SERVER=db.example\nDB_PASSWORD="pw with spaces"\nJIRA_PROJECT_KEYS=WC,WES\n');
   assert.equal(cli(home, ['import-env', 's', envFile]).status, 0);
-  assert.equal(cli(home, ['secrets', 'migrate']).status, 0);
+  // Old agent-config backups holding the same password and new ones (JSON and TOML).
+  const claudeBak = path.join(home, '.claude.json.bak-1');
+  fs.writeFileSync(claudeBak, JSON.stringify({ mcpServers: { x: { command: 'npx', env: { DB_PASSWORD: 'pw with spaces', API_TOKEN: 'tok-new', HOST: 'h' } } } }, null, 2));
+  const codexBak = path.join(home, '.codex', 'config.toml.bak-1');
+  fs.mkdirSync(path.dirname(codexBak));
+  fs.writeFileSync(codexBak, '[mcp_servers.y]\ncommand = "npx"\n\n[mcp_servers.y.env]\nSECRET_KEY = "s3\\"cr"\nREGION = "ap"\n');
+  const mig = cli(home, ['secrets', 'migrate']);
+  assert.equal(mig.status, 0, mig.stderr);
+  assert.ok(!/pw with spaces|tok-new|s3/.test(mig.stdout), 'the report never shows values');
   const text = fs.readFileSync(path.join(home, 'config.json'), 'utf8');
   assert.ok(!text.includes('pw with spaces') && !text.includes('tok-1'));
+  assert.deepEqual(JSON.parse(fs.readFileSync(claudeBak, 'utf8')).mcpServers.x.env, { DB_PASSWORD: 'vault:servers/s/DB_PASSWORD', API_TOKEN: 'vault:backups/.claude.json.bak-1/API_TOKEN', HOST: 'h' });
+  assert.equal(fs.readFileSync(codexBak, 'utf8'), '[mcp_servers.y]\ncommand = "npx"\n\n[mcp_servers.y.env]\nSECRET_KEY = "vault:backups/config.toml.bak-1/SECRET_KEY"\nREGION = "ap"\n');
+  const stored = vaultDo(home, `t('all', () => v.readSecrets())`).all;
+  assert.equal(stored['backups/.claude.json.bak-1/API_TOKEN'], 'tok-new');
+  assert.equal(stored['backups/config.toml.bak-1/SECRET_KEY'], 's3"cr');
+  assert.match(cli(home, ['secrets', 'migrate']).stdout, /^no plaintext secrets in config.json\s*$/, 'a second run finds nothing');
   assert.deepEqual(readConfig(home).servers.s.env, {
     LEGACY_TOKEN: 'vault:servers/s/LEGACY_TOKEN', PLAIN: 'p', DB_SERVER: 'db.example',
     DB_PASSWORD: 'vault:servers/s/DB_PASSWORD', JIRA_PROJECT_KEYS: 'WC,WES',
@@ -184,7 +200,8 @@ test('dashboard: a typed secret goes to the vault, *** keeps it, removing the ke
     await put({ [KEY]: '***', HOST: 'h2' });
     assert.equal(vaultDo(home, `t('all', () => v.readSecrets())`).all[`servers/s/${KEY}`], 'typed-1');
     await put({ HOST: 'h2' });
-    assert.deepEqual(vaultDo(home, `t('all', () => v.readSecrets())`).all, {});
+    // Only the config signing key (integrity.mjs) stays: it is not referenced by any env.
+    assert.deepEqual(Object.keys(vaultDo(home, `t('all', () => v.readSecrets())`).all), ['config/hmac-key']);
   } finally {
     srv.kill();
   }

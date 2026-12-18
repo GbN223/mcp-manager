@@ -25,7 +25,8 @@ after(() => {
 });
 
 const ref = (id) => ['vault', id].join(':');
-const env = (home) => ({ ...process.env, MCP_MANAGER_HOME: home });
+// The user home too: doctor reads agent configs and their backups from it.
+const env = (home) => ({ ...process.env, MCP_MANAGER_HOME: home, USERPROFILE: home, HOME: home });
 const writeConfig = (home, c) => fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(c));
 const storeValue = (home, id, value) => {
   const url = JSON.stringify(pathToFileURL(path.join(ROOT, 'vault.mjs')).href);

@@ -32,6 +32,12 @@ Windows: double-click **Setup.cmd** instead (also creates a Desktop shortcut).
 
 `setup` imports stdio MCP servers from the agents' configs, points those agents at the proxy, and installs the `mcp-manager` skill. Restart the agents afterwards. Keep the folder where it is: agent configs reference `proxy.mjs` by absolute path.
 
+It then runs `secrets migrate` once: passwords, tokens and keys the import brought into `config.json` move to the
+vault, and so do the ones left in backups (`<agent config>.bak-*`, `~/.mcp-manager/config.json.bak*`): each value
+goes to the vault (reusing an entry with the same value, else `backups/<file>/<KEY>`) and the backup keeps
+`vault:<id>`. Live agent configs of servers that MCP Manager does not run are only listed, since an agent cannot
+read vault references. Running it again finds nothing; the report shows names, never values.
+
 Update: `git pull && npm install --omit=dev` — your data in `~/.mcp-manager/` is untouched.
 
 ### Claude Code plugin (optional: `/mcp-manager` command + skill)
@@ -82,13 +88,43 @@ keys become `[REDACTED]`; emails, AU/VN phones and Luhn-valid card numbers insid
 tab): extra column words (masked as `PII_…`), keep words (never masked), regex patterns (applied last). The HMAC key
 is the vault entry `mask/hmac-key`, created on first use; tokens already masked are never masked again.
 
+**Hidden schema names** (Data masking tab, `mask.hide`): listed tables and columns reach the AI as keyed aliases
+— `Customer.Salary` → `t_3fa1c2.c_money_91bc07` — in results, keys, errors and definitions; the AI's tool calls
+are mapped back to the real names before the server, the guard and the call log see them. Lines: `Table`,
+`Table.Column`, `.Column` (any table), optional `:hint` (`date`, `money`, `id`, `flag`, `text`; guessed from the
+name otherwise). The agent's own reply to you still carries aliases (MCP Manager never sees it): paste it into
+*Decode* on that tab or run `node dashboard.mjs decode [file]`. Only whole names are replaced; names built inside
+dynamic SQL strings are not caught. Opaque names cost the AI accuracy, so hide only what is sensitive.
+
 ## Call guard
 Settings in the Approvals tab (`policy` in config.json); running proxies apply changes within ~1 s.
 - **Policy**: rules `server | tool | allow|ask|deny` (`*` = any; server+tool beats server+`*` beats `*`+tool). Without a rule, tools the server marks `readOnlyHint` are allowed and every other tool gets `writes` (default `allow`).
-- **Held calls**: an `ask` call is not run; the agent is told to ask you. Approve once (that exact call, same arguments, retried within 10 minutes) or deny it in the Approvals tab.
+- **Held calls**: an `ask` call is not run until you decide it. If the agent supports MCP elicitation, a dialog opens right in the agent and the call waits for your answer; otherwise the agent is told to ask you, and you decide in the Approvals tab (the agent retries the exact call within 10 minutes). Choices:
+  - *Approve once*: that exact call (same arguments).
+  - *Same kind, this session*: later calls of that tool whose arguments have the same shape — query/sql/statement/command text with literals, comments and spacing ignored (`WHERE id = 5` ≈ `WHERE id = 7`), other values by type only.
+  - *All from this session*: every `ask` call of that server from that agent session.
+  - *Deny*.
+  Session approvals end with the session; while it runs, the Approvals tab lists them (*Session approvals*) with *Revoke* per kind and *Revoke all*: the session is asked again on its next call. `session-approval` events show in the call log.
 - **Quarantine**: the first tool listing of a server is trusted; afterwards a new tool, or one whose name, description, schemas or annotations changed, is hidden until you approve that exact definition.
 - **Validation**: arguments that do not match the tool's `inputSchema` are refused before the server sees them.
-State: `~/.mcp-manager/guard/` (`approvals/`, `catalog/<server>.json`).
+State: `~/.mcp-manager/guard/` (`approvals/`, `sessions/`, `catalog/<server>.json`).
+
+## Config integrity (an agent editing the settings)
+An agent with a shell runs as you and can edit `~/.mcp-manager/config.json` directly, e.g. to switch Access to
+write or turn masking off. Every save MCP Manager makes signs the file (HMAC-SHA256, key `config/hmac-key` in the
+vault) and keeps the signed copy in `config.trusted.json`. A change made anywhere else:
+- is **not applied**: running proxies keep their settings, a new session starts with the last signed copy (and
+  refuses to start when there is none); doctor and actions also run only signed settings;
+- is logged (`config-tampered`) and shown at the top of the dashboard with a diff (secret values as `***`);
+- blocks saving until you **Revert** (restore the signed copy) or **Accept** it (only if you made it).
+
+A config written before this check existed is signed when the dashboard starts. Limits, which `doctor` reports:
+- the signature is as safe as the vault: in OS-credential-store mode any program of your user can read the key
+  (and every secret). With a passphrase the key is out of reach while the vault is locked;
+- the dashboard API works for whoever can read `dashboard.token`;
+- an agent can still start a database client itself or edit its own MCP config. Doctor lists agent configs that run
+  a managed server without the proxy, plaintext secrets in config.json, and SQL Server logins that can write while
+  the connection is Read only. The real barrier is a database login with read permissions only.
 
 ## Commands
 | Command | Does |
@@ -102,7 +138,7 @@ State: `~/.mcp-manager/guard/` (`approvals/`, `catalog/<server>.json`).
 | `run <server> [--profile P] -- <command...>` | run a command with the server's env (active SQL profile applied, secrets decrypted) |
 | `import-env <server\|profile:NAME> <file>` | copy `KEY=VALUE` lines into a server or SQL profile; secret-named keys go to the vault |
 | `secrets list` / `set <id>` / `delete <id>` | vault ids and their users / store a value (prompted) / remove an unused one |
-| `secrets migrate` | move plaintext secret-named values out of `config.json` into the vault |
+| `secrets migrate` | move plaintext secret-named values out of `config.json` and `*.bak-*` backups into the vault (also run by `setup`) |
 | `secrets export <file>` / `import <file>` | passphrase-encrypted backup / merge a backup back |
 | `project add <dir> [--hosts a,b] [--servers s1,s2]` | register a repo for project-level configs (hosts `opencode`, `claude`, `codex`, `grok`, `zcode`; default: detected `.<host>` folders) |
 | `project install <dir>` / `uninstall <dir>` / `remove <dir>` | write proxied entries into `.opencode/opencode.json`, `.mcp.json`, `.codex/config.toml`, `.grok/config.toml`, `.zcode/mcp.json` / remove them / remove and forget the project |

@@ -16,6 +16,8 @@ export const GUARD_DIR = path.join(DATA_DIR, 'guard');
 const APPROVALS_DIR = path.join(GUARD_DIR, 'approvals');
 const CATALOG_DIR = path.join(GUARD_DIR, 'catalog');
 export const POLICY_ACTIONS = ['allow', 'ask', 'deny'];
+/** How far an approval reaches: this exact call, calls of the same kind in that agent session, every call of that session. */
+export const APPROVAL_SCOPES = ['once', 'kind', 'session'];
 const APPROVED_FOR_MS = 10 * 60_000; // an approved call must be retried within this window
 const PENDING_FOR_MS = 24 * 3600_000; // unanswered held calls are dropped after this
 const ID_RE = /^[0-9a-f]{24}$/;
@@ -57,20 +59,42 @@ export function validatePolicy(p) {
   }
 }
 
+// ---------- call kind ----------
+const SQL_KEY_RE = /query|sql|statement|command/i;
+/** SQL text with literals and spacing removed: `WHERE id = 5` and `WHERE id = 7` are the same kind. */
+export const sqlShape = (s) => s
+  .replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, ' ')
+  .replace(/N?'(?:[^']|'')*'/g, '?')
+  .replace(/\b0x[0-9a-f]+\b|\b\d+(?:\.\d+)?\b/gi, '?')
+  .replace(/\(\s*\?(?:\s*,\s*\?)*\s*\)/g, '(?)')
+  .replace(/\s+/g, ' ').trim().toLowerCase();
+const shape = (v, key = '') => {
+  if (typeof v === 'string') return SQL_KEY_RE.test(key) ? sqlShape(v) : 's';
+  if (Array.isArray(v)) return v.map((x) => shape(x, key));
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, shape(x, k)]));
+  return typeof v;
+};
+/**
+ * Kind of a call: the tool plus the shape of its arguments. Query-like arguments (query, sql, statement, command)
+ * keep their text without literals; other values keep only their type.
+ */
+export const callKind = (tool, args) => fingerprint([tool, shape(args ?? {})]);
+
 // ---------- held calls ----------
 /**
  * Gate for a call the policy says to ask about. The exact call (server, tool, arguments) is held until
  * the owner decides it on the dashboard; the client is told to retry, and the retry consumes the decision.
- * `shownArgs` (masked) is what the dashboard shows. Returns { state: 'approved' | 'denied' | 'held', id }.
+ * `shownArgs` (masked) is what the dashboard shows; `session` names the asking agent session.
+ * Returns { state: 'approved' | 'denied' | 'held', id, scope } (scope: how far an approval reaches).
  */
-export function checkApproval(server, tool, args, shownArgs) {
+export function checkApproval(server, tool, args, shownArgs, session) {
   const id = fingerprint([server, tool, args ?? {}]);
   const file = path.join(APPROVALS_DIR, `${id}.json`);
   const rec = readJson(file);
   const now = Date.now();
-  if (rec?.status === 'approved' && now - Date.parse(rec.decidedAt) <= APPROVED_FOR_MS) { fs.rmSync(file, { force: true }); return { state: 'approved', id }; }
+  if (rec?.status === 'approved' && now - Date.parse(rec.decidedAt) <= APPROVED_FOR_MS) { fs.rmSync(file, { force: true }); return { state: 'approved', id, scope: rec.scope || 'once' }; }
   if (rec?.status === 'denied') { fs.rmSync(file, { force: true }); return { state: 'denied', id }; }
-  if (rec?.status !== 'pending') writeJson(file, { id, server, tool, args: shownArgs, status: 'pending', ts: new Date(now).toISOString() });
+  if (rec?.status !== 'pending') writeJson(file, { id, server, tool, args: shownArgs, session, status: 'pending', ts: new Date(now).toISOString() });
   return { state: 'held', id };
 }
 
@@ -90,13 +114,64 @@ export function listApprovals() {
   return out.sort((a, b) => b.ts.localeCompare(a.ts));
 }
 
-export function decideApproval(id, verdict) {
+export function decideApproval(id, verdict, scope = 'once') {
   if (!ID_RE.test(id)) throw new Error('invalid approval id');
   if (verdict !== 'approve' && verdict !== 'deny') throw new Error('verdict must be approve or deny');
+  if (!APPROVAL_SCOPES.includes(scope)) throw new Error(`scope must be one of: ${APPROVAL_SCOPES.join(', ')}`);
   const file = path.join(APPROVALS_DIR, `${id}.json`);
   const r = readJson(file);
   if (!r) throw new Error('no such held call (already used or expired)');
-  writeJson(file, { ...r, status: verdict === 'approve' ? 'approved' : 'denied', decidedAt: new Date().toISOString() });
+  writeJson(file, { ...r, status: verdict === 'approve' ? 'approved' : 'denied', scope: verdict === 'approve' ? scope : undefined, decidedAt: new Date().toISOString() });
+}
+
+// ---------- session approvals ----------
+const SESSIONS_DIR = path.join(GUARD_DIR, 'sessions');
+const sessionFile = (session) => path.join(SESSIONS_DIR, `${encodeURIComponent(session)}.json`);
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+
+/**
+ * Approvals one agent session collected ("this kind" / "everything"), kept in a file the dashboard can revoke.
+ * The proxy re-reads it on every call it would ask about, so a revoke applies to the next call.
+ */
+export function sessionGrants(server, session) {
+  const file = sessionFile(session);
+  const read = () => readJson(file) ?? { server, session, pid: process.pid, all: false, kinds: {}, ts: new Date().toISOString() };
+  return {
+    grant(scope, kind, tool, sample) {
+      if (scope !== 'session' && scope !== 'kind') return;
+      const g = read();
+      if (scope === 'session') g.all = true;
+      else g.kinds[kind] = { tool, sample, ts: new Date().toISOString() };
+      writeJson(file, g);
+    },
+    covers(kind) { const g = readJson(file); return !!g && (g.all || !!g.kinds?.[kind]); },
+    drop: () => fs.rmSync(file, { force: true }),
+  };
+}
+
+/** Session approvals of running agent sessions; those of ended sessions are removed. */
+export function listSessionGrants() {
+  if (!fs.existsSync(SESSIONS_DIR)) return [];
+  const out = [];
+  for (const f of fs.readdirSync(SESSIONS_DIR)) {
+    if (!f.endsWith('.json')) continue;
+    const g = readJson(path.join(SESSIONS_DIR, f));
+    if (!g || !alive(g.pid)) { fs.rmSync(path.join(SESSIONS_DIR, f), { force: true }); continue; }
+    if (g.all || Object.keys(g.kinds).length) out.push(g);
+  }
+  return out.sort((a, b) => b.ts.localeCompare(a.ts));
+}
+
+/** Revoke one approved kind of a session, or (no kind) everything it was granted. */
+export function revokeSessionGrant(session, kind) {
+  const file = sessionFile(session);
+  const g = readJson(file);
+  if (!g) throw new Error('no such session approval (session ended or already revoked)');
+  if (!kind) return fs.rmSync(file, { force: true });
+  if (kind === '*') g.all = false;
+  else if (g.kinds[kind]) delete g.kinds[kind];
+  else throw new Error('no such approved kind');
+  writeJson(file, g);
 }
 
 // ---------- catalog quarantine ----------

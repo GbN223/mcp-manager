@@ -247,6 +247,8 @@ export function validateMask(mask) {
   if (!wordList(mask.columns)) throw new Error('mask.columns must be a list of words');
   if (!wordList(mask.keep)) throw new Error('mask.keep must be a list of words');
   if (!Array.isArray(mask.patterns)) throw new Error('mask.patterns must be a list');
+  if (!wordList(mask.hide)) throw new Error('mask.hide must be a list of names');
+  for (const h of mask.hide ?? []) if (!/^[^.:\s]+(\.[^.:\s]+)?(:[a-z]+)?$|^\.[^.:\s]+(:[a-z]+)?$/u.test(h.trim())) throw new Error(`hidden name "${h}": use Table, Table.Column, .Column, optionally :hint`);
   for (const p of mask.patterns) {
     if (typeof p?.regex !== 'string' || !p.regex || typeof p.replace !== 'string') throw new Error(`pattern "${p?.name ?? ''}" needs "name | regex | replacement"`);
     new RegExp(p.regex, 'g');
@@ -261,7 +263,7 @@ let hmacKey;
  * Without a usable vault the process masks with a random key: tokens are not stable then, but
  * nothing leaves unmasked.
  */
-function maskKey() {
+export function maskKey() {
   if (hmacKey) return hmacKey;
   try {
     hmacKey = readSecrets([MASK_KEY_ID])[MASK_KEY_ID];

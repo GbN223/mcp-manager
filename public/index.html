@@ -110,6 +110,7 @@
 <div class="global-nav"><b>MCP Manager</b><span class="sp"></span><span class="muted" id="sqlActive"></span></div>
 <div class="sub-nav"><h2 id="tabTitle"></h2><nav id="nav"></nav></div>
 <section class="hero"><h1 id="heroTitle"></h1><p id="heroSub"></p></section>
+<div id="alert"></div>
 <main id="main"></main>
 <div id="toast"></div>
 <script>
@@ -158,6 +159,7 @@ async function render() {
   clearInterval(timer);
   try {
     await reload(); nav();
+    integrityAlert();
     $('#main').onchange = null;
     if (cfg.vault.locked) return unlockScreen();
     await ({ logs, approvals, health, agents, servers, sql, mask, vault, tools })[tab]();
@@ -166,6 +168,25 @@ async function render() {
     if (e.shown) return;
     $('#main').innerHTML = `<div class="card"><b>Could not load this tab.</b><p class="muted">${esc(e.message)}. If the dashboard was just updated, run <code>node dashboard.mjs open</code> again to restart it.</p></div>`;
   }
+}
+
+// ---------- config integrity ----------
+// config.json changed outside MCP Manager (e.g. by an agent): proxies ignore it until the owner decides.
+function integrityAlert() {
+  const box = $('#alert'), g = cfg.integrity;
+  if (g?.state !== 'tampered') { box.innerHTML = ''; return; }
+  const rows = (g.changes || []).map((x) => `<tr><td><code>${esc(x.path)}</code></td><td>${esc(x.from)}</td><td>${esc(x.to)}</td></tr>`).join('');
+  box.innerHTML = `<div class="card" style="border:2px solid var(--primary);margin:16px auto;max-width:1200px">
+    <b>config.json was changed outside MCP Manager</b> <span class="tag bad">not applied</span>
+    <p class="muted">Something other than this dashboard edited the settings (an agent with a shell, a script, a hand edit). Running proxies keep the last signed settings and saving is blocked until you decide.</p>
+    ${g.changes ? (rows ? `<table class="data"><thead><tr><th>Setting</th><th>Signed value</th><th>Now in the file</th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="muted">Only formatting or the signature changed.</p>') : '<p class="muted">No signed copy to compare with.</p>'}
+    <p><button class="danger" data-ig="revert">Revert to the signed settings</button> <button class="ghost" data-ig="accept">I made this change: accept it</button></p></div>`;
+  box.onclick = async (e) => {
+    const v = e.target.dataset.ig; if (!v) return;
+    if (v === 'accept' && !confirm('Accept and sign these settings? Only do this if you made the change yourself.')) return;
+    try { await api('integrity/' + v, { method: 'POST' }); toast(v === 'accept' ? 'Accepted and signed.' : 'Reverted to the signed settings.'); render(); }
+    catch (err) { toast('Error: ' + err.message); }
+  };
 }
 
 // ---------- agents ----------
@@ -531,11 +552,18 @@ function mask() {
     <textarea id="mkeep">${esc((m.keep || []).join('\n'))}</textarea>
     <p class="muted">Regex patterns: applied last to every string. One per line: <code>name | regex | replacement</code></p>
     <textarea id="mpats" style="min-height:140px">${esc(m.patterns.map((p) => `${p.name} | ${p.regex} | ${p.replace}`).join('\n'))}</textarea>
-    <p><button id="msave" class="primary">Save</button> <span class="muted">Running proxies pick this up within ~1 second.</span></p></div>`;
+    <p class="muted"><b>Hidden schema names</b>: these tables/columns reach the AI as aliases (<code>t_3fa1c2</code>, <code>c_date_91bc07</code>); the AI's queries are mapped back to the real names before they run. One per line: <code>Table</code>, <code>Table.Column</code>, <code>.Column</code> (any table), optional <code>:hint</code> (<code>date</code>, <code>money</code>, <code>id</code>, <code>flag</code>, <code>text</code>; guessed from the name when omitted).</p>
+    <textarea id="mhide">${esc((m.hide || []).join('\n'))}</textarea>
+    <p><button id="msave" class="primary">Save</button> <span class="muted">Running proxies pick this up within ~1 second.</span></p></div>
+    <div class="card"><b>Decode</b> <span class="muted">Paste what the AI answered; aliases become the real names (only on this machine).</span>
+    <textarea id="dtext" placeholder="SELECT c_money_91bc07 FROM t_3fa1c2 …"></textarea>
+    <p><button id="dgo" class="primary">Decode</button> <button id="dmap">Show alias map</button></p><pre id="dout"></pre></div>`;
+  $('#dgo').onclick = async () => { try { $('#dout').textContent = (await api('decode', { method: 'POST', body: { text: $('#dtext').value } })).text; } catch (e) { toast('Error: ' + e.message); } };
+  $('#dmap').onclick = async () => { try { const { names } = await api('hidden-names'); $('#dout').textContent = names.map(([r, a]) => `${a}  =  ${r}`).join('\n') || 'No hidden names.'; } catch (e) { toast('Error: ' + e.message); } };
   $('#msave').onclick = async () => {
     const patterns = $('#mpats').value.split('\n').filter((l) => l.trim()).map((l) => { const [name, regex, replace] = l.split(' | '); return { name: name.trim(), regex, replace: replace ?? '***' }; });
     const lines = (id) => $(id).value.split('\n').map((s) => s.trim()).filter(Boolean);
-    try { await api('mask', { method: 'PUT', body: { enabled: $('#men').checked, columns: lines('#mcols'), keep: lines('#mkeep'), patterns } }); toast('Saved'); render(); }
+    try { await api('mask', { method: 'PUT', body: { enabled: $('#men').checked, columns: lines('#mcols'), keep: lines('#mkeep'), patterns, hide: lines('#mhide') } }); toast('Saved'); render(); }
     catch (e) { toast('Error: ' + e.message); }
   };
 }
@@ -544,6 +572,7 @@ function mask() {
 async function approvals() {
   const p = cfg.policy;
   $('#main').innerHTML = `<div class="card"><div class="toolbar"><b>Held calls</b><span class="muted">The agent was told to retry after you decide. An approval covers that exact call (same arguments) once, for 10 minutes.</span></div><div id="held"></div></div>
+    <div class="card"><div class="toolbar"><b>Session approvals</b><span class="muted">"Same kind" / "All from this session" approvals of running agent sessions. Revoking applies to the session's next call.</span></div><div id="sess"></div></div>
     <div class="card"><div class="toolbar"><b>Quarantined tools</b><span class="muted">New or changed tool definitions stay hidden from agents until approved. A server's first listing is trusted.</span></div><div id="quar"></div></div>
     <div class="card"><b>Policy</b>
       <div class="kv"><span>Tools not marked read-only</span><select id="pwrites">${['allow', 'ask', 'deny'].map((v) => `<option ${p.writes === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
@@ -555,21 +584,26 @@ async function approvals() {
   const load = async () => {
     const g = await api('guard');
     const html = (g.approvals.length ? `<table class="data"><thead><tr><th>Time</th><th>Server</th><th>Tool</th><th>Arguments</th><th>Status</th><th></th></tr></thead><tbody>${g.approvals.map((a) =>
-      `<tr data-ap="${esc(a.id)}"><td>${esc(a.ts.slice(11, 19))}</td><td>${esc(a.server)}</td><td>${esc(a.tool)}</td><td>${fmtArgs(a.args)}</td><td><span class="tag ${a.status === 'pending' ? 'warn' : a.status === 'approved' ? 'ok' : 'bad'}">${esc(a.status)}</span></td>
-        <td>${a.status === 'pending' ? '<button class="primary" data-v="approve">Approve once</button> <button class="danger" data-v="deny">Deny</button>' : ''}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Nothing waiting.</p>')
+      `<tr data-ap="${esc(a.id)}"><td>${esc(a.ts.slice(11, 19))}</td><td>${esc(a.server)}</td><td>${esc(a.tool)}</td><td>${fmtArgs(a.args)}</td><td><span class="tag ${a.status === 'pending' ? 'warn' : a.status === 'approved' ? 'ok' : 'bad'}">${esc(a.status)}${a.scope && a.scope !== 'once' ? ' · ' + esc(a.scope) : ''}</span></td>
+        <td>${a.status === 'pending' ? `<button class="primary" data-v="approve" data-s="once">Approve once</button> <button data-v="approve" data-s="kind" title="Calls of this tool with the same query shape (literals ignored), until this agent session ends">Same kind, this session</button> <button data-v="approve" data-s="session" title="Every call this agent session makes to ${esc(a.server)}, until it ends">All from this session</button> <button class="danger" data-v="deny">Deny</button>` : ''}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Nothing waiting.</p>')
+      + '\u0000' + (g.sessions.length ? `<table class="data"><thead><tr><th>Since</th><th>Server</th><th>Session</th><th>Approved</th><th></th></tr></thead><tbody>${g.sessions.map((s) => [
+        ...(s.all ? [['*', '<span class="tag warn">every call</span>']] : []),
+        ...Object.entries(s.kinds).map(([k, v]) => [k, `<span class="tag ok">same kind</span> ${esc(v.tool)} ${fmtArgs(v.sample)}`]),
+      ].map(([k, what], i) => `<tr data-ss="${esc(s.session)}" data-sk="${esc(k)}"><td>${i ? '' : esc(s.ts.slice(11, 19))}</td><td>${i ? '' : esc(s.server)}</td><td>${i ? '' : `${esc(s.session)} <button class="danger" data-rv="all">Revoke all</button>`}</td><td>${what}</td><td><button data-rv="one">Revoke</button></td></tr>`).join('')).join('')}</tbody></table>` : '<p class="muted">No session approvals.</p>')
       + '\u0000' + (g.quarantine.length ? `<table class="data"><thead><tr><th>Server</th><th>Tool</th><th>Change</th><th>Definition</th><th></th></tr></thead><tbody>${g.quarantine.map((q) =>
       `<tr data-qs="${esc(q.server)}" data-qn="${esc(q.name)}" data-qf="${esc(q.fp)}"><td>${esc(q.server)}</td><td>${esc(q.name)}</td><td><span class="tag warn">${esc(q.kind)}</span></td>
         <td><details><summary>${esc((q.tool.description || '').slice(0, 160))}</summary><pre>${esc(JSON.stringify(q.tool, null, 2))}</pre></details></td><td><button class="primary" data-q>Approve</button></td></tr>`).join('')}</tbody></table>` : '<p class="muted">No quarantined tools.</p>');
     if (html === last) return;
     last = html;
-    const [held, quar] = html.split('\u0000');
-    $('#held').innerHTML = held; $('#quar').innerHTML = quar;
+    const [held, sess, quar] = html.split('\u0000');
+    $('#held').innerHTML = held; $('#sess').innerHTML = sess; $('#quar').innerHTML = quar;
   };
   $('#main').onclick = async (e) => {
     const t = e.target;
     try {
-      if (t.dataset.v) { await api('approvals/' + t.closest('[data-ap]').dataset.ap, { method: 'POST', body: { verdict: t.dataset.v } }); toast(t.dataset.v === 'approve' ? 'Approved. The agent can retry the call now.' : 'Denied.'); }
+      if (t.dataset.v) { await api('approvals/' + t.closest('[data-ap]').dataset.ap, { method: 'POST', body: { verdict: t.dataset.v, scope: t.dataset.s } }); toast(t.dataset.v === 'approve' ? 'Approved. The agent can retry the call now.' : 'Denied.'); }
       else if (t.dataset.q !== undefined) { const r = t.closest('[data-qs]'); await api('quarantine/' + encodeURIComponent(r.dataset.qs), { method: 'POST', body: { name: r.dataset.qn, fp: r.dataset.qf } }); toast('Approved. Agents see the tool after they re-list.'); }
+      else if (t.dataset.rv) { const r = t.closest('[data-ss]'); await api('session-revoke', { method: 'POST', body: { session: r.dataset.ss, kind: t.dataset.rv === 'all' ? undefined : r.dataset.sk } }); toast('Revoked. The session asks again on its next call.'); }
       else if (t.id === 'psave') {
         const rules = $('#prules').value.split('\n').filter((l) => l.trim()).map((l) => { const [server, tool, action] = l.split('|').map((s) => s.trim()); return { server, tool, action }; });
         await api('policy', { method: 'PUT', body: { writes: $('#pwrites').value, quarantine: $('#pquar').checked, validate: $('#pval').checked, rules } });
@@ -680,9 +714,9 @@ async function tools() {
     e.target.disabled = true; $('#docnote').textContent = 'Running…';
     try {
       const r = await api('doctor');
-      $('#docnote').textContent = r.ok ? 'All checks passed.' : 'Some checks failed.';
+      $('#docnote').textContent = !r.ok ? 'Some checks failed.' : r.checks.some((c) => c.status === 'warn') ? 'Passed, with warnings.' : 'All checks passed.';
       $('#docres').innerHTML = `<table class="data"><thead><tr><th>Check</th><th>Status</th><th>Detail</th></tr></thead><tbody>${r.checks.map((c) =>
-        `<tr><td>${esc(c.check)}</td><td><span class="tag ${c.status === 'fail' ? 'bad' : c.status === 'pass' ? 'ok' : ''}">${esc(c.status)}</span></td><td>${esc(c.detail)}</td></tr>`).join('')}</tbody></table>`;
+        `<tr><td>${esc(c.check)}</td><td><span class="tag ${c.status === 'fail' ? 'bad' : c.status === 'pass' ? 'ok' : c.status === 'warn' ? 'warn' : ''}">${esc(c.status)}</span></td><td>${esc(c.detail)}</td></tr>`).join('')}</tbody></table>`;
     } catch (err) { $('#docnote').textContent = 'Error: ' + err.message; }
     e.target.disabled = false;
   };

@@ -6,7 +6,8 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { loadConfig } from '../../lib.mjs';
+import { DEFAULT_CONFIG } from '../../lib.mjs';
+import { trustedConfig } from '../../integrity.mjs';
 import { describeReport, maskerFor } from '../../mask.mjs';
 import { describeTable, executeQuery, listTables } from './database.mjs';
 
@@ -23,8 +24,8 @@ const ExecuteQuerySchema = z.object({
 const ListTablesSchema = z.object({ schema: z.string().optional() });
 const DescribeTableSchema = z.object({ tableName: z.string(), schema: z.string().optional() });
 
-/** Read per call: dashboard edits to the mask settings apply without a restart. */
-const masker = () => maskerFor(loadConfig().mask);
+/** Read per call: dashboard edits to the mask settings apply without a restart; an outside edit cannot turn masking off. */
+const masker = () => maskerFor((trustedConfig().config ?? DEFAULT_CONFIG).mask);
 const message = (e) => (e instanceof Error ? e.message : String(e));
 const truncate = (text, limit) => (text.length <= limit ? text : `${text.substring(0, limit - 100)}\n... [TRUNCATED]`);
 const fail = (text) => ({ content: [{ type: 'text', text }], isError: true });

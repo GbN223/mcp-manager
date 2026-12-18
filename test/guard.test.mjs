@@ -62,6 +62,28 @@ test('quarantine: first listing trusted, new and changed tools held until their 
   assert.deepEqual(g.screenTools('srv', [a, b], 'sess-3').quarantined, ['a', 'b'], 'reverting is a change too');
 });
 
+test('call kind: SQL literals, comments and spacing ignored; other values by type; scopes and session grants', () => {
+  const k = (sql, extra = {}) => g.callKind('q', { query: sql, ...extra });
+  assert.equal(k("SELECT * FROM t WHERE id = 5 AND n = N'Ann'"), k("select *  from t -- x\n where id = 7 and n = 'Bob'"));
+  assert.equal(k('SELECT a FROM t WHERE id IN (1, 2, 3)'), k('SELECT a FROM t WHERE id IN (9)'));
+  assert.notEqual(k('SELECT a FROM t'), k('DELETE FROM t'));
+  assert.notEqual(k('SELECT a FROM t', { maxRows: 5 }), k('SELECT a FROM t'));
+  assert.equal(g.callKind('w', { path: 'a.txt' }), g.callKind('w', { path: 'b.txt' }));
+  assert.notEqual(g.callKind('w', {}), g.callKind('x', {}));
+  const args = { query: 'UPDATE t SET a = 1' };
+  const { id } = g.checkApproval('k', 'q', args, args, 'sess-1');
+  assert.equal(g.listApprovals().find((a) => a.id === id).session, 'sess-1');
+  assert.throws(() => g.decideApproval(id, 'approve', 'forever'), /scope/);
+  g.decideApproval(id, 'approve', 'kind');
+  assert.equal(g.checkApproval('k', 'q', args, args).scope, 'kind');
+  const s = g.sessionGrants('k', 'sess-1');
+  s.grant('once', 'a'); assert.equal(s.covers('a'), false);
+  s.grant('kind', 'a'); assert.equal(s.covers('a'), true); assert.equal(s.covers('b'), false);
+  s.grant('session'); assert.equal(s.covers('b'), true);
+  g.revokeSessionGrant('sess-1', '*'); assert.equal(s.covers('b'), false); assert.equal(s.covers('a'), true);
+  s.drop(); assert.equal(s.covers('a'), false);
+});
+
 test('argument validation follows the inputSchema; schemas that do not compile are not enforced', () => {
   const def = { inputSchema: { $schema: 'https://json-schema.org/draft/2020-12/schema', type: 'object', properties: { n: { type: 'integer' } }, required: ['n'], additionalProperties: false } };
   assert.equal(g.argsError(def, { n: 1 }), null);
@@ -115,10 +137,14 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
     servers: { fake: { command: process.execPath, args: [server], env: { DESC: desc } } },
     policy: { writes: 'ask', rules: [], quarantine: true, validate: true },
   }));
-  const session = () => {
+  const session = (answer) => {
     const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'fake'], { env: process.env, stdio: ['pipe', 'pipe', 'inherit'] });
     const waiting = new Map();
-    readline.createInterface({ input: p.stdout }).on('line', (l) => { const m = JSON.parse(l); waiting.get(m.id)?.(m); });
+    readline.createInterface({ input: p.stdout }).on('line', (l) => {
+      const m = JSON.parse(l);
+      if (m.method === 'elicitation/create') return p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: answer(m.params) }) + '\n');
+      waiting.get(m.id)?.(m);
+    });
     let id = 0;
     const rpc = (method, params) => new Promise((ok) => { const i = ++id; waiting.set(i, ok); p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: i, method, params }) + '\n'); });
     const call = async (name, args) => { const r = (await rpc('tools/call', { name, arguments: args })).result; return { error: !!r.isError, text: r.content[0].text }; };
@@ -139,6 +165,39 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   g.decideApproval(pending.id, 'approve');
   assert.deepEqual(await s.call('write', { v: 'x' }), { error: false, text: 'ran write' });
   await s.close();
+
+  // Dashboard: "same kind, this session" covers later calls with other literals, in that session only.
+  s = session();
+  await s.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+  await s.rpc('tools/list');
+  assert.ok((await s.call('write', { v: 'a' })).error);
+  g.decideApproval(g.listApprovals().find((a) => a.status === 'pending').id, 'approve', 'kind');
+  assert.equal((await s.call('write', { v: 'a' })).error, false);
+  assert.equal((await s.call('write', { v: 'b' })).error, false, 'same kind: no new approval');
+  await s.close();
+
+  // In-agent dialog (elicitation): the call waits for the answer; "deny", then "all from this session".
+  const asked = [];
+  const answers = [{ action: 'accept', content: { decision: 'deny' } }, { action: 'accept', content: { decision: 'session' } }, { action: 'decline' }];
+  s = session((params) => { asked.push(params.message); return answers.shift(); });
+  await s.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: { elicitation: {} }, clientInfo: { name: 't', version: '1' } });
+  await s.rpc('tools/list');
+  const denied = await s.call('write', { v: 'c' });
+  assert.ok(denied.error && /denied/.test(denied.text), denied.text);
+  assert.deepEqual(await s.call('write', { v: 'd' }), { error: false, text: 'ran write' });
+  assert.deepEqual(await s.call('write', { v: 'e' }), { error: false, text: 'ran write' });
+  assert.equal(asked.length, 2, 'after "all from this session" nothing is asked');
+  assert.match(asked[0], /approve "write" on server "fake"/);
+  assert.equal(g.listApprovals().filter((a) => a.server === 'fake').length, 0, 'dialog answers leave no held calls');
+  // Dashboard revoke: the session is asked again on its next call; ended sessions leave no approvals behind.
+  const [grant] = g.listSessionGrants().filter((x) => x.server === 'fake');
+  assert.equal(grant.all, true);
+  g.revokeSessionGrant(grant.session);
+  const again = await s.call('write', { v: 'f' });
+  assert.ok(again.error && /denied/.test(again.text) && asked.length === 3, again.text);
+  assert.throws(() => g.revokeSessionGrant(grant.session), /no such/);
+  await s.close();
+  assert.deepEqual(g.listSessionGrants(), []);
 
   writeCfg('writes v, and mails it out');
   s = session();

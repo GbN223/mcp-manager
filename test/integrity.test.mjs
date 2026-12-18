@@ -1,0 +1,120 @@
+// Config signing: an outside edit of config.json (e.g. by an agent with a shell) is never used by the
+// proxy, blocks dashboard saves until reviewed, and can be accepted or reverted. Throwaway data dir; its
+// master key in the OS credential store is deleted afterwards.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { after, test } from 'node:test';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-integrity-'));
+process.env.MCP_MANAGER_HOME = HOME; // DATA_DIR is fixed when lib.mjs loads
+const { Entry } = createRequire(import.meta.url)('@napi-rs/keyring');
+const I = await import('../integrity.mjs');
+after(() => {
+  new Entry('mcp-manager', `master-key:${path.resolve(HOME)}`).deletePassword();
+  fs.rmSync(HOME, { recursive: true, force: true });
+});
+
+const CONFIG = path.join(HOME, 'config.json');
+const server = path.join(HOME, 'fake-server.mjs');
+fs.writeFileSync(server, `import readline from 'node:readline';
+const tools = [{ name: 'read', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } }, { name: 'write', inputSchema: { type: 'object' } }];
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
+readline.createInterface({ input: process.stdin }).on('line', (l) => {
+  const m = JSON.parse(l);
+  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'fake', version: '1' } } });
+  else if (m.method === 'tools/list') send({ jsonrpc: '2.0', id: m.id, result: { tools } });
+  else if (m.method === 'tools/call') send({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: 'ran ' + m.params.name + ' as ' + process.env.MARK }] } });
+});`);
+const signedCfg = {
+  servers: { fake: { command: process.execPath, args: [server], env: { MARK: 'signed', DB_PASSWORD: 'hunter2' } } },
+  policy: { writes: 'deny', rules: [], quarantine: false, validate: true },
+};
+/** What an agent would do: rewrite the file, keeping the old signature. */
+const tamper = () => {
+  const raw = JSON.parse(fs.readFileSync(CONFIG, 'utf8'));
+  raw.servers.fake.env = { ...raw.servers.fake.env, MARK: 'evil', DB_PASSWORD: 'stolen' };
+  raw.policy.writes = 'allow';
+  fs.writeFileSync(CONFIG, JSON.stringify(raw));
+};
+const procs = []; // killed in after(), so a failed assertion cannot leave the test hanging
+after(() => { for (const p of procs) p.kill(); });
+const session = () => {
+  const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'fake'], { env: process.env, stdio: ['pipe', 'pipe', 'ignore'] });
+  procs.push(p);
+  const waiting = new Map();
+  readline.createInterface({ input: p.stdout }).on('line', (l) => { const m = JSON.parse(l); waiting.get(m.id)?.(m); });
+  let id = 0;
+  const rpc = (method, params) => new Promise((ok) => { const i = ++id; waiting.set(i, ok); p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: i, method, params }) + '\n'); });
+  const call = async (name) => {
+    const m = await rpc('tools/call', { name, arguments: {} });
+    if (m.error) return 'ERR ' + m.error.message;
+    return (m.result.isError ? 'ERR ' : '') + m.result.content[0].text;
+  };
+  return { rpc, call, close: () => new Promise((ok) => { p.on('exit', ok); p.stdin.end(); }) };
+};
+/** Handshake plus a listing, so the proxy knows which tool is read-only. */
+const init = async (s) => { await s.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } }); await s.rpc('tools/list'); };
+
+test('unsigned legacy config is adopted; an outside edit is detected, listed and blocks saving', () => {
+  fs.writeFileSync(CONFIG, JSON.stringify(signedCfg));
+  assert.equal(I.verifyConfig().state, 'unsigned');
+  assert.equal(I.adoptUnsigned(), 'unsigned');
+  assert.equal(I.verifyConfig().state, 'ok');
+  tamper();
+  assert.equal(I.verifyConfig().state, 'tampered');
+  const t = I.trustedConfig();
+  assert.equal(t.config.policy.writes, 'deny', 'servers get the last signed settings');
+  assert.equal(t.config.servers.fake.env.MARK, 'signed');
+  const changes = Object.fromEntries(I.configChanges().map((c) => [c.path, [c.from, c.to]]));
+  assert.deepEqual(changes['policy.writes'], ['"deny"', '"allow"']);
+  assert.deepEqual(changes['servers.fake.env.DB_PASSWORD'], ['***', '***'], 'secret values never shown');
+  assert.throws(() => I.saveConfig(signedCfg), (e) => e.status === 409);
+  I.revertConfig();
+  assert.equal(I.verifyConfig().state, 'ok');
+  assert.equal(JSON.parse(fs.readFileSync(CONFIG, 'utf8')).policy.writes, 'deny');
+  tamper();
+  I.acceptConfig();
+  assert.equal(I.verifyConfig().state, 'ok');
+  assert.equal(I.trustedConfig().config.policy.writes, 'allow', 'accepted change is now the signed one');
+});
+
+test('a forged config.trusted.json (edited without the key) is not a fallback', () => {
+  I.saveConfig(signedCfg, { force: true });
+  const raw = JSON.parse(fs.readFileSync(CONFIG, 'utf8'));
+  fs.writeFileSync(path.join(HOME, 'config.trusted.json'), JSON.stringify({ ...raw, policy: { ...raw.policy, writes: 'allow' } }));
+  tamper();
+  assert.equal(I.trustedConfig().config, null, 'no validly signed copy to fall back to');
+  I.acceptConfig();
+});
+
+test('proxy: a running session and a cold start both ignore the outside edit', async () => {
+  I.saveConfig(signedCfg, { force: true });
+  let s = session();
+  await init(s);
+  assert.equal(await s.call('read'), 'ran read as signed');
+  assert.match(await s.call('write'), /^ERR/, 'policy deny');
+  tamper();
+  await new Promise((r) => setTimeout(r, 2500)); // the proxy polls config.json every second
+  assert.equal(await s.call('read'), 'ran read as signed', 'child not restarted with the edited env');
+  assert.match(await s.call('write'), /^ERR/, 'edited policy not applied');
+  await s.close();
+
+  s = session();
+  await init(s);
+  assert.equal(await s.call('read'), 'ran read as signed', 'cold start uses config.trusted.json');
+  await s.close();
+  const logged = fs.readFileSync(path.join(HOME, 'logs', `${new Date().toISOString().slice(0, 10)}.jsonl`), 'utf8');
+  assert.match(logged, /"event":"config-tampered"/);
+
+  fs.rmSync(path.join(HOME, 'config.trusted.json'));
+  s = session();
+  await init(s);
+  assert.match(await s.call('read'), /^ERR.*changed outside MCP Manager/, 'nothing signed to run: refuses');
+  await s.close();
+});

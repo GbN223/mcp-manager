@@ -7,8 +7,10 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import readline from 'node:readline';
 import { loadConfig, serverSpec, writeLog, spawnCommand, CONFIG_PATH } from './lib.mjs';
+import { trustedConfig, TAMPERED_MESSAGE } from './integrity.mjs';
 import { maskData } from './mask.mjs';
-import { argsError, catalogFile, checkApproval, decide, screenTools } from './guard.mjs';
+import { hideNames, revealNames } from './rename.mjs';
+import { argsError, callKind, catalogFile, checkApproval, decide, decideApproval, screenTools, sessionGrants } from './guard.mjs';
 import { refId, resolveEnv, setVaultActor, vaultLocked, LOCKED_MESSAGE, SECRETS_PATH } from './vault.mjs';
 
 const NAME = process.argv[2];
@@ -17,9 +19,9 @@ if (!NAME) {
   process.exit(2);
 }
 setVaultActor(`proxy:${NAME}`);
-let cfg = loadConfig();
-const isSql = NAME === cfg.sql.server;
-let active = cfg.sql.active; // session-local SQL profile
+let cfg = loadConfig(); // replaced below by the verified config; only the logger may see this one
+let isSql = false;
+let active = ''; // session-local SQL profile
 const session = `${NAME}-${process.pid}`;
 
 const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\n');
@@ -31,6 +33,26 @@ const log = (rec) => {
     writeLog(safe, cfg.logMaxChars);
   } catch (e) { process.stderr.write(`[proxy] log failed: ${e.message}\n`); }
 };
+
+// ---------- config integrity ----------
+// config.json changed outside MCP Manager (bad signature) is never used: the proxy keeps the settings it
+// runs with, or on a cold start the last signed copy. Each new outside change is logged once.
+let tamperSeen = null;
+/** Verified config, or null when config.json was tampered with and no signed copy exists. */
+function loadTrusted() {
+  const r = trustedConfig();
+  if (r.state !== 'tampered') { tamperSeen = null; return r.config; }
+  const stamp = fs.existsSync(CONFIG_PATH) ? fs.statSync(CONFIG_PATH).mtimeMs : 0;
+  if (stamp !== tamperSeen) {
+    tamperSeen = stamp;
+    log({ dir: 'event', event: 'config-tampered', fallback: !!r.config });
+    process.stderr.write(`[proxy] ${NAME}: ${TAMPERED_MESSAGE}; ${r.config ? 'using the last signed settings' : 'not starting'}\n`);
+  }
+  return r.config;
+}
+cfg = loadTrusted() ?? cfg;
+isSql = NAME === cfg.sql.server;
+active = cfg.sql.active;
 
 // ---------- child management ----------
 let child = null;
@@ -51,6 +73,10 @@ let seenKey = null; // key the running child (or the last config seen) correspon
 
 /** Throws when a referenced secret cannot be read; the caller answers the pending request with that error. */
 function startChild() {
+  // Re-checked here too: a config edited while the vault was locked could not be verified then.
+  const fresh = loadTrusted();
+  if (!fresh) throw new Error(TAMPERED_MESSAGE);
+  cfg = fresh;
   seenKey = keyOf(cfg);
   // A passphrase-protected vault gates every server, not only those with secrets: MCP Manager must be open and unlocked.
   if (vaultLocked()) throw new Error(LOCKED_MESSAGE);
@@ -142,7 +168,7 @@ async function handleSqlTool(msg) {
   let result;
   if (name === 'mgr_list_sql_servers') result = textResult(profileList());
   else {
-    cfg = loadConfig();
+    cfg = loadTrusted() ?? cfg;
     if (!cfg.sql.profiles[args.profile]) result = { isError: true, content: [{ type: 'text', text: `Unknown profile "${args.profile}". Available: ${Object.keys(cfg.sql.profiles).join(', ')}` }] };
     else {
       active = args.profile;
@@ -165,8 +191,42 @@ function refuse(msg, blocked, text) {
   return false;
 }
 
+const grants = sessionGrants(NAME, session); // "approve this kind / everything" for this session; revocable on the dashboard
+let elicitSeq = 0;
+const elicits = new Map(); // id of our elicitation/create request -> resolve
+const ELICIT_WAIT_MS = 10 * 60_000;
+const canElicit = () => !!initReq?.params?.capabilities?.elicitation;
+const DIALOG_CHOICES = [
+  ['once', 'Approve this call only'],
+  ['kind', 'Approve this kind of call for the rest of this session'],
+  ['session', 'Approve every call from this session'],
+  ['deny', 'Deny'],
+];
+
+/** Ask the user in the agent itself (MCP elicitation). Resolves to a scope, 'deny', or null (no answer). */
+function askInAgent(tool, shownArgs) {
+  const id = `mcp-manager-elicit-${++elicitSeq}`;
+  let text = JSON.stringify(shownArgs, null, 2);
+  if (text.length > 1500) text = text.slice(0, 1500) + '\n…';
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => { elicits.delete(id); resolve(null); }, ELICIT_WAIT_MS);
+    elicits.set(id, (msg) => {
+      clearTimeout(timer);
+      const r = msg.result;
+      if (msg.error || !r) return resolve(null);
+      if (r.action !== 'accept') return resolve('deny');
+      const d = r.content?.decision;
+      resolve(DIALOG_CHOICES.some(([v]) => v === d) ? d : null);
+    });
+    send({ jsonrpc: '2.0', id, method: 'elicitation/create', params: {
+      message: `MCP Manager: approve "${tool}" on server "${NAME}"?\n\n${text}`,
+      requestedSchema: { type: 'object', properties: { decision: { type: 'string', title: 'Decision', enum: DIALOG_CHOICES.map(([v]) => v), enumNames: DIALOG_CHOICES.map(([, l]) => l), default: 'once' } }, required: ['decision'] },
+    } });
+  });
+}
+
 /** True when the call may go to the server; otherwise it has been answered here and never reaches it. */
-function guardCall(msg) {
+async function guardCall(msg) {
   const tool = msg.params?.name, args = msg.params?.arguments ?? {};
   const pol = cfg.policy;
   const where = `MCP Manager (dashboard http://127.0.0.1:${cfg.dashboardPort}/, Approvals tab)`;
@@ -176,12 +236,25 @@ function guardCall(msg) {
   if (bad) return refuse(msg, 'invalid', `Invalid arguments for "${tool}": ${bad}. Nothing was sent to the server; fix the arguments and call again.`);
   const action = decide(pol, NAME, tool, def);
   if (action === 'deny') return refuse(msg, 'policy', `The MCP Manager policy denies "${tool}" on server "${NAME}". Do not retry; tell the user.`);
-  if (action === 'ask') {
-    const a = checkApproval(NAME, tool, args, maskData(args, cfg.mask));
-    if (a.state === 'denied') return refuse(msg, 'denied', `The user denied this exact call of "${tool}". Do not retry it.`);
-    if (a.state === 'held') return refuse(msg, 'held', `This call of "${tool}" needs the user's approval and was NOT run. Ask the user to approve it in ${where}, then retry the exact same call (same arguments) within 10 minutes of the approval.`);
+  if (action !== 'ask') return true;
+  const kind = callKind(tool, args);
+  if (grants.covers(kind)) return true;
+  const shown = maskData(args, cfg.mask);
+  let a = checkApproval(NAME, tool, args, shown, session);
+  if (a.state === 'held' && canElicit()) {
+    const d = await askInAgent(tool, shown);
+    if (d) {
+      decideApproval(a.id, d === 'deny' ? 'deny' : 'approve', d === 'deny' ? undefined : d);
+      a = checkApproval(NAME, tool, args, shown, session);
+    }
   }
-  return true;
+  if (a.state === 'approved') {
+    grants.grant(a.scope, kind, tool, shown);
+    if (a.scope !== 'once') log({ dir: 'event', event: 'session-approval', tool, scope: a.scope });
+    return true;
+  }
+  if (a.state === 'denied') return refuse(msg, 'denied', `The user denied this exact call of "${tool}". Do not retry it.`);
+  return refuse(msg, 'held', `This call of "${tool}" needs the user's approval and was NOT run. Ask the user to approve it in ${where}, then retry the exact same call (same arguments) within 10 minutes of the approval.`);
 }
 
 // The dashboard approved or quarantined a tool: let the client re-list.
@@ -192,12 +265,17 @@ function onClientLine(line) {
   if (!line.trim()) return;
   let msg;
   try { msg = JSON.parse(line); } catch { return log({ dir: 'event', event: 'bad-client-json', raw: line }); }
+  if (!msg.method && elicits.has(msg.id)) { const done = elicits.get(msg.id); elicits.delete(msg.id); return done(msg); }
+  // Hidden schema names: the AI writes aliases; the server, the guard and the log see the real names.
+  if (msg.method === 'tools/call' && msg.params?.arguments) msg.params.arguments = revealNames(msg.params.arguments, cfg.mask);
   if (isSql && msg.method === 'tools/call' && SQL_TOOLS.some((t) => t.name === msg.params?.name)) return void handleSqlTool(msg);
   if (msg.method === 'tools/call' && msg.id !== undefined) {
-    let ok;
-    try { ok = guardCall(msg); } catch (e) { ok = refuse(msg, 'error', `MCP Manager could not check this call (${e.message}); it was not run.`); }
-    if (!ok) return;
+    return void guardCall(msg).catch((e) => refuse(msg, 'error', `MCP Manager could not check this call (${e.message}); it was not run.`)).then((ok) => ok && forward(msg));
   }
+  forward(msg);
+}
+
+function forward(msg) {
   if (msg.id !== undefined && msg.method) {
     pending.set(msg.id, { method: msg.method, tool: msg.params?.name, args: msg.params?.arguments, t0: Date.now() });
     if (msg.method === 'tools/call') log({ dir: 'req', id: msg.id, method: msg.method, tool: msg.params?.name, args: msg.params?.arguments });
@@ -235,6 +313,7 @@ function onChildLine(c, line) {
     if (isSql) msg.result.tools = [...SQL_TOOLS, ...msg.result.tools];
   }
   if (p?.method === 'tools/call') log({ dir: 'call', id: msg.id, method: p.method, tool: p.tool, args: p.args, result: msg.result, error: msg.error, masked: JSON.stringify(msg) !== before, ms: Date.now() - p.t0 });
+  if (p?.method !== 'tools/list') for (const k of ['result', 'error', 'params']) if (msg[k] !== undefined) msg[k] = hideNames(msg[k], cfg.mask);
   send(msg);
 }
 
@@ -243,7 +322,9 @@ function onChildLine(c, line) {
 function onConfigChange() {
   try {
     const prevDefault = cfg.sql.active, prevQuarantine = cfg.policy.quarantine;
-    cfg = loadConfig();
+    const next = loadTrusted();
+    if (!next) return; // outside change and nothing signed to fall back to: keep what is running
+    cfg = next;
     if (isSql && cfg.sql.active !== prevDefault) active = cfg.sql.active;
     const key = keyOf(cfg);
     if (key === seenKey) {
@@ -267,6 +348,7 @@ setInterval(() => {
 fs.watchFile(SECRETS_PATH, { interval: 1000 }, onConfigChange);
 
 readline.createInterface({ input: process.stdin }).on('line', onClientLine).on('close', () => {
+  grants.drop();
   if (child?.pid && process.platform === 'win32') spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
   else child?.kill();
   process.exit(0);
