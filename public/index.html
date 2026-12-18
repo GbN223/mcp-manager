@@ -158,6 +158,7 @@ async function render() {
   clearInterval(timer);
   try {
     await reload(); nav();
+    $('#main').onchange = null;
     if (cfg.vault.locked) return unlockScreen();
     await ({ logs, approvals, health, agents, servers, sql, mask, vault, tools })[tab]();
   }
@@ -315,9 +316,10 @@ function servers() {
   const names = Object.keys(cfg.servers);
   $('#main').innerHTML = `
     <div class="toolbar">
-      <button id="add" class="primary">+ Add server</button>
+      <button id="add" class="primary">+ Add server</button><button id="adddb" class="primary">+ Add database</button>
       <span class="muted">After enabling/disabling or adding a server, click "Install proxy" in the Agents tab.</span>
     </div>
+    <div id="dbform"></div>
     <div class="grid">${names.map((n) => {
       const s = cfg.servers[n];
       return `<div class="card" data-n="${esc(n)}">
@@ -326,6 +328,8 @@ function servers() {
           <label><input type="checkbox" data-f="enabled" ${s.enabled !== false ? 'checked' : ''}> enabled</label>
           <span style="flex:1"></span><button class="primary" data-save>Save</button><button class="danger" data-del>Delete</button></div>
         <div class="kv"><span>Agents</span><div class="checks">${cfg.agents.map((a) => `<label><input type="checkbox" data-agent="${a.id}" ${s.agents?.includes(a.id) ? "checked" : ""}>${esc(a.name)}</label>`).join("")}</div></div>
+        ${accessRow(n)}
+        <div class="kv"><span>Approval</span><select data-approval>${APPROVALS.map(([v, l]) => `<option value="${v}" ${serverRule(n) === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
         <div class="kv"><span>url (remote)</span><input data-f="url" value="${esc(s.url || '')}" placeholder="https://… — a Streamable HTTP MCP server; leave empty for a local command"></div>
         ${s.url ? `<div class="kv"><span>headers</span><div><div data-headers>${envRows(s.headers)}</div><button data-addhdr>+ header</button></div></div>
         <div class="kv"><span>OAuth</span><div><div class="toolbar" style="margin:0"><label><input type="checkbox" data-f="oauthOn" ${s.oauth ? 'checked' : ''}> sign in with OAuth</label>
@@ -339,8 +343,16 @@ function servers() {
       </div>`;
     }).join('')}</div>`;
   $('#add').onclick = async () => { const n = prompt('Server name'); if (n) { await api('servers/' + encodeURIComponent(n), { method: 'PUT', body: { command: "node", args: [], env: {}, enabled: true, agents: [] } }); render(); } };
+  $('#adddb').onclick = dbForm;
+  $('#main').onchange = async (e) => {
+    const card = e.target.closest('.card[data-n]'); if (!card) return;
+    try {
+      if (e.target.dataset.access !== undefined) { await setAccess(card.dataset.n, e.target.value); return; }
+      if (e.target.dataset.approval !== undefined) { await setServerRule(card.dataset.n, e.target.value); toast('Approval saved. Running proxies pick it up within ~1 second.'); }
+    } catch (err) { toast('Error: ' + err.message); render(); }
+  };
   $('#main').onclick = async (e) => {
-    const card = e.target.closest('.card'); if (!card) return;
+    const card = e.target.closest('.card[data-n]'); if (!card) return;
     const n = card.dataset.n;
     if (e.target.dataset.rm !== undefined) return e.target.parentElement.remove();
     if (e.target.dataset.addenv !== undefined) return $('[data-env]', card).insertAdjacentHTML('beforeend', envRows({ '': '' }));
@@ -376,10 +388,83 @@ function servers() {
   };
 }
 
+// ---------- permissions ----------
+// Database access: the MCP package's own read-only / write switches (env or args), enforced by that server.
+function accessSelect(a, attrs = '') {
+  const levels = a.level === 'custom' ? ['custom', ...a.levels] : a.levels;
+  return `<select data-access ${attrs}>${levels.map((l) => `<option value="${l}" ${l === a.level ? 'selected' : ''} ${l === 'custom' ? 'disabled' : ''}>${l === 'custom' ? 'Custom (edited by hand)' : esc(dbLevels[l] || l)}</option>`).join('')}</select>`;
+}
+function accessRow(n) {
+  const a = cfg.access[n];
+  if (!a) return '';
+  if (n === cfg.sql.server && Object.keys(cfg.sql.profiles).length) return '<div class="kv"><span>Access</span><span class="muted">set per profile in the SQL profiles tab</span></div>';
+  return `<div class="kv"><span>Access</span>${accessSelect(a)}</div>`;
+}
+let dbLevels = { read: 'Read only', confirm: 'Read & write, confirm each write', write: 'Read & write' };
+async function setAccess(server, level, profile) {
+  if (level !== 'read' && !confirm(`Allow "${profile || server}" to change data (${dbLevels[level]})? Use a database login whose own permissions match.`)) return render();
+  await api('access/' + encodeURIComponent(server), { method: 'PUT', body: profile ? { level, profile } : { level } });
+  toast('Access saved. Restart the agent session (or switch profile) so the server restarts with it.'); render();
+}
+// Proxy approval: a server-wide rule (server | * | action) in the policy, applied to every call of that server.
+const APPROVALS = [['', 'Policy default (Approvals tab)'], ['allow', 'Allow every call'], ['ask', 'Ask me before every call'], ['deny', 'Block every call']];
+const serverRule = (n) => cfg.policy.rules.find((r) => r.server === n && r.tool === '*')?.action || '';
+async function setServerRule(n, action) {
+  const p = cfg.policy;
+  const rules = p.rules.filter((r) => !(r.server === n && r.tool === '*'));
+  if (action) rules.push({ server: n, tool: '*', action });
+  cfg = await api('policy', { method: 'PUT', body: { writes: p.writes, quarantine: p.quarantine, validate: p.validate, rules } });
+}
+
+// ---------- add database ----------
+async function dbForm() {
+  const cat = await api('databases');
+  dbLevels = cat.levels;
+  const box = $('#dbform');
+  const draw = (id) => {
+    const t = cat.types.find((x) => x.id === id);
+    box.innerHTML = `<div class="card"><div class="toolbar"><b>Add database</b><span style="flex:1"></span><button class="ghost" data-cancel>Cancel</button></div>
+      <div class="kv"><span>Type</span><select data-type>${cat.types.map((x) => `<option value="${x.id}" ${x.id === id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></div>
+      <p class="muted">MCP server: <code>${esc(t.package)}</code>. Suggested values are filled in; * = required. Passwords go to the vault.</p>
+      <div class="kv"><span>Name *</span><input data-name value="${esc(t.id)}" placeholder="e.g. crm-prod"></div>
+      ${t.fields.map((f) => `<div class="kv"><span>${esc(f.label)}${f.required ? ' *' : ''}</span>${f.options
+        ? `<select data-k="${esc(f.key)}">${f.options.map((o) => `<option ${o === f.default ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`
+        : `<input data-k="${esc(f.key)}" type="${f.secret ? 'password' : 'text'}" value="${esc(f.default || '')}" placeholder="${esc(f.placeholder || f.hint || '')}">`}</div>${f.hint && f.options ? `<p class="muted">${esc(f.hint)}</p>` : ''}`).join('')}
+      <div class="kv"><span>Access</span>${t.levels.length ? `<select data-level>${t.levels.map((l) => `<option value="${l}">${esc(cat.levels[l])}</option>`).join('')}</select>` : '<span class="muted">this server has no read-only switch: limit it with Approval on its card</span>'}</div>
+      <div class="kv"><span>Agents</span><div class="checks">${cfg.agents.map((a) => `<label><input type="checkbox" data-agent="${a.id}">${esc(a.name)}</label>`).join('')}</div></div>
+      <p><button class="primary" data-create>Add database</button></p></div>`;
+    $('[data-type]', box).onchange = (e) => draw(e.target.value);
+    $('[data-cancel]', box).onclick = () => { box.innerHTML = ''; };
+    $('[data-create]', box).onclick = async () => {
+      const level = $('[data-level]', box)?.value;
+      if (level && level !== 'read' && !confirm(`Allow this connection to change data (${cat.levels[level]})?`)) return;
+      const values = Object.fromEntries([...box.querySelectorAll('[data-k]')].map((i) => [i.dataset.k, i.value]));
+      const agents = [...box.querySelectorAll('[data-agent]:checked')].map((x) => x.dataset.agent);
+      try {
+        cfg = await api('databases', { method: 'POST', body: { name: $('[data-name]', box).value.trim(), type: t.id, values, level, agents } });
+        toast('Database added. Click "Install proxy" in the Agents tab for the chosen agents.'); render();
+      } catch (err) { toast('Error: ' + err.message); }
+    };
+  };
+  draw(cat.types[0].id);
+}
+
 // ---------- sql profiles ----------
-const SQL_KEYS = ['MSSQL_SERVER', 'MSSQL_PORT', 'MSSQL_USER', 'MSSQL_PASSWORD', 'MSSQL_DATABASE', 'MSSQL_ENCRYPT', 'MSSQL_READ_ONLY'];
+const SQL_KEYS = ['MSSQL_SERVER', 'MSSQL_PORT', 'MSSQL_USER', 'MSSQL_PASSWORD', 'MSSQL_DATABASE', 'MSSQL_ENCRYPT'];
 // Template rows: the variables existing profiles use (e.g. DB_* for the DBA plugin), else the MSSQL_* set.
-const sqlKeys = () => { const ks = [...new Set(Object.values(cfg.sql.profiles).flatMap(Object.keys))]; return ks.length ? ks : SQL_KEYS; };
+// Access switches are edited with the Access selector, not as rows.
+const ACCESS_KEYS = ['MSSQL_READ_ONLY', 'MSSQL_WRITE_CONFIRMATION', 'MSSQL_ALLOWED_DATABASES'];
+// Which databases one profile reaches: MSSQL_ALLOWED_DATABASES unset = every database the login can open
+// (tools take a `database` argument; MSSQL_DATABASE is only the default).
+const dbScope = (p) => { const a = p.MSSQL_ALLOWED_DATABASES; return !a ? 'all' : a === p.MSSQL_DATABASE ? 'default' : 'list'; };
+function scopeRow(p) {
+  const s = dbScope(p);
+  return `<div class="kv"><span>Databases</span><select data-scope>
+    <option value="all" ${s === 'all' ? 'selected' : ''}>All databases on the server</option>
+    <option value="default" ${s === 'default' ? 'selected' : ''}>Only the default database${p.MSSQL_DATABASE ? ` (${esc(p.MSSQL_DATABASE)})` : ''}</option>
+    <option value="list" ${s === 'list' ? 'selected' : ''}>Selected: ${s === 'list' ? esc(p.MSSQL_ALLOWED_DATABASES) : 'choose…'}</option></select></div>`;
+}
+const sqlKeys = () => { const ks = [...new Set(Object.values(cfg.sql.profiles).flatMap(Object.keys))].filter((k) => !ACCESS_KEYS.includes(k)); return ks.length ? ks : SQL_KEYS; };
 function sql() {
   const ps = cfg.sql.profiles;
   $('#main').innerHTML = `
@@ -390,10 +475,34 @@ function sql() {
     <div class="grid">${Object.entries(ps).map(([n, p]) => `<div class="card" data-n="${esc(n)}">
       <div class="toolbar"><b>${esc(n)}</b> ${n === cfg.sql.active ? '<span class="tag ok">default</span>' : `<button class="ghost" data-act>Set default</button>`}
         <span style="flex:1"></span><button class="primary" data-save>Save</button><button class="danger" data-del>Delete</button></div>
-      <div data-env>${envRows(Object.fromEntries([...sqlKeys().map((k) => [k, p[k] ?? '']), ...Object.entries(p)]))}</div>
+      ${cfg.sql.access[n] ? `<div class="kv"><span>Access</span>${accessSelect(cfg.sql.access[n])}</div>${scopeRow(p)}` : ''}
+      <div data-env>${envRows(Object.fromEntries([...sqlKeys().map((k) => [k, p[k] ?? '']), ...Object.entries(p).filter(([k]) => !(cfg.sql.access[n] && ACCESS_KEYS.includes(k)))]))}</div>
       <button data-addenv>+ variable</button></div>`).join('')}</div>`;
   $('#sqlsrv').onchange = async (e) => { await api('sql/settings', { method: 'PUT', body: { server: e.target.value } }); render(); };
   $('#addp').onclick = async () => { const n = prompt('Profile name (e.g. crm-prod)'); if (n) { await api('sql/profiles/' + encodeURIComponent(n), { method: 'PUT', body: { MSSQL_PORT: '1433', MSSQL_ENCRYPT: 'true', MSSQL_READ_ONLY: 'true' } }); render(); } };
+  $('#main').onchange = async (e) => {
+    const card = e.target.closest('.card[data-n]');
+    if (!card) return;
+    const name = card.dataset.n;
+    try {
+      if (e.target.dataset.access !== undefined) return await setAccess(cfg.sql.server, e.target.value, name);
+      if (e.target.dataset.scope === undefined) return;
+      const p = { ...ps[name] };
+      const v = e.target.value;
+      if (v === 'all') delete p.MSSQL_ALLOWED_DATABASES;
+      else if (v === 'default') {
+        if (!p.MSSQL_DATABASE) { toast('Set MSSQL_DATABASE first'); return render(); }
+        p.MSSQL_ALLOWED_DATABASES = p.MSSQL_DATABASE;
+      } else {
+        const list = prompt('Databases, comma separated', p.MSSQL_ALLOWED_DATABASES || p.MSSQL_DATABASE || '');
+        if (!list || !list.trim()) return render();
+        p.MSSQL_ALLOWED_DATABASES = list.split(',').map((x) => x.trim()).filter(Boolean).join(',');
+      }
+      await api('sql/profiles/' + encodeURIComponent(name), { method: 'PUT', body: p });
+      toast(v === 'all' ? 'This profile now reaches every database the login can open. Applies when the server restarts.' : 'Saved. Limiting databases needs GRANT SHOWPLAN for the login; applies when the server restarts.');
+      render();
+    } catch (err) { toast('Error: ' + err.message); render(); }
+  };
   $('#main').onclick = async (e) => {
     const card = e.target.closest('.card[data-n]'); if (!card) return;
     const n = encodeURIComponent(card.dataset.n);
@@ -402,7 +511,9 @@ function sql() {
     if (e.target.dataset.act !== undefined) { await api('sql/active', { method: 'POST', body: { profile: card.dataset.n } }); toast('Default changed'); return render(); }
     if (e.target.dataset.del !== undefined && confirm('Delete profile?')) { await api('sql/profiles/' + n, { method: 'DELETE' }); return render(); }
     if (e.target.dataset.save !== undefined) {
-      const env = Object.fromEntries(Object.entries(readEnv($('[data-env]', card))).filter(([, v]) => v !== ''));
+      // Access keys are hidden rows: keep the stored ones.
+      const kept = cfg.sql.access[card.dataset.n] ? Object.fromEntries(ACCESS_KEYS.filter((k) => ps[card.dataset.n][k] !== undefined).map((k) => [k, ps[card.dataset.n][k]])) : {};
+      const env = { ...kept, ...Object.fromEntries(Object.entries(readEnv($('[data-env]', card))).filter(([, v]) => v !== '')) };
       await api('sql/profiles/' + n, { method: 'PUT', body: env }); toast('Saved'); render();
     }
   };

@@ -16,6 +16,7 @@ import { checkFolder, doctor, listActions, runAction } from './actions.mjs';
 import { maskData, validateMask, MASK_KEY_ID } from './mask.mjs';
 import { approveTool, decideApproval, listApprovals, listQuarantine, validatePolicy } from './guard.mjs';
 import { pruneLogs, statsCsv, usageStats } from './stats.mjs';
+import { accessOf, buildDbServer, dbCatalog, dbTypeOf, profileWithAccess, withAccess } from './databases.mjs';
 
 // The API needs this token: the loopback port is reachable by every local program and user, not only the browser.
 const TOKEN_FILE = path.join(DATA_DIR, 'dashboard.token');
@@ -101,7 +102,12 @@ function publicConfig(c) {
   }));
   let vault;
   try { vault = vaultStatus(); } catch (e) { vault = { mode: 'error', error: e.message }; }
-  return { ...c, servers, sql: { ...c.sql, profiles }, agents, installed, projects, projectHosts: PROJECT_HOST_IDS, dataDir: DATA_DIR, vault: { ...c.vault, ...vault } };
+  // Access level of database servers (and of each SQL profile when the SQL server is one), from flags only.
+  const access = {};
+  for (const [n, s] of Object.entries(c.servers)) { const x = accessOf(s); if (x) access[n] = x; }
+  const sqlSrv = c.servers[c.sql.server];
+  const profileAccess = sqlSrv && dbTypeOf(sqlSrv)?.access?.apply ? Object.fromEntries(Object.entries(c.sql.profiles).map(([n, p]) => [n, accessOf(sqlSrv, { ...sqlSrv.env, ...p })])) : {};
+  return { ...c, servers, sql: { ...c.sql, profiles, access: profileAccess }, access, agents, installed, projects, projectHosts: PROJECT_HOST_IDS, dataDir: DATA_DIR, vault: { ...c.vault, ...vault } };
 }
 
 /** Pull stdio servers from agent configs. A server found in several agents is assigned to each of them. */
@@ -373,6 +379,33 @@ async function route(req, res) {
       } else return json(res, 404, {});
     } catch (e) { throw httpError(e.status || 400, e.message); }
     return json(res, 200, publicConfig(loadConfig()).vault);
+  }
+  if (m === 'GET' && a === 'databases') return json(res, 200, dbCatalog());
+  if (m === 'POST' && a === 'databases') {
+    const { name, type, values, level, agents } = await body(req);
+    if (typeof name !== 'string') throw httpError(400, 'name is required');
+    checkName(name);
+    if (Object.hasOwn(c.servers, name)) throw httpError(409, `server "${name}" already exists`);
+    if (values !== undefined && !isObj(values)) throw httpError(400, 'values must be an object');
+    let s;
+    try { s = buildDbServer(type, values, level); } catch (e) { throw httpError(400, e.message); }
+    if (agents !== undefined) s.agents = agents;
+    validateServer(s);
+    c.servers[name] = { ...s, env: mergeSecrets(s.env, {}, `servers/${name}`) };
+    saveConfig(c);
+    return json(res, 200, publicConfig(c));
+  }
+  if (m === 'PUT' && a === 'access' && b) {
+    if (!Object.hasOwn(c.servers, b)) throw httpError(404, `unknown server "${b}"`);
+    const { level, profile } = await body(req);
+    try {
+      if (profile !== undefined) {
+        if (b !== c.sql.server || typeof profile !== 'string' || !Object.hasOwn(c.sql.profiles, profile)) throw new Error(`unknown profile "${profile}" for ${b}`);
+        c.sql.profiles[profile] = profileWithAccess(c.servers[b], c.sql.profiles[profile], level);
+      } else c.servers[b] = withAccess(c.servers[b], level);
+    } catch (e) { throw httpError(400, e.message); }
+    saveConfig(c);
+    return json(res, 200, publicConfig(c));
   }
   if (a === 'servers' && b && n && m === 'POST') {
     if (!Object.hasOwn(c.servers, b) || !c.servers[b].url) throw httpError(404, `"${b}" is not a remote server`);

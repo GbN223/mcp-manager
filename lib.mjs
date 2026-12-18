@@ -10,7 +10,7 @@ export const DATA_DIR = process.env.MCP_MANAGER_HOME || path.join(os.homedir(), 
 export const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 export const LOG_DIR = path.join(DATA_DIR, 'logs');
 // Env names whose values are secrets: kept in the vault, shown as *** (not KEYS lists or CONNECT_TIMEOUT).
-export const SECRET_RE = /(PASS|PWD|SECRET|TOKEN|KEY(?!S)|AUTH|CREDENTIAL|CONN_?STR|CONNECTION_?STRING)/i;
+export const SECRET_RE = /(PASS|PWD|SECRET|TOKEN|KEY(?!S)|AUTH|CREDENTIAL|CONN_?STR|CONNECTION_?STRING|DATABASE_UR[IL])/i;
 // Owner-only permissions on POSIX for config (passwords), logs and the dashboard token; Windows uses the profile ACL.
 export const DIR_MODE = 0o700;
 export const FILE_MODE = 0o600;

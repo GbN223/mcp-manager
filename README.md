@@ -45,6 +45,25 @@ Still run `setup` from the cloned folder so the proxy path stays stable across p
 - Dashboard: Desktop shortcut **MCP Manager**, `Open MCP Manager.cmd`, `./open.sh` or `node dashboard.mjs open`. Each run creates a new access code (stored in `~/.mcp-manager/dashboard.token`) and opens the link that carries it; `serve` prints that link instead. Other programs and users on the machine cannot use the dashboard API without it.
 - Tabs: **Call log** (arguments / sent to AI, results shown as tables), **Agents** (install/uninstall per agent; per-repo **Projects**), **MCP servers**, **SQL profiles**, **Data masking**, **Tools** (doctor, actions).
 
+## Databases and access
+**MCP servers → + Add database** picks a type (SQL Server/Azure SQL, PostgreSQL, MySQL/MariaDB, MongoDB, SQLite),
+fills in suggested values (port, SSL, default user…), marks required fields, and stores passwords and connection
+strings in the vault. PostgreSQL and SQLite run through `uvx` ([uv](https://docs.astral.sh/uv/)); the rest through `npx`.
+
+**Access** (server card, or per profile in **SQL profiles**) sets the package's own switch, enforced by that server:
+
+| Type | Read only | Confirm each write | Read & write |
+|---|---|---|---|
+| SQL Server | `MSSQL_READ_ONLY=true` | `MSSQL_READ_ONLY=false`, `MSSQL_WRITE_CONFIRMATION=elicit` | `MSSQL_READ_ONLY=false` |
+| PostgreSQL | `--access-mode=restricted` | — | `--access-mode=unrestricted` |
+| MySQL | `ALLOW_INSERT/UPDATE/DELETE_OPERATION=false` | — | `…=true` |
+| MongoDB | `MDB_MCP_READ_ONLY=true` | — | `MDB_MCP_READ_ONLY=false` |
+
+A change applies when the server restarts (new agent session, or a profile switch). **Approval** on any server
+card adds the policy rule `server | * | allow|ask|deny` (see Call guard), e.g. for SQLite, which has no read-only switch.
+For SQL Server, **Databases** on a profile chooses what that one profile reaches: all databases the login can open
+(`MSSQL_ALLOWED_DATABASES` unset; tools pick one with their `database` argument), only its default database, or a list.
+
 ## Built-in SQL server
 `servers/sql-server/main.mjs` (formerly the `@gbn223/dba-workflow` plugin). Configure it as a server named like
 `sql.server` (default `sql-server`) with `command: node`, `args: ["{{MCP_MANAGER_ROOT}}/servers/sql-server/main.mjs"]`
