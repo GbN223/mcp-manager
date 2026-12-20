@@ -56,11 +56,14 @@
   /* store-utility-card */
   .card { background:var(--canvas); border:1px solid var(--hairline); border-radius:var(--r-lg); padding:24px; margin-bottom:24px; }
   .card > .toolbar b { font:600 21px/1.19 var(--display); letter-spacing:0.231px; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(440px,100%),1fr)); gap:24px; align-items:start; }
+  /* 560px: label column + env key/value inputs + action buttons fit without clipping; 2 columns at most up to 1440px */
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(560px,100%),1fr)); gap:24px; align-items:start; }
   .grid > .card { margin-bottom:0; min-width:0; }
   .kv { display:grid; grid-template-columns:150px minmax(0,1fr) 28px; gap:8px; margin:6px 0; align-items:center; }
   .kv > * { min-width:0; }
-  .kv > input { width:100%; }
+  .kv > input, .kv > select { width:100%; }
+  .kv > label { white-space:normal; }
+  .card > .toolbar > b { overflow-wrap:anywhere; min-width:0; }
   .kv > code, .kv > span:not(:first-child) { overflow-wrap:anywhere; }
   .kv > span { font-size:14px; } .kv > span:first-child { color:var(--ink-48); }
   .env-row { grid-template-columns:minmax(0,2fr) minmax(0,3fr) 28px; }
@@ -68,7 +71,8 @@
   .toolbar { display:flex; gap:12px; align-items:center; margin-bottom:24px; flex-wrap:wrap; }
 
   /* log table inside a white card */
-  .table-card { background:var(--canvas); border:1px solid var(--hairline); border-radius:var(--r-lg); overflow:hidden; }
+  .table-card { background:var(--canvas); border:1px solid var(--hairline); border-radius:var(--r-lg); overflow:auto; }
+  .table-card > table.log { min-width:1000px; }
   table { width:100%; border-collapse:collapse; font-size:14px; letter-spacing:-0.224px; }
   table.log { table-layout:fixed; }
   th, td { text-align:left; padding:14px 16px; border-bottom:1px solid var(--divider-soft); vertical-align:top; overflow-wrap:anywhere; }
@@ -78,7 +82,8 @@
   tr.row.open td:first-child::before { transform:rotate(90deg); }
   tr.row pre { margin:0; max-height:96px; overflow:hidden; }
   .st { display:flex; flex-wrap:wrap; gap:4px; }
-  .tag { white-space:nowrap; }
+  .tag { white-space:nowrap; max-width:100%; }
+  td .tag { white-space:normal; overflow-wrap:anywhere; }
   /* detail row: dark tile (light/dark alternation is the divider) */
   tr.detail td { background:var(--tile-1); color:#fff; padding:24px; }
   tr.detail b { font:600 14px/1.29 var(--text); }
