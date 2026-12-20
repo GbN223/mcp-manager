@@ -1,6 +1,6 @@
-// DB guard: agent hooks that keep database access on MCP Manager's MCP tools (logged, masked, guarded).
+// DB guard: agent hooks that keep database access on PeterGuard's MCP tools (logged, masked, guarded).
 // An agent's shell/eval tool call is refused when it runs a database client (sqlcmd, psql…), loads a database
-// driver (inline or in a script it runs), carries a connection string, reaches into MCP Manager's secrets, or
+// driver (inline or in a script it runs), carries a connection string, reaches into PeterGuard's secrets, or
 // touches the guard's own hook files.
 // Installed per agent: Claude Code and Codex PreToolUse command hooks (this file, stdin JSON, exit 2 = block),
 // omp a tool_call extension. Same Windows user as the agent: this stops an agent that follows its tools, not a
@@ -14,7 +14,7 @@ const SELF = fileURLToPath(import.meta.url);
 const MARK = 'dbguard.mjs';
 const OMP_EXT = 'mcp-manager-dbguard.ts';
 
-const MESSAGE = 'MCP Manager DB guard: database access goes only through MCP Manager\'s MCP tools '
+const MESSAGE = 'PeterGuard DB guard: database access goes only through PeterGuard\'s MCP tools '
   + '(e.g. mssql_query / execute_sql_query via the sqlserver or sql-server server); '
   + 'they log every call, mask results and apply the call guard. Do not use other clients, drivers or self-written scripts.';
 
@@ -28,7 +28,7 @@ const DRIVER_JS = /(?:require\s*\(|import\s*\(|\bfrom)\s*['"`](mssql|tedious|msn
 const DRIVER_PY = /(?:^|[\s;('"`])(?:import|from)\s+(pyodbc|pymssql|psycopg2?|pymysql|MySQLdb|mysql\.connector|pymongo|sqlite3|sqlalchemy|aioodbc|asyncpg|duckdb)\b/m;
 const CONN_STRING = /\b(Data Source|Server|Host|Address)\s*=\s*[^;'"]+;[^'"\n]*\b(Initial Catalog|Database|User ID|Uid|Integrated Security|Trusted_Connection)\s*=/i;
 const CONN_URL = /\b(mssql|sqlserver|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?):\/\/[^\s'"]*@/i;
-// MCP Manager internals that hand out credentials, and the guard's own files.
+// PeterGuard internals that hand out credentials, and the guard's own files.
 const MANAGER = /dashboard\.mjs["']?\s+(run|secrets|import-env)\b|\b(vault|integrity|secrets-migrate)\.mjs\b|secrets\.enc|config\.trusted\.json|dashboard\.token/i;
 const GUARD_FILES = /dbguard|\.claude[\\/]+settings(\.local)?\.json|\.codex[\\/]+(hooks\.json|config\.toml)/i;
 
@@ -56,7 +56,7 @@ function scanScripts(text, cwd) {
       src = fs.readFileSync(f, 'utf8');
     } catch { continue; }
     const shellLike = /\.(ps1|psm1|cmd|bat|sh)$/i.test(f);
-    const why = scan(src, { clients: shellLike }) || (MANAGER.test(src) ? 'reaches MCP Manager secrets' : null);
+    const why = scan(src, { clients: shellLike }) || (MANAGER.test(src) ? 'reaches PeterGuard secrets' : null);
     if (why) return `script ${m[0]} ${why}`;
   }
   return null;
@@ -79,7 +79,7 @@ export function checkToolUse({ tool = '', input = {}, cwd = process.cwd() } = {}
   const text = strings(input).join('\n');
   if (!text) return null;
   let why = null;
-  if (MANAGER.test(text)) why = 'reaches MCP Manager secrets (run/secrets/vault)';
+  if (MANAGER.test(text)) why = 'reaches PeterGuard secrets (run/secrets/vault)';
   else if (GUARD_FILES.test(text)) why = 'touches the DB guard\'s hook files';
   else why = scan(text) || scanScripts(text, cwd);
   return why ? `${MESSAGE}\nRefused: ${why}.` : null;
@@ -126,7 +126,7 @@ function hookFileTarget(file) {
 }
 
 function ompTarget(file) {
-  const src = () => `// @mcp-manager-dbguard: written by MCP Manager (dashboard.mjs guard omp); remove with "unguard omp".
+  const src = () => `// @mcp-manager-dbguard: written by PeterGuard (dashboard.mjs guard omp); remove with "unguard omp".
 import { checkToolUse } from ${JSON.stringify(pathToFileURL(SELF).href)};
 
 export default function (pi) {

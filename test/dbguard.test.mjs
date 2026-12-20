@@ -60,7 +60,7 @@ test('install keeps other hooks, uninstall removes only ours; the hook process b
   const run = (input) => spawnSync(cmd, { shell: true, input: JSON.stringify(input), encoding: 'utf8' });
   const blocked = run({ tool_name: 'Bash', tool_input: { command: 'sqlcmd -Q "SELECT 1"' }, cwd: HOME });
   assert.equal(blocked.status, 2);
-  assert.match(blocked.stderr, /MCP Manager DB guard/);
+  assert.match(blocked.stderr, /PeterGuard DB guard/);
   assert.equal(run({ tool_name: 'Bash', tool_input: { command: 'git status' }, cwd: HOME }).status, 0);
   uninstallGuard('claude', HOME);
   j = JSON.parse(fs.readFileSync(settings, 'utf8'));

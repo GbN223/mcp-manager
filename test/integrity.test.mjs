@@ -115,6 +115,6 @@ test('proxy: a running session and a cold start both ignore the outside edit', a
   fs.rmSync(path.join(HOME, 'config.trusted.json'));
   s = session();
   await init(s);
-  assert.match(await s.call('read'), /^ERR.*changed outside MCP Manager/, 'nothing signed to run: refuses');
+  assert.match(await s.call('read'), /^ERR.*changed outside PeterGuard/, 'nothing signed to run: refuses');
   await s.close();
 });

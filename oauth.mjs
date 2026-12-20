@@ -38,7 +38,7 @@ export class VaultOAuthProvider {
   get clientMetadata() {
     const o = this.s.oauth || {};
     return {
-      client_name: 'MCP Manager',
+      client_name: 'PeterGuard',
       redirect_uris: [this.redirectUrl],
       grant_types: ['authorization_code', 'refresh_token'],
       response_types: ['code'],
@@ -62,7 +62,7 @@ export class VaultOAuthProvider {
   tokens() { return this.#get(this.ids.tokens); }
   saveTokens(t) { setSecret(this.ids.tokens, JSON.stringify(t)); }
   redirectToAuthorization(url) {
-    if (!this.onRedirect) throw new Error(`not signed in to "${this.name}": sign in from MCP Manager (MCP servers tab)`);
+    if (!this.onRedirect) throw new Error(`not signed in to "${this.name}": sign in from PeterGuard (MCP servers tab)`);
     this.onRedirect(url);
   }
   saveCodeVerifier(v) { this.verifier = v; }

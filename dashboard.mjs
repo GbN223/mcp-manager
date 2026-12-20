@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// MCP Manager: dashboard (http://127.0.0.1:4500, opened with a per-run access token) + CLI.
+// PeterGuard: dashboard (http://127.0.0.1:4500, opened with a per-run access token) + CLI.
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -284,6 +284,19 @@ async function route(req, res) {
   if (m === 'GET' && u.pathname === '/') return sendPage(res);
   // The browser returns here from an upstream sign-in; the unguessable state stands in for the access code.
   if (m === 'GET' && u.pathname === '/oauth/callback') return oauthCallback(u, res);
+  const publicAssets = {
+    '/peter-guard-logo.svg': ['public/peter-guard-logo.svg', 'image/svg+xml'],
+    '/peter-guard-logo.png': ['public/peter-guard-logo.png', 'image/png'],
+    '/favicon.ico': ['public/peter-guard-logo.ico', 'image/x-icon'],
+  };
+  if (m === 'GET' && Object.hasOwn(publicAssets, u.pathname)) {
+    const [rel, type] = publicAssets[u.pathname];
+    try {
+      const buf = fs.readFileSync(path.join(ROOT, rel));
+      res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': type, 'cache-control': 'public, max-age=3600' });
+      return res.end(buf);
+    } catch { return json(res, 404, { error: 'not found' }); }
+  }
   if (p[0] !== 'api') return json(res, 404, { error: 'not found' });
   const [, a, b, n] = p;
   const nonce = u.searchParams.get('nonce') || '';
@@ -315,8 +328,8 @@ async function route(req, res) {
       } catch {}
     }, 150));
     return json(res, 202, { started: true, message: b === 'enable'
-      ? 'Approve the Windows administrator prompt (UAC). MCP Manager will move data to the protected folder and reopen the dashboard automatically. If you cancel the prompt, reload this page.'
-      : 'MCP Manager will move data back and reopen the dashboard automatically. If you cancel the prompt, reload this page.' });
+      ? 'Approve the Windows administrator prompt (UAC). PeterGuard will move data to the protected folder and reopen the dashboard automatically. If you cancel the prompt, reload this page.'
+      : 'PeterGuard will move data back and reopen the dashboard automatically. If you cancel the prompt, reload this page.' });
   }
   if (m === 'GET' && a === 'logs') {
     // The log stores results as the AI got them (aliased column/table names); the owner sees real names.
@@ -626,7 +639,7 @@ $o = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTa
 $o.Bounds = New-Object System.Drawing.Rectangle(($area.X + [int]($area.Width / 2)), ($area.Y + [int]($area.Height / 3)), 1, 1)
 $o.Show(); $o.Hide(); $o.Show() # the first ShowWindow takes the hidden-window flag the dashboard starts us with
 [FolderPicker]::Front($o.Handle)
-[Console]::Out.Write([FolderPicker]::Pick($o.Handle, 'MCP Manager: choose a folder', $env:MCPM_START))`;
+[Console]::Out.Write([FolderPicker]::Pick($o.Handle, 'PeterGuard: choose a folder', $env:MCPM_START))`;
 
 /**
  * Native folder dialog on this machine (the dashboard only listens on 127.0.0.1, so it is the user's).
@@ -636,8 +649,8 @@ $o.Show(); $o.Hide(); $o.Show() # the first ShowWindow takes the hidden-window f
 function pickFolder(start, signal) {
   const [command, args] = {
     win32: ['powershell.exe', ['-NoProfile', '-STA', '-EncodedCommand', Buffer.from(WIN_PICKER, 'utf16le').toString('base64')]],
-    darwin: ['osascript', ['-e', 'POSIX path of (choose folder with prompt "MCP Manager: choose a folder")']],
-  }[process.platform] ?? ['zenity', ['--file-selection', '--directory', '--title=MCP Manager: choose a folder', ...(start ? [`--filename=${start}${path.sep}`] : [])]];
+    darwin: ['osascript', ['-e', 'POSIX path of (choose folder with prompt "PeterGuard: choose a folder")']],
+  }[process.platform] ?? ['zenity', ['--file-selection', '--directory', '--title=PeterGuard: choose a folder', ...(start ? [`--filename=${start}${path.sep}`] : [])]];
   return new Promise((ok, fail) => {
     const child = spawn(command, args, { env: { ...process.env, MCPM_START: start }, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, signal, timeout: 600_000 });
     let out = '';
@@ -682,10 +695,10 @@ function markSignedIn(name) {
 async function oauthCallback(u, res) {
   const page = (code, text) => {
     res.writeHead(code, { ...SECURITY_HEADERS, 'content-type': 'text/html; charset=utf-8', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'" });
-    res.end(`<!doctype html><meta charset="utf-8"><title>MCP Manager</title><body style="font:16px system-ui;margin:48px"><p>${text.replace(/[&<>"]/g, (ch) => `&#${ch.charCodeAt(0)};`)}</p></body>`);
+    res.end(`<!doctype html><meta charset="utf-8"><title>PeterGuard</title><body style="font:16px system-ui;margin:48px"><p>${text.replace(/[&<>"]/g, (ch) => `&#${ch.charCodeAt(0)};`)}</p></body>`);
   };
   const st = signIns.get(u.searchParams.get('state') || '');
-  if (!st || st.until < Date.now()) return page(400, 'This sign-in link is unknown or expired. Start it again from MCP Manager.');
+  if (!st || st.until < Date.now()) return page(400, 'This sign-in link is unknown or expired. Start it again from PeterGuard.');
   signIns.delete(u.searchParams.get('state'));
   const err = u.searchParams.get('error');
   if (err) return page(400, `Sign-in to ${st.name} was refused: ${err} ${u.searchParams.get('error_description') || ''}`);
@@ -742,7 +755,7 @@ const HELP = `mcp-manager <command>
   install <agent...>    route agent MCP servers through the proxy
   uninstall <agent...>  restore original commands
   skill <agent...>      copy the mcp-manager skill into the agent's skills folder
-  guard <agent...>      DB guard: hook the agent's shell/eval tools so databases are reached only through MCP Manager
+  guard <agent...>      DB guard: hook the agent's shell/eval tools so databases are reached only through PeterGuard
                         (claude, codex: PreToolUse hook; omp: extension) — restart the agent afterwards
   unguard <agent...>    remove the DB guard hook
   agents                list agents, config files, proxied servers and DB guard
@@ -754,7 +767,7 @@ const HELP = `mcp-manager <command>
   secrets set <id>      store a value (prompted, or piped on stdin); reference it as "vault:<id>"
   secrets delete <id>
   secrets migrate       move plaintext secret-named values from config.json and *.bak-* backups into the vault
-  secrets protect       require a passphrase: agents can use MCP servers only while MCP Manager is open and unlocked
+  secrets protect       require a passphrase: agents can use MCP servers only while PeterGuard is open and unlocked
   secrets passphrase    change the vault passphrase
   secrets lock          lock the vault now (stops servers in running agents within ~5 s)
   secrets audit [date]  who decrypted or changed which secrets (YYYY-MM-DD, default today)
@@ -791,7 +804,7 @@ async function promptNew(label) {
 function printMigration({ config, backups, live }) {
   console.log(config.length ? `moved to the vault from config.json: ${config.join(', ')}` : 'no plaintext secrets in config.json');
   for (const b of backups) console.log(`backup ${b.file}: ${b.count} value(s) moved to the vault, file now holds vault references`);
-  for (const l of live) console.log(`still plaintext (server runs without MCP Manager, left as is): ${l}`);
+  for (const l of live) console.log(`still plaintext (server runs without PeterGuard, left as is): ${l}`);
 }
 
 /** CLI commands that touch secrets or run programs; returns the exit code. */
@@ -835,7 +848,7 @@ async function secretCli(cmd, args) {
   const [sub, arg] = args;
   if (sub === 'protect') {
     protectVault(await promptNew('New vault passphrase (min 8 characters)'));
-    console.log('the vault now needs the passphrase: open MCP Manager and unlock it before agents can use MCP servers');
+    console.log('the vault now needs the passphrase: open PeterGuard and unlock it before agents can use MCP servers');
     return 0;
   }
   if (sub === 'passphrase') {
@@ -953,7 +966,7 @@ if (self && cmd === 'boundary') {
     process.exit(0);
   }
   if (sub === 'broker') {
-    if (!isElevated()) { console.error('Boundary Mode: broker must run elevated (start the "MCP Manager Boundary" scheduled task)'); process.exit(1); }
+    if (!isElevated()) { console.error('Boundary Mode: broker must run elevated (start the "PeterGuard Boundary" scheduled task)'); process.exit(1); }
     try {
       const { startBroker } = await import('./boundary-broker.mjs');
       await startBroker();
@@ -1040,7 +1053,7 @@ if (self && cmd === 'boundary') {
     const nonce = crypto.randomBytes(24).toString('base64url');
     const proof = await fetch(`${base}/api/proof?nonce=${nonce}`).then((r) => r.json(), () => null).catch(() => null);
     const ours = !!code && typeof proof?.proof === 'string' && proof.proof === proofFor(code, nonce);
-    if (ours && proof.build === BUILD) { console.log(`MCP Manager already running: ${linkFor(code)}`); openBrowser(code); }
+    if (ours && proof.build === BUILD) { console.log(`PeterGuard already running: ${linkFor(code)}`); openBrowser(code); }
     else if (ours) {
       // Same data folder, different code: stop it so the page and the API come from this version.
       const r = await fetch(`${base}/api/shutdown`, { method: 'POST', headers: { authorization: `Bearer ${code}`, 'content-type': 'application/json' } }).catch(() => null);
@@ -1059,7 +1072,7 @@ if (self && cmd === 'boundary') {
     fs.mkdirSync(DATA_DIR, { recursive: true, mode: DIR_MODE });
     fs.writeFileSync(TOKEN_FILE, accessCode, { mode: FILE_MODE });
     fs.chmodSync(TOKEN_FILE, FILE_MODE);
-    console.log(`MCP Manager: ${linkFor(accessCode)}`);
+    console.log(`PeterGuard: ${linkFor(accessCode)}`);
     openBrowser(accessCode);
     // Sign a config written before signing existed (needs the vault; a locked one is handled on unlock).
     try { adoptUnsigned(); } catch (e) { console.error(`config signing skipped: ${e.message}`); }

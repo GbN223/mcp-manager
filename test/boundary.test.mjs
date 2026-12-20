@@ -134,6 +134,10 @@ test('dashboard API reports boundary status and refuses UI enable/disable when u
     assert.equal(cfg.body.boundary.supported, false);
     assert.equal(cfg.body.boundary.active, false);
     assert.equal(cfg.body.boundary.detected, false);
+    const logo = await fetch(`http://127.0.0.1:${port}/peter-guard-logo.svg`);
+    assert.equal(logo.status, 200);
+    assert.match(logo.headers.get('content-type') || '', /image\/svg\+xml/);
+    assert.match(await logo.text(), /PeterGuard/);
     const enable = await call('boundary/enable', 'POST');
     assert.equal(enable.status, 400);
     assert.match(enable.body.error, /Windows/);

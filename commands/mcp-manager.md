@@ -1,5 +1,5 @@
 ---
-description: Open the MCP Manager dashboard or run a manager command (setup, agents, install, uninstall)
+description: Open the PeterGuard dashboard or run a manager command (setup, agents, install, uninstall)
 argument-hint: "[open|setup|agents|install <agent>|uninstall <agent>]"
 allowed-tools: Bash(node:*)
 ---

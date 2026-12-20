@@ -11,7 +11,7 @@ import { resolveEnv, setVaultActor } from './vault.mjs';
 
 const NAME = process.argv[2];
 setVaultActor(`remote:${NAME}`);
-// Never the url/headers of a config edited outside MCP Manager: that could send credentials elsewhere.
+// Never the url/headers of a config edited outside PeterGuard: that could send credentials elsewhere.
 const cfg = trustedConfig().config;
 if (!cfg) {
   process.stderr.write(`[remote] ${TAMPERED_MESSAGE}\n`);
@@ -19,7 +19,7 @@ if (!cfg) {
 }
 const s = cfg.servers[NAME];
 if (!s?.url) {
-  process.stderr.write(`[remote] server "${NAME}" has no url in the MCP Manager config\n`);
+  process.stderr.write(`[remote] server "${NAME}" has no url in the PeterGuard config\n`);
   process.exit(2);
 }
 const send = (m) => process.stdout.write(JSON.stringify(m) + '\n');
@@ -37,7 +37,7 @@ transport.onerror = (e) => process.stderr.write(`[remote] ${NAME}: ${e.message}\
 await transport.start();
 
 const failure = (e) => (e instanceof UnauthorizedError || /not signed in/.test(e.message)
-  ? `Not signed in to remote MCP server "${NAME}" (or the sign-in expired). Ask the user to click "Sign in" for it in MCP Manager → MCP servers.`
+  ? `Not signed in to remote MCP server "${NAME}" (or the sign-in expired). Ask the user to click "Sign in" for it in PeterGuard → MCP servers.`
   : `Remote MCP server "${NAME}" (${s.url}): ${e.message}`);
 
 readline.createInterface({ input: process.stdin }).on('line', (line) => {

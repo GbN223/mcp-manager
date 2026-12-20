@@ -1,12 +1,12 @@
 // SQL Server connection and queries for the built-in sql-server MCP server. Settings come only from
-// the process env, which MCP Manager fills (SQL profile + server env, DB_PASSWORD from the vault).
+// the process env, which PeterGuard fills (SQL profile + server env, DB_PASSWORD from the vault).
 import mssql from 'mssql';
 
 let pool = null;
 
 function connectionConfig() {
   const { DB_SERVER, DB_USER, DB_DATABASE_NAME, DB_ENCRYPT, DB_TRUST_SERVER_CERTIFICATE } = process.env;
-  if (!DB_SERVER) throw new Error('DB_SERVER is not set: start this server through MCP Manager (proxy.mjs sql-server, or `run sql-server`)');
+  if (!DB_SERVER) throw new Error('DB_SERVER is not set: start this server through PeterGuard (proxy.mjs sql-server, or `run sql-server`)');
   return {
     server: DB_SERVER,
     user: DB_USER || '',

@@ -1,6 +1,9 @@
-# MCP Manager
+# PeterGuard
 
 Proxy + dashboard for MCP servers, shared by **omp, Claude Code, Codex and Antigravity**.
+
+> Internal file names, the `mcp-manager` CLI/package name, `~/.mcp-manager` data folder and the `MCP_MANAGER_HOME`
+> environment variable keep the old identifier for compatibility with existing installs.
 
 - See every tool call: the SQL a database MCP ran and the rows it returned, **before** the data reaches the AI provider.
 - Mask sensitive data before it leaves the machine: one engine, keyed tokens that keep equality (`EMAIL_1a2b3c4d5e`).
@@ -36,7 +39,7 @@ Windows: double-click **Setup.cmd** instead (also creates a Desktop shortcut).
 It then runs `secrets migrate` once: passwords, tokens and keys the import brought into `config.json` move to the
 vault, and so do the ones left in backups (`<agent config>.bak-*`, `~/.mcp-manager/config.json.bak*`): each value
 goes to the vault (reusing an entry with the same value, else `backups/<file>/<KEY>`) and the backup keeps
-`vault:<id>`. Live agent configs of servers that MCP Manager does not run are only listed, since an agent cannot
+`vault:<id>`. Live agent configs of servers that PeterGuard does not run are only listed, since an agent cannot
 read vault references. Running it again finds nothing; the report shows names, never values.
 
 Update: `git pull && npm install --omit=dev` — your data in `~/.mcp-manager/` is untouched.
@@ -49,7 +52,7 @@ claude plugin install mcp-manager@mcp-manager
 Still run `setup` from the cloned folder so the proxy path stays stable across plugin updates.
 
 ## Daily use
-- Dashboard: Desktop shortcut **MCP Manager**, `Open MCP Manager.cmd`, `./open.sh` or `node dashboard.mjs open`. Each run creates a new access code (stored in `~/.mcp-manager/dashboard.token`) and opens the link that carries it; `serve` prints that link instead. Other programs and users on the machine cannot use the dashboard API without it.
+- Dashboard: Desktop shortcut **PeterGuard**, `Open PeterGuard.cmd`, `./open.sh` or `node dashboard.mjs open`. Each run creates a new access code (stored in `~/.mcp-manager/dashboard.token`) and opens the link that carries it; `serve` prints that link instead. Other programs and users on the machine cannot use the dashboard API without it.
 - Tabs: **Call log** (arguments / sent to AI, results shown as tables), **Agents** (install/uninstall per agent; per-repo **Projects**), **MCP servers**, **SQL profiles**, **Data masking**, **Tools** (doctor, actions).
 
 ## Databases and access
@@ -93,7 +96,7 @@ is the vault entry `mask/hmac-key`, created on first use; tokens already masked 
 — `Customer.Salary` → `t_3fa1c2.c_money_91bc07` — in results, keys, errors and definitions; the AI's tool calls
 are mapped back to the real names before the server, the guard and the call log see them. Lines: `Table`,
 `Table.Column`, `.Column` (any table), optional `:hint` (`date`, `money`, `id`, `flag`, `text`; guessed from the
-name otherwise). The agent's own reply to you still carries aliases (MCP Manager never sees it): paste it into
+name otherwise). The agent's own reply to you still carries aliases (PeterGuard never sees it): paste it into
 *Decode* on that tab or run `node dashboard.mjs decode [file]`. Only whole names are replaced; names built inside
 dynamic SQL strings are not caught. Opaque names cost the AI accuracy, so hide only what is sensitive.
 
@@ -118,7 +121,7 @@ State: `~/.mcp-manager/guard/` (`approvals/`, `sessions/`, `catalog/<server>.jso
 
 ## Config integrity (an agent editing the settings)
 An agent with a shell runs as you and can edit `~/.mcp-manager/config.json` directly, e.g. to switch Access to
-write or turn masking off. Every save MCP Manager makes signs the file (HMAC-SHA256, key `config/hmac-key` in the
+write or turn masking off. Every save PeterGuard makes signs the file (HMAC-SHA256, key `config/hmac-key` in the
 vault) and keeps the signed copy in `config.trusted.json`. A change made anywhere else:
 - is **not applied**: running proxies keep their settings, a new session starts with the last signed copy (and
   refuses to start when there is none); doctor and actions also run only signed settings;
@@ -134,7 +137,7 @@ A config written before this check existed is signed when the dashboard starts. 
   a managed server without the proxy, plaintext secrets in config.json, and SQL Server logins that can write while
   the connection is Read only. The real barrier is a database login with read permissions only.
 
-**Boundary Mode** (Windows) closes the same-user access to MCP Manager's state by putting the trusted side in an
+**Boundary Mode** (Windows) closes the same-user access to PeterGuard's state by putting the trusted side in an
 elevated process (High integrity) while agents stay at medium integrity:
 - data (config, vault, secrets, guard state, logs, dashboard token) moves from `~/.mcp-manager` to
   `C:\ProgramData\MCP-Manager\<id>\data`, owned by Administrators/SYSTEM with only SYSTEM + Administrators ACEs;
@@ -143,13 +146,13 @@ elevated process (High integrity) while agents stay at medium integrity:
   in its elevated token. Agent-facing `proxy.mjs` becomes a thin stdio→pipe bridge and fails closed when the broker is down;
 - the dashboard and management CLI commands self-relaunch elevated through UAC; the dashboard opens the browser at medium
   integrity via the desktop shell;
-- a per-user logon scheduled task `MCP Manager Boundary <id>` (`RunLevel Highest`) starts the broker. YOLO is rejected and
+- a per-user logon scheduled task `PeterGuard Boundary <id>` (`RunLevel Highest`) starts the broker. YOLO is rejected and
   forced off while Boundary Mode is on (`policy.securityMode: "boundary"`), so approval popups stay on the trusted side;
   dashboard `PUT /api/policy` refuses `yolo: true` in Boundary Mode;
 - `doctor` adds a `boundary mode` check (protected dir active, process elevated, broker reachable).
 
 Setup from the dashboard: **Approvals tab → Policy → Security boundary → Enable Boundary Mode** (or **Disable
-Boundary Mode**). Windows shows the UAC prompt; MCP Manager moves the data, locks/unlocks the ACLs, starts/stops the
+Boundary Mode**). Windows shows the UAC prompt; PeterGuard moves the data, locks/unlocks the ACLs, starts/stops the
 broker and reopens the dashboard automatically. The same actions are available on the CLI (asks for UAC or run in an
 elevated terminal):
 ```sh
@@ -164,7 +167,7 @@ held calls, and the named pipe accepts local connections from any process of the
 each call in the elevated worker). Enabling requires a normal (non-`MCP_MANAGER_HOME`) Windows data dir; a locked
 passphrase vault must be unlocked when enabling/disabling so the config can be re-signed.
 
-## DB guard (agents use the database only through MCP Manager)
+## DB guard (agents use the database only through PeterGuard)
 `node dashboard.mjs guard <agent...>` (also done by `setup`) hooks the agent's shell and eval tools: a call is
 refused, with a message telling the agent to use the MCP tools, when it
 - runs a database client (`sqlcmd`, `osql`, `bcp`, `sqlpackage`, `psql`, `mysql`, `mongosh`, `sqlite3`…) or
@@ -172,7 +175,7 @@ refused, with a message telling the agent to use the MCP tools, when it
 - loads a database driver inline (`node -e "require('mssql')"`, `python -c "import pyodbc"`) or in a script it runs
   (the script named in the command is read and checked);
 - carries a connection string (`Server=…;Database=…`, `mssql://user@…`);
-- reaches MCP Manager's secrets (`dashboard.mjs run|secrets|import-env`, `vault.mjs`, `secrets.enc`);
+- reaches PeterGuard's secrets (`dashboard.mjs run|secrets|import-env`, `vault.mjs`, `secrets.enc`);
 - edits the guard's own hook files.
 
 | Agent | Hook |
@@ -235,7 +238,7 @@ references when they start a process; nothing else sees the values (the dashboar
   new master key and keeps the unreadable old vault as `secrets.enc.orphan-<ts>`. Without the master key and without a
   backup the secrets are gone.
 - Passphrase mode (`secrets protect`, or Vault tab → Protect): the key becomes PBKDF2-SHA256(passphrase, salt in the
-  file) and the OS-stored master key is deleted. The vault is locked until you open MCP Manager and type the passphrase;
+  file) and the OS-stored master key is deleted. The vault is locked until you open PeterGuard and type the passphrase;
   the unlock lives as a session key in the credential store, tied to the dashboard process and `vault.lockAfterHours`
   (12), and ends when the dashboard stops, on Lock, or at expiry. While locked the proxy starts no server at all and
   stops running ones within ~5 s; CLI commands ask for the passphrase in a terminal. A passphrase vault file can be

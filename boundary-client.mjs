@@ -41,7 +41,7 @@ export async function maybeBridge(name) {
   try {
     sock = await connect(PIPE_NAME, 8000);
   } catch (e) {
-    throw new Error(`Boundary Mode: broker is not running on ${PIPE_NAME} (${e?.code || e?.message || e}). Open MCP Manager (node dashboard.mjs open) or start the "${'MCP Manager Boundary'}" scheduled task; the call was not run.`);
+    throw new Error(`Boundary Mode: broker is not running on ${PIPE_NAME} (${e?.code || e?.message || e}). Open PeterGuard (node dashboard.mjs open) or start the "${'PeterGuard Boundary'}" scheduled task; the call was not run.`);
   }
   const done = new Promise((resolve) => {
     let finished = false;

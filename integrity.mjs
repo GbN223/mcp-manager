@@ -1,4 +1,4 @@
-// Config integrity. Every save MCP Manager makes signs config.json (HMAC-SHA256 over the canonical JSON,
+// Config integrity. Every save PeterGuard makes signs config.json (HMAC-SHA256 over the canonical JSON,
 // key "config/hmac-key" in the vault) and keeps the same signed copy in config.trusted.json. An edit made
 // anywhere else (an agent with a shell, a script) leaves the signature wrong: proxies keep running with
 // the last signed settings and log "config-tampered", a cold start falls back to config.trusted.json,
@@ -14,7 +14,7 @@ import { readSecrets, refId, setSecret } from './vault.mjs';
 
 export const CONFIG_KEY_ID = 'config/hmac-key';
 export const TRUSTED_PATH = path.join(DATA_DIR, 'config.trusted.json');
-export const TAMPERED_MESSAGE = 'config.json was changed outside MCP Manager: review the change on the dashboard (accept or revert) first';
+export const TAMPERED_MESSAGE = 'config.json was changed outside PeterGuard: review the change on the dashboard (accept or revert) first';
 
 /** JSON with sorted keys, so the signature does not depend on key order. */
 const canon = (v) => (Array.isArray(v) ? `[${v.map(canon).join(',')}]`
@@ -43,7 +43,7 @@ function signedBy(key, raw) {
 }
 
 /**
- * State of config.json: "ok" (signed by MCP Manager), "unsigned" (no signing key yet: written before
+ * State of config.json: "ok" (signed by PeterGuard), "unsigned" (no signing key yet: written before
  * this check existed), "locked" (the vault is locked, so it cannot be checked) or "tampered".
  */
 export function verifyConfig() {

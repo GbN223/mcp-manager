@@ -44,7 +44,7 @@ const log = (rec) => {
 };
 
 // ---------- config integrity ----------
-// config.json changed outside MCP Manager (bad signature) is never used: the proxy keeps the settings it
+// config.json changed outside PeterGuard (bad signature) is never used: the proxy keeps the settings it
 // runs with, or on a cold start the last signed copy. Each new outside change is logged once.
 let tamperSeen = null;
 /** Verified config, or null when config.json was tampered with and no signed copy exists. */
@@ -87,7 +87,7 @@ function startChild() {
   if (!fresh) throw new Error(TAMPERED_MESSAGE);
   cfg = fresh;
   seenKey = keyOf(cfg);
-  // A passphrase-protected vault gates every server, not only those with secrets: MCP Manager must be open and unlocked.
+  // A passphrase-protected vault gates every server, not only those with secrets: PeterGuard must be open and unlocked.
   if (vaultLocked()) throw new Error(LOCKED_MESSAGE);
   const spec = serverSpec(cfg, NAME, active);
   const c = spawnCommand(spec.command, spec.args || [], {
@@ -120,7 +120,7 @@ function startChild() {
 
 function toChild(msg) {
   if (!child) {
-    let reason = keyOf(cfg) === null ? `MCP server "${NAME}" is disabled or removed in MCP Manager` : null;
+    let reason = keyOf(cfg) === null ? `MCP server "${NAME}" is disabled or removed in PeterGuard` : null;
     if (!reason) {
       try { startChild(); } catch (e) { reason = `MCP server "${NAME}" cannot start: ${e.message}`; log({ dir: 'event', event: 'start-failed', error: e.message }); }
     }
@@ -158,12 +158,12 @@ function restartChild(reason = `MCP server "${NAME}" restarted; retry the reques
 const SQL_TOOLS = [
   {
     name: 'mgr_list_sql_servers',
-    description: 'MCP Manager: list configured SQL Server connection profiles and which one is active.',
+    description: 'PeterGuard: list configured SQL Server connection profiles and which one is active.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'mgr_switch_sql_server',
-    description: 'MCP Manager: switch the SQL Server connection (server/database) used by all mssql_* tools in this session. Call mgr_list_sql_servers first for profile names.',
+    description: 'PeterGuard: switch the SQL Server connection (server/database) used by all mssql_* tools in this session. Call mgr_list_sql_servers first for profile names.',
     inputSchema: { type: 'object', properties: { profile: { type: 'string', description: 'profile name' } }, required: ['profile'] },
   },
 ];
@@ -228,7 +228,7 @@ function askInAgent(tool, shownArgs) {
       resolve(DIALOG_CHOICES.some(([v]) => v === d) ? d : null);
     });
     send({ jsonrpc: '2.0', id, method: 'elicitation/create', params: {
-      message: `MCP Manager: approve "${tool}" on server "${NAME}"?\n\n${text}`,
+      message: `PeterGuard: approve "${tool}" on server "${NAME}"?\n\n${text}`,
       requestedSchema: { type: 'object', properties: { decision: { type: 'string', title: 'Decision', enum: DIALOG_CHOICES.map(([v]) => v), enumNames: DIALOG_CHOICES.map(([, l]) => l), default: 'once' } }, required: ['decision'] },
     } });
   });
@@ -238,12 +238,12 @@ function askInAgent(tool, shownArgs) {
 async function guardCall(msg) {
   const tool = msg.params?.name, args = msg.params?.arguments ?? {};
   const pol = cfg.policy;
-  const where = `MCP Manager (dashboard http://127.0.0.1:${cfg.dashboardPort}/, Approvals tab)`;
+  const where = `PeterGuard (dashboard http://127.0.0.1:${cfg.dashboardPort}/, Approvals tab)`;
   const def = toolDefs.get(tool);
   const bad = pol.validate ? argsError(def, args) : null;
   if (bad) return refuse(msg, 'invalid', `Invalid arguments for "${tool}": ${bad}. Nothing was sent to the server; fix the arguments and call again.`);
   const action = decide(pol, NAME, tool, def, args);
-  if (action === 'deny') return refuse(msg, 'policy', `The MCP Manager policy denies "${tool}" on server "${NAME}". Do not retry; tell the user.`);
+  if (action === 'deny') return refuse(msg, 'policy', `The PeterGuard policy denies "${tool}" on server "${NAME}". Do not retry; tell the user.`);
   if (action !== 'ask') return true;
   const kind = callKind(tool, args);
   if (grants.covers(kind)) return true;
@@ -253,7 +253,7 @@ async function guardCall(msg) {
   // Approval must never be delegated to the MCP client. In local mode use a native
   // Windows dialog so the user need not leave the agent window; managed mode remains dashboard-only.
   if (a.state === 'held' && pol.nativeApproval !== false && process.env.MCP_MANAGER_NO_NATIVE_APPROVAL !== '1' && process.platform === 'win32' && pol.securityMode !== 'managed') {
-    const title = `MCP Manager approval · ${NAME} / ${tool}`;
+    const title = `PeterGuard approval · ${NAME} / ${tool}`;
     const detail = JSON.stringify(shown, null, 2).slice(0, 6000);
     const script = String.raw`
 Add-Type -AssemblyName PresentationFramework
@@ -423,8 +423,8 @@ function onClientLine(line) {
           const changed = JSON.stringify(msg.params.arguments) !== JSON.stringify(sent);
           if (changed || leaked.length) aiSent.set(msg.id, { aiArgs: changed ? sent : undefined, leaked: leaked.length ? leaked : undefined });
         }
-        return guardCall(msg).catch((e) => refuse(msg, 'error', `MCP Manager could not check this call (${e.message}); it was not run.`));
-      }, (e) => refuse(msg, 'error', `MCP Manager hides every table and column name of SQL profile "${active}" and could not read them (${e.message}); the call was not run.`))
+        return guardCall(msg).catch((e) => refuse(msg, 'error', `PeterGuard could not check this call (${e.message}); it was not run.`));
+      }, (e) => refuse(msg, 'error', `PeterGuard hides every table and column name of SQL profile "${active}" and could not read them (${e.message}); the call was not run.`))
       .then((ok) => ok && forward(msg));
   }
   forward(msg);
@@ -479,7 +479,7 @@ function onConfigChange() {
     const key = keyOf(cfg);
     if (key === seenKey) return;
     log({ dir: 'event', event: 'config-changed', enabled: key !== null });
-    if (key === null) stopChild(`MCP server "${NAME}" is disabled or removed in MCP Manager`);
+    if (key === null) stopChild(`MCP server "${NAME}" is disabled or removed in PeterGuard`);
     else if (child) restartChild();
     seenKey = key;
     send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });

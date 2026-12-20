@@ -53,10 +53,10 @@ function checkVault(cfg) {
 function checkIntegrity() {
   const { state } = verifyConfig();
   const detail = {
-    ok: 'signed by MCP Manager',
+    ok: 'signed by PeterGuard',
     unsigned: 'not signed yet: open the dashboard (it signs the config on start)',
     locked: 'vault locked: cannot check until it is unlocked',
-    tampered: 'changed outside MCP Manager: proxies keep the last signed settings; accept or revert it on the dashboard',
+    tampered: 'changed outside PeterGuard: proxies keep the last signed settings; accept or revert it on the dashboard',
   }[state];
   return { check: 'config signature', status: state === 'ok' ? 'pass' : state === 'locked' ? 'skip' : state === 'unsigned' ? 'warn' : 'fail', detail };
 }
@@ -65,7 +65,7 @@ function checkPlaintext(cfg) {
   const found = [...plainSecrets(cfg).map(([, k, scope]) => `config.json ${scope}/${k}`), ...plaintextBackups().map((b) => `${b.file} (${b.count})`)];
   const live = liveAgentPlaintext();
   if (found.length) return { check: 'plaintext secrets', status: 'fail', detail: `readable by any program: ${found.join(', ')}. Run: node dashboard.mjs secrets migrate` };
-  if (live.length) return { check: 'plaintext secrets', status: 'warn', detail: `in agent configs, for servers not run through MCP Manager: ${live.join(', ')}` };
+  if (live.length) return { check: 'plaintext secrets', status: 'warn', detail: `in agent configs, for servers not run through PeterGuard: ${live.join(', ')}` };
   return { check: 'plaintext secrets', status: 'pass', detail: 'config.json and backups hold vault references only' };
 }
 
@@ -83,7 +83,7 @@ async function checkBoundary(cfg) {
   if (!BOUNDARY_ACTIVE) return { check: 'boundary mode', status: 'fail', detail: 'policy says boundary but the protected data dir is not active; run: node dashboard.mjs boundary enable' };
   if (!isElevated()) return { check: 'boundary mode', status: 'warn', detail: 'this process is not elevated; management commands must run elevated' };
   const broker = await pingBroker();
-  if (!broker) return { check: 'boundary mode', status: 'fail', detail: 'elevated broker is not running; open MCP Manager or start the "MCP Manager Boundary" scheduled task' };
+  if (!broker) return { check: 'boundary mode', status: 'fail', detail: 'elevated broker is not running; open PeterGuard or start the "PeterGuard Boundary" scheduled task' };
   return { check: 'boundary mode', status: 'pass', detail: 'elevated broker running; data, vault, guard state and approval popups are outside a medium-integrity agent token' };
 }
 
@@ -100,7 +100,7 @@ function checkBypass(cfg) {
       else if (dbTypeOf(s)) db.push(n);
     }
     if (direct.length) out.push({ check: `bypass ${a.id}`, status: 'fail', detail: `${direct.join(', ')} run directly, without masking, policy or logs (${a.file}): click "Install proxy" in the Agents tab` });
-    if (db.length) out.push({ check: `bypass ${a.id}`, status: 'warn', detail: `database MCP server(s) not managed by MCP Manager: ${db.join(', ')} (${a.file})` });
+    if (db.length) out.push({ check: `bypass ${a.id}`, status: 'warn', detail: `database MCP server(s) not managed by PeterGuard: ${db.join(', ')} (${a.file})` });
   }
   return out.length ? out : [{ check: 'bypass', status: 'pass', detail: 'every managed server runs through the proxy' }];
 }
@@ -168,7 +168,7 @@ async function probeServer(cfg, name) {
     if (acc?.type === 'mssql' && acc.level === 'read' && tools.some((t) => t.name === 'mssql_query')) {
       const r = await request('tools/call', { name: 'mssql_query', arguments: { query: WRITE_PERMS_SQL } });
       const text = (r?.content || []).map((c) => c.text ?? '').join(' ');
-      if (text.includes('CAN_WRITE_YES')) return { check, status: 'warn', detail: `${detail}; access is Read only but this login can write (INSERT/UPDATE/DELETE/ALTER): only MCP Manager's switch stops writes. Use a login with read permissions only` };
+      if (text.includes('CAN_WRITE_YES')) return { check, status: 'warn', detail: `${detail}; access is Read only but this login can write (INSERT/UPDATE/DELETE/ALTER): only PeterGuard's switch stops writes. Use a login with read permissions only` };
       detail += text.includes('CAN_WRITE_NO') ? '; login is read-only' : '; write permissions could not be checked';
     }
     return { check, status: 'pass', detail };

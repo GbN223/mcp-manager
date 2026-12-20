@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Built-in SQL Server MCP server (formerly the dba-workflow plugin). `execute_sql_query` runs the batch
 // as given; the connected login's grants are the only limit. Result rows and error text are masked here
-// with MCP Manager's engine and mask settings (exact columns, before formatting); the proxy masks again,
+// with PeterGuard's engine and mask settings (exact columns, before formatting); the proxy masks again,
 // which leaves tokens unchanged.
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';

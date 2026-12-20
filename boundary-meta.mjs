@@ -1,7 +1,7 @@
 // Boundary Mode, shared metadata and Windows helpers. No dependency on lib.mjs, so lib.mjs
 // can use it to choose DATA_DIR and proxy.mjs can bridge before touching any data file.
 //
-// Boundary Mode (Windows only) puts MCP Manager's trusted side behind the UAC integrity boundary:
+// Boundary Mode (Windows only) puts PeterGuard's trusted side behind the UAC integrity boundary:
 // - data (config, vault, secrets, guard state, logs, dashboard token) lives in
 //   %ProgramData%\MCP-Manager\<id>\data, owned by Administrators/SYSTEM; a medium-integrity process
 //   running as the same Windows user (the agent) cannot read or write it;
@@ -28,7 +28,7 @@ export const boundaryRoot = path.resolve(path.join(programData, 'MCP-Manager', b
 export const boundaryHome = path.resolve(path.join(boundaryRoot, 'data'));
 export const boundaryNormalHome = path.resolve(path.join(os.homedir(), '.mcp-manager'));
 export const PIPE_NAME = `\\\\.\\pipe\\mcp-manager-boundary-${boundaryId}`;
-export const TASK_NAME = `MCP Manager Boundary ${boundaryId}`;
+export const TASK_NAME = `PeterGuard Boundary ${boundaryId}`;
 export const ELEVATED_ENV = 'MCPM_BOUNDARY_ELEVATED';
 
 /** Public pointer file (contains no secrets): tells agent-facing proxy.mjs where the boundary lives. */

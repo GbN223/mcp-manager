@@ -202,7 +202,7 @@ const toolPrint = (t) => fingerprint({ name: t.name, title: t.title, description
 /**
  * Filter a server's tools/list page. Tools whose definition matches an approved fingerprint pass; new or
  * changed ones wait in quarantine. The first listing a server ever gives is trusted (every page of it,
- * within the same `session`), so installing MCP Manager does not hide every existing tool.
+ * within the same `session`), so installing PeterGuard does not hide every existing tool.
  * Returns { tools, quarantined: names }.
  */
 export function screenTools(server, tools, session) {

@@ -57,7 +57,7 @@ export function loadConfig() {
   return normalizeConfig(JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')));
 }
 
-/** Atomic owner-only write; MCP Manager's own saves go through integrity.mjs `saveConfig`, which signs. */
+/** Atomic owner-only write; PeterGuard's own saves go through integrity.mjs `saveConfig`, which signs. */
 export function writeConfigFile(c, file = CONFIG_PATH) {
   fs.mkdirSync(DATA_DIR, { recursive: true, mode: DIR_MODE });
   const tmp = file + '.tmp';

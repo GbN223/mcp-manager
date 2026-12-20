@@ -2,7 +2,9 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>MCP Manager</title>
+<title>PeterGuard</title>
+<link rel="icon" type="image/svg+xml" href="/peter-guard-logo.svg">
+<link rel="alternate icon" href="/favicon.ico">
 <style>
   /* Design tokens: Apple design analysis (DESIGN-apple.md) */
   :root {
@@ -19,8 +21,9 @@
   body { margin:0; font:400 17px/1.47 var(--text); letter-spacing:-0.374px; background:var(--parchment); color:var(--ink); -webkit-font-smoothing:antialiased; }
 
   /* global-nav + sub-nav-frosted */
-  .global-nav { height:44px; background:var(--black); color:#fff; display:flex; align-items:center; padding:0 24px; font:400 12px/1 var(--text); letter-spacing:-0.12px; }
+  .global-nav { height:44px; background:var(--black); color:#fff; display:flex; align-items:center; gap:10px; padding:0 24px; font:400 12px/1 var(--text); letter-spacing:-0.12px; }
   .global-nav b { font-weight:600; font-size:14px; letter-spacing:-0.224px; }
+  .global-nav .brand-logo { width:24px; height:24px; border-radius:6px; display:block; }
   .global-nav .sp { flex:1; }
   .global-nav .muted { color:var(--body-muted); }
   .sub-nav { position:sticky; top:0; z-index:10; height:52px; display:flex; align-items:center; gap:24px; padding:0 24px;
@@ -112,7 +115,7 @@
 </style>
 </head>
 <body>
-<div class="global-nav"><b>MCP Manager</b><span class="sp"></span><span class="muted" id="sqlActive"></span></div>
+<div class="global-nav"><img class="brand-logo" src="/peter-guard-logo.svg" alt="PeterGuard logo"><b>PeterGuard</b><span class="sp"></span><span class="muted" id="sqlActive"></span></div>
 <div class="sub-nav"><h2 id="tabTitle"></h2><nav id="nav"></nav></div>
 <section class="hero"><h1 id="heroTitle"></h1><p id="heroSub"></p></section>
 <div id="alert"></div>
@@ -132,7 +135,7 @@ const api = async (path, opt = {}) => {
   const j = await r.json();
   if (r.status === 401) {
     clearInterval(timer);
-    $('#main').innerHTML = '<div class="card"><b>Access code missing or expired.</b><p class="muted">Open the dashboard with <code>node dashboard.mjs open</code> (or the MCP Manager shortcut), or use the link printed by <code>node dashboard.mjs serve</code>.</p></div>';
+    $('#main').innerHTML = '<div class="card"><b>Access code missing or expired.</b><p class="muted">Open the dashboard with <code>node dashboard.mjs open</code> (or the PeterGuard shortcut), or use the link printed by <code>node dashboard.mjs serve</code>.</p></div>';
     throw Object.assign(new Error(j.error), { shown: true });
   }
   if (!r.ok) throw new Error(j.error || r.status);
@@ -176,13 +179,13 @@ async function render() {
 }
 
 // ---------- config integrity ----------
-// config.json changed outside MCP Manager (e.g. by an agent): proxies ignore it until the owner decides.
+// config.json changed outside PeterGuard (e.g. by an agent): proxies ignore it until the owner decides.
 function integrityAlert() {
   const box = $('#alert'), g = cfg.integrity;
   if (g?.state !== 'tampered') { box.innerHTML = ''; return; }
   const rows = (g.changes || []).map((x) => `<tr><td><code>${esc(x.path)}</code></td><td>${esc(x.from)}</td><td>${esc(x.to)}</td></tr>`).join('');
   box.innerHTML = `<div class="card" style="border:2px solid var(--primary);margin:16px auto;max-width:1200px">
-    <b>config.json was changed outside MCP Manager</b> <span class="tag bad">not applied</span>
+    <b>config.json was changed outside PeterGuard</b> <span class="tag bad">not applied</span>
     <p class="muted">Something other than this dashboard edited the settings (an agent with a shell, a script, a hand edit). Running proxies keep the last signed settings and saving is blocked until you decide.</p>
     ${g.changes ? (rows ? `<table class="data"><thead><tr><th>Setting</th><th>Signed value</th><th>Now in the file</th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="muted">Only formatting or the signature changed.</p>') : '<p class="muted">No signed copy to compare with.</p>'}
     <p><button class="danger" data-ig="revert">Revert to the signed settings</button> <button class="ghost" data-ig="accept">I made this change: accept it</button></p></div>`;
@@ -320,8 +323,8 @@ async function logs() {
       if (!open.has(key)) return head;
       const sent = r.error ? `<pre>${esc(JSON.stringify(r.error, null, 2))}</pre>` : showResult(resultText(r.result));
       return head + `<tr class="detail"><td colspan="7">
-        ${r.aiArgs ? `<b>AI sent</b> <span class="muted">(before MCP Manager put the real names back)</span><pre>${esc(JSON.stringify(r.aiArgs, null, 2))}</pre>` : ''}
-        ${r.leaked ? `<p><span class="tag bad">real names</span> The AI wrote hidden names directly: <code>${esc(r.leaked.join(', '))}</code>. It learned them outside MCP Manager (chat, files in the repo, an earlier session).</p>` : ''}
+        ${r.aiArgs ? `<b>AI sent</b> <span class="muted">(before PeterGuard put the real names back)</span><pre>${esc(JSON.stringify(r.aiArgs, null, 2))}</pre>` : ''}
+        ${r.leaked ? `<p><span class="tag bad">real names</span> The AI wrote hidden names directly: <code>${esc(r.leaked.join(', '))}</code>. It learned them outside PeterGuard (chat, files in the repo, an earlier session).</p>` : ''}
         <b>Arguments</b> <span class="muted">${r.aiArgs ? '(sent to the server)' : ''}</span><pre>${esc(JSON.stringify(r.args, null, 2))}</pre>
         <div class="cols">
           <div><b>Sent to AI</b> <span class="muted">${r.masked ? '(after masking, blue cells = masked)' : ''}</span>${sent}</div>
@@ -622,8 +625,8 @@ async function approvals() {
       else if (t.id === 'boundaryEnable' || t.id === 'boundaryDisable') {
         const en = t.id === 'boundaryEnable';
         if (!confirm(en
-          ? 'Enable Boundary Mode?\n\nWindows will ask for administrator permission (UAC). MCP Manager moves config, vault, secrets, guard state, logs and the dashboard token to a protected folder, starts the elevated broker and reopens the dashboard. Restart agent sessions afterwards.'
-          : 'Disable Boundary Mode?\n\nMCP Manager stops the elevated broker, moves data back to ~/.mcp-manager, restores its permissions and reopens the dashboard. Restart agent sessions afterwards.')) return;
+          ? 'Enable Boundary Mode?\n\nWindows will ask for administrator permission (UAC). PeterGuard moves config, vault, secrets, guard state, logs and the dashboard token to a protected folder, starts the elevated broker and reopens the dashboard. Restart agent sessions afterwards.'
+          : 'Disable Boundary Mode?\n\nPeterGuard stops the elevated broker, moves data back to ~/.mcp-manager, restores its permissions and reopens the dashboard. Restart agent sessions afterwards.')) return;
         t.disabled = true;
         try {
           const r = await api('boundary/' + (en ? 'enable' : 'disable'), { method: 'POST', body: {} });
@@ -708,7 +711,7 @@ async function vault() {
         ? `<div class="kv"><span>Change passphrase</span><div class="toolbar" style="margin:0"><input id="vold" type="password" placeholder="current" autocomplete="current-password"><input id="vnew" type="password" placeholder="new (min 8)" autocomplete="new-password"><input id="vnew2" type="password" placeholder="new, again" autocomplete="new-password"><button id="vchange">Change</button></div></div>
            <p><button id="vlock" class="danger">Lock now</button> <span class="muted">Running agents lose their MCP servers within ~5 seconds.</span></p>`
         : `<div class="kv"><span>Require a passphrase</span><div class="toolbar" style="margin:0"><input id="vnew" type="password" placeholder="passphrase (min 8)" autocomplete="new-password"><input id="vnew2" type="password" placeholder="again" autocomplete="new-password"><button id="vprotect" class="primary">Protect</button></div></div>
-           <p class="muted">Afterwards agents can use MCP servers only while MCP Manager is open and unlocked. The passphrase is stored nowhere: if you forget it, only a backup (<code>secrets export</code>) brings the secrets back.</p>`}
+           <p class="muted">Afterwards agents can use MCP servers only while PeterGuard is open and unlocked. The passphrase is stored nowhere: if you forget it, only a backup (<code>secrets export</code>) brings the secrets back.</p>`}
     </div>
     <div class="table-card"><table class="data"><thead><tr><th>Time (UTC)</th><th>Operation</th><th>By</th><th>Secrets</th><th>Result</th></tr></thead><tbody>${v.audit.map((r) =>
       `<tr><td>${esc(r.ts.slice(11, 19))}</td><td>${esc(r.op)}</td><td>${esc(r.actor)} <span class="muted">#${esc(r.pid)}</span></td><td>${esc(Array.isArray(r.ids) ? r.ids.join(', ') : r.ids ?? '')}</td><td>${r.ok === false ? `<span class="tag bad">${esc(r.error)}</span>` : '<span class="tag ok">ok</span>'}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">No vault access today.</td></tr>'}</tbody></table></div>`;
