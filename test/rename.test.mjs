@@ -60,7 +60,7 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify(cfgBase));
   const all = { ...mask, hide: [...mask.hide, 'Invoice', '.Amount', '.DueDate'] };
   const alias = Object.fromEntries(r.renamerFor(all).names);
-  const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'sql'], { env: process.env, stdio: ['pipe', 'pipe', 'inherit'] });
+  const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'sql'], { env: { ...process.env, MCP_MANAGER_NO_NATIVE_APPROVAL: '1' }, stdio: ['pipe', 'pipe', 'inherit'] });
   const waiting = new Map();
   readline.createInterface({ input: p.stdout }).on('line', (l) => { const m = JSON.parse(l); waiting.get(m.id)?.(m); });
   let id = 0;
@@ -93,7 +93,7 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
 });`);
   fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({ servers: { f: { command: process.execPath, args: [server] } }, mask, policy: { writes: 'allow', rules: [], quarantine: false, validate: false } }));
   const alias = Object.fromEntries(r.renamerFor(mask).names);
-  const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'f'], { env: process.env, stdio: ['pipe', 'pipe', 'inherit'] });
+  const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'f'], { env: { ...process.env, MCP_MANAGER_NO_NATIVE_APPROVAL: '1' }, stdio: ['pipe', 'pipe', 'inherit'] });
   const waiting = new Map();
   readline.createInterface({ input: p.stdout }).on('line', (l) => { const m = JSON.parse(l); waiting.get(m.id)?.(m); });
   let id = 0;

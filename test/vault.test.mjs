@@ -142,7 +142,7 @@ test('CLI: import-env and migrate keep secrets out of config.json; run injects t
 
 /** Drive proxy.mjs for `server` through initialize + one tools/call; returns the call's response. */
 async function callThroughProxy(home, server) {
-  const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), server], { env: { ...process.env, MCP_MANAGER_HOME: home } });
+  const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), server], { env: { ...process.env, MCP_MANAGER_HOME: home, MCP_MANAGER_NO_NATIVE_APPROVAL: '1' } });
   const lines = readline.createInterface({ input: p.stdout });
   const replies = new Map();
   const waiters = new Map();
@@ -151,8 +151,10 @@ async function callThroughProxy(home, server) {
   const send = (m) => p.stdin.write(JSON.stringify(m) + '\n');
   send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '0' } } });
   await reply(1);
-  send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'env', arguments: {} } });
-  const res = await reply(2);
+  send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+  await reply(2);
+  send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'env', arguments: {} } });
+  const res = await reply(3);
   p.stdin.end();
   return res;
 }
@@ -166,10 +168,11 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   const m = JSON.parse(l);
   if (m.id === undefined) return;
   const result = m.method === 'initialize' ? { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'fake', version: '0' } }
+    : m.method === 'tools/list' ? { tools: [{ name: 'env', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } }] }
     : { content: [{ type: 'text', text: (process.env.API_TOKEN ?? '') + '|' + (process.env.REGION ?? '') }] };
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result }) + '\\n');
 });`);
-  writeConfig(home, { servers: {
+  writeConfig(home, { policy: { writes: 'allow', rules: [], quarantine: false, validate: true }, servers: {
     ok: { command: 'node', args: [server], env: { API_TOKEN: 'vault:servers/ok/API_TOKEN', REGION: 'ap-2' } },
     broken: { command: 'node', args: [server], env: { API_TOKEN: 'vault:servers/broken/API_TOKEN' } },
   } });

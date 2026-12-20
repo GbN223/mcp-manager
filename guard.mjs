@@ -32,26 +32,40 @@ function writeJson(file, v) {
   fs.writeFileSync(tmp, JSON.stringify(v, null, 2), { mode: FILE_MODE });
   fs.renameSync(tmp, file);
 }
-const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
+const readJson = (file) => {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (e) {
+    if (e.code === 'ENOENT') return null;
+    const err = new Error(`corrupt guard state: ${file}`); err.code = 'STATE_CORRUPT'; throw err;
+  }
+};
 
 // ---------- policy ----------
 /**
  * allow | ask | deny for one call. The most specific rule wins: server+tool, then server+"*", then "*"+tool.
  * Without a rule, tools the server marks read-only (annotations.readOnlyHint) are allowed and every
- * other tool (or one never listed in this session) gets `policy.writes`.
+ * other tool (or one never listed in this session) gets `policy.writes`. The hint is not trusted for
+ * arguments that carry SQL/command text.
  */
-export function decide(policy, server, tool, def) {
+export function decide(policy, server, tool, def, args) {
   const rules = policy?.rules || [];
+  if (policy?.yolo === true && policy?.securityMode === 'local') return 'allow';
   const hit = rules.find((r) => r.server === server && r.tool === tool) ?? rules.find((r) => r.server === server && r.tool === '*') ?? rules.find((r) => r.server === '*' && r.tool === tool);
   if (hit) return hit.action;
-  return def?.annotations?.readOnlyHint === true ? 'allow' : policy?.writes || 'allow';
+  // A server may label a SQL tool as read-only even though one call runs any batch. readOnlyHint is
+  // kept for metadata tools; any call carrying a query/sql/statement/command text gets policy.writes.
+  const readOnly = def?.annotations?.readOnlyHint === true && !hasSqlText(args);
+  return readOnly ? 'allow' : policy?.writes || 'allow';
 }
 
 export function validatePolicy(p) {
   const fail = (m) => { throw new Error(m); };
   if (!p || typeof p !== 'object' || Array.isArray(p)) fail('policy must be an object');
   if (!POLICY_ACTIONS.includes(p.writes)) fail(`writes must be one of: ${POLICY_ACTIONS.join(', ')}`);
-  for (const k of ['quarantine', 'validate']) if (typeof p[k] !== 'boolean') fail(`${k} must be true or false`);
+  if (typeof p.validate !== 'boolean') fail('validate must be true or false');
+  if (p.quarantine !== undefined && typeof p.quarantine !== 'boolean') fail('quarantine must be true or false');
+  if (p.yolo !== undefined && typeof p.yolo !== 'boolean') fail('yolo must be true or false');
+  if (p.securityMode !== undefined && !['local', 'managed', 'boundary'].includes(p.securityMode)) fail('securityMode must be local, managed or boundary');
   if (!Array.isArray(p.rules)) fail('rules must be a list');
   for (const r of p.rules) {
     if (!r || typeof r.server !== 'string' || !r.server || typeof r.tool !== 'string' || !r.tool) fail('each rule needs a server and a tool ("*" for any)');
@@ -80,6 +94,9 @@ const shape = (v, key = '') => {
  */
 export const callKind = (tool, args) => fingerprint([tool, shape(args ?? {})]);
 
+// Server-provided readOnlyHint is not authoritative for SQL text: every query call (SELECT or writes) asks.
+export const hasSqlText = (args) => Object.entries(args ?? {}).some(([k, v]) => SQL_KEY_RE.test(k) && typeof v === 'string' && v.trim() !== '');
+
 // ---------- held calls ----------
 /**
  * Gate for a call the policy says to ask about. The exact call (server, tool, arguments) is held until
@@ -92,7 +109,11 @@ export function checkApproval(server, tool, args, shownArgs, session) {
   const file = path.join(APPROVALS_DIR, `${id}.json`);
   const rec = readJson(file);
   const now = Date.now();
-  if (rec?.status === 'approved' && now - Date.parse(rec.decidedAt) <= APPROVED_FOR_MS) { fs.rmSync(file, { force: true }); return { state: 'approved', id, scope: rec.scope || 'once' }; }
+  if (rec?.status === 'approved' && now - Date.parse(rec.decidedAt) <= APPROVED_FOR_MS) {
+    const claimed = `${file}.used-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+    try { fs.renameSync(file, claimed); } catch (e) { if (e.code === 'ENOENT') return { state: 'held', id }; throw e; }
+    return { state: 'approved', id, scope: rec.scope || 'once' };
+  }
   if (rec?.status === 'denied') { fs.rmSync(file, { force: true }); return { state: 'denied', id }; }
   if (rec?.status !== 'pending') writeJson(file, { id, server, tool, args: shownArgs, session, status: 'pending', ts: new Date(now).toISOString() });
   return { state: 'held', id };
@@ -188,6 +209,7 @@ export function screenTools(server, tools, session) {
   const file = catalogFile(server);
   const cat = readJson(file) ?? { approved: {}, pending: {}, bootstrap: session, bootstrapUntil: Date.now() + 60_000 };
   const trusting = cat.bootstrap === session && Date.now() < cat.bootstrapUntil;
+  if (!cat.approved || !cat.pending || !cat.bootstrap || !Number.isFinite(cat.bootstrapUntil)) throw new Error('invalid tool catalog state');
   const before = stable(cat);
   const now = new Date().toISOString();
   const out = [], quarantined = [];

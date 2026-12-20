@@ -8,7 +8,8 @@ Proxy + dashboard for MCP servers, shared by **omp, Claude Code, Codex and Antig
 - Add/edit/enable MCP servers once; install them into any agent, user-level or per repo (`.mcp.json`, `.opencode`, `.codex`, `.grok`, `.zcode`).
 - Keep server secrets (passwords, tokens) in an encrypted vault instead of `.env` files or agent configs; run any other command with the same env (`run`, configured `actions`).
 - `doctor`: vault, every server's handshake (and `SELECT 1` on the SQL server), per-repo host registrations.
-- Guard every call: allow/ask/deny policies with held calls you approve on the dashboard, quarantine of new or changed tool definitions, argument checks against each tool's JSON Schema.
+- Guard every call: allow/ask/deny policies with held calls you approve on the dashboard, native approval dialogs, argument checks against each tool's JSON Schema.
+- Boundary Mode (Windows): put config, vault, guard state, logs, dashboard token and approval dialogs behind the UAC integrity boundary so same-user agents at medium integrity cannot read secrets, self-approve or edit policy.
 - Health: calls, errors, blocked calls and p50/p95 latency per tool, exportable as JSON/CSV; call logs kept `logRetentionDays` (90).
 
 ```
@@ -104,14 +105,14 @@ three-part names are not covered. Decode knows these names too (`~/.mcp-manager/
 
 ## Call guard
 Settings in the Approvals tab (`policy` in config.json); running proxies apply changes within ~1 s.
-- **Policy**: rules `server | tool | allow|ask|deny` (`*` = any; server+tool beats server+`*` beats `*`+tool). Without a rule, tools the server marks `readOnlyHint` are allowed and every other tool gets `writes` (default `allow`).
-- **Held calls**: an `ask` call is not run until you decide it. If the agent supports MCP elicitation, a dialog opens right in the agent and the call waits for your answer; otherwise the agent is told to ask you, and you decide in the Approvals tab (the agent retries the exact call within 10 minutes). Choices:
+- **Policy**: rules `server | tool | allow|ask|deny` (`*` = any; server+tool beats server+`*` beats `*`+tool). Without a rule, metadata tools the server marks `readOnlyHint` (e.g. `list_tables`, `describe_table`) are allowed and every other tool gets `writes` (default `ask`). The hint is not trusted for any call that carries a query/sql/statement/command text: every SQL query call asks.
+- **Held calls**: an `ask` call is not run until you decide it. On Windows local mode a native dialog opens for that exact call; managed mode decides only in the Approvals tab. Approval is never delegated to MCP elicitation (the agent could answer it itself). The agent is told to ask you, and retries the exact call within 10 minutes. Choices:
   - *Approve once*: that exact call (same arguments).
   - *Same kind, this session*: later calls of that tool whose arguments have the same shape — query/sql/statement/command text with literals, comments and spacing ignored (`WHERE id = 5` ≈ `WHERE id = 7`), other values by type only.
   - *All from this session*: every `ask` call of that server from that agent session.
   - *Deny*.
   Session approvals end with the session; while it runs, the Approvals tab lists them (*Session approvals*) with *Revoke* per kind and *Revoke all*: the session is asked again on its next call. `session-approval` events show in the call log.
-- **Quarantine**: the first tool listing of a server is trusted; afterwards a new tool, or one whose name, description, schemas or annotations changed, is hidden until you approve that exact definition.
+- **Tool catalog**: `tools/list` is never hidden or put up for approval; only tool calls are gated.
 - **Validation**: arguments that do not match the tool's `inputSchema` are refused before the server sees them.
 State: `~/.mcp-manager/guard/` (`approvals/`, `sessions/`, `catalog/<server>.json`).
 
@@ -124,13 +125,44 @@ vault) and keeps the signed copy in `config.trusted.json`. A change made anywher
 - is logged (`config-tampered`) and shown at the top of the dashboard with a diff (secret values as `***`);
 - blocks saving until you **Revert** (restore the signed copy) or **Accept** it (only if you made it).
 
-A config written before this check existed is signed when the dashboard starts. Limits, which `doctor` reports:
+A config written before this check existed is signed when the dashboard starts. In local mode the limits, which
+`doctor` reports, are:
 - the signature is as safe as the vault: in OS-credential-store mode any program of your user can read the key
   (and every secret). With a passphrase the key is out of reach while the vault is locked;
 - the dashboard API works for whoever can read `dashboard.token`;
 - an agent can still start a database client itself or edit its own MCP config. Doctor lists agent configs that run
   a managed server without the proxy, plaintext secrets in config.json, and SQL Server logins that can write while
   the connection is Read only. The real barrier is a database login with read permissions only.
+
+**Boundary Mode** (Windows) closes the same-user access to MCP Manager's state by putting the trusted side in an
+elevated process (High integrity) while agents stay at medium integrity:
+- data (config, vault, secrets, guard state, logs, dashboard token) moves from `~/.mcp-manager` to
+  `C:\ProgramData\MCP-Manager\<id>\data`, owned by Administrators/SYSTEM with only SYSTEM + Administrators ACEs;
+  `~/.mcp-manager-boundary.json` is a public pointer (no secrets) telling the agent's `proxy.mjs` to bridge to the broker;
+- an elevated broker listens on `\\.\pipe\mcp-manager-boundary-<id>` and spawns the real proxy/MCP servers/guard/popup
+  in its elevated token. Agent-facing `proxy.mjs` becomes a thin stdio→pipe bridge and fails closed when the broker is down;
+- the dashboard and management CLI commands self-relaunch elevated through UAC; the dashboard opens the browser at medium
+  integrity via the desktop shell;
+- a per-user logon scheduled task `MCP Manager Boundary <id>` (`RunLevel Highest`) starts the broker. YOLO is rejected and
+  forced off while Boundary Mode is on (`policy.securityMode: "boundary"`), so approval popups stay on the trusted side;
+  dashboard `PUT /api/policy` refuses `yolo: true` in Boundary Mode;
+- `doctor` adds a `boundary mode` check (protected dir active, process elevated, broker reachable).
+
+Setup from the dashboard: **Approvals tab → Policy → Security boundary → Enable Boundary Mode** (or **Disable
+Boundary Mode**). Windows shows the UAC prompt; MCP Manager moves the data, locks/unlocks the ACLs, starts/stops the
+broker and reopens the dashboard automatically. The same actions are available on the CLI (asks for UAC or run in an
+elevated terminal):
+```sh
+node dashboard.mjs boundary enable    # move data, lock ACLs, register logon task, start broker
+node dashboard.mjs boundary status    # state, broker ping, data dir, pipe, securityMode
+node dashboard.mjs boundary disable   # stop task/broker, move data back, restore ACLs/ownership/keyring
+```
+Restart running agent sessions after enabling or disabling so their MCP proxies reconnect. Boundary Mode still has
+limits: an agent can edit its own MCP config to call a database client directly (keep the DB login read-only and use the
+DB guard), it can use tools exposed through the proxy but cannot read the vault/config/guard files or approve its own
+held calls, and the named pipe accepts local connections from any process of the same user (the guard still decides
+each call in the elevated worker). Enabling requires a normal (non-`MCP_MANAGER_HOME`) Windows data dir; a locked
+passphrase vault must be unlocked when enabling/disabling so the config can be re-signed.
 
 ## DB guard (agents use the database only through MCP Manager)
 `node dashboard.mjs guard <agent...>` (also done by `setup`) hooks the agent's shell and eval tools: a call is
@@ -175,6 +207,7 @@ own sysadmin Windows login away from agents where you can.
 | `projects` | each project's hosts and per-server status (`proxied`, `missing`, `other`) |
 | `doctor [server...]` | check vault references, start each enabled server (MCP handshake + `tools/list`, `SELECT 1` on the SQL server), check project configs; exit 1 on any failure |
 | `actions` / `action <name> [--cwd <dir>] [-- args...]` | list / run a configured action (`config.json` `"actions": { name: { label, server, cwd, command, args } }`) with its server's env, in `<dir>` instead of its `cwd` when given (the Tools tab has a folder field and **Browse…** for this); exit code passes through |
+| `boundary status` / `enable` / `disable` / `broker` | show / turn on / turn off Boundary Mode (elevated; see Boundary Mode) / run the broker in the foreground |
 
 Agents and files:
 

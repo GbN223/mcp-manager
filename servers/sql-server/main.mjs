@@ -89,6 +89,7 @@ server.registerTool('execute_sql_query', {
 server.registerTool('list_tables', {
   description: 'List all tables in the SQL Server database. Use this to discover available tables and their schemas. Returns table names with their schema prefixes (e.g., "dbo.TableName").',
   inputSchema: ListTablesSchema,
+  annotations: { readOnlyHint: true },
 }, async (args) => {
   try {
     const { schema } = ListTablesSchema.parse(args);
@@ -102,6 +103,7 @@ server.registerTool('list_tables', {
 server.registerTool('describe_table', {
   description: 'Get detailed schema information for a specific table. Returns column names, data types, nullability, defaults, and primary key info. Use this before executing queries to understand table structure.',
   inputSchema: DescribeTableSchema,
+  annotations: { readOnlyHint: true },
 }, async (args) => {
   try {
     const { tableName, schema = 'dbo' } = DescribeTableSchema.parse(args);

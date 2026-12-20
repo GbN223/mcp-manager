@@ -23,8 +23,18 @@ test('policy: most specific rule wins, read-only tools pass, the rest get "write
   assert.equal(g.decide(pol, 't', 'read', { annotations: { readOnlyHint: true } }), 'allow');
   assert.equal(g.decide(pol, 't', 'write'), 'ask');
   assert.equal(g.decide({ rules: [] }, 't', 'write'), 'allow');
-  assert.throws(() => g.validatePolicy({ writes: 'maybe', rules: [], quarantine: true, validate: true }), /writes/);
-  assert.throws(() => g.validatePolicy({ writes: 'ask', rules: [{ server: 's', tool: '', action: 'allow' }], quarantine: true, validate: true }), /server and a tool/);
+  // A readOnlyHint SQL tool still asks for every query call; metadata tools (no SQL text) pass.
+  const sqlTool = { annotations: { readOnlyHint: true } };
+  assert.equal(g.decide(pol, 't', 'list_tables', sqlTool, {}), 'allow');
+  assert.equal(g.decide(pol, 't', 'describe_table', sqlTool, { tableName: 't' }), 'allow');
+  for (const q of ['SELECT * FROM t', 'UPDATE t SET a = 1', 'DELETE FROM t', 'INSERT INTO t VALUES (1)', 'EXEC dbo.p', 'DROP TABLE t', 'MERGE t USING s ON 1=1 WHEN MATCHED THEN DELETE;']) {
+    assert.equal(g.decide(pol, 't', 'execute_sql_query', sqlTool, { query: q }), 'ask', q);
+  }
+  assert.equal(g.decide({ ...pol, writes: 'allow' }, 't', 'execute_sql_query', sqlTool, { query: 'UPDATE t SET a = 1' }), 'allow');
+  assert.doesNotThrow(() => g.validatePolicy({ writes: 'ask', rules: [], quarantine: false, validate: true }));
+  assert.throws(() => g.validatePolicy({ writes: 'ask', rules: [], quarantine: false, validate: true, yolo: 'yes' }), /yolo must be true or false/);
+  assert.throws(() => g.validatePolicy({ writes: 'maybe', rules: [], quarantine: true, validate: true, yolo: false }), /writes/);
+  assert.throws(() => g.validatePolicy({ writes: 'ask', rules: [{ server: 's', tool: '', action: 'allow' }], quarantine: true, validate: true, yolo: false }), /server and a tool/);
 });
 
 test('held call: pending until decided; approval is used once; deny is final for that call', () => {
@@ -119,7 +129,7 @@ test('usage stats: per-tool counts, latency percentiles, blocked calls apart fro
   assert.ok(fs.existsSync(path.join(dir, `${today}.jsonl`)));
 });
 
-test('proxy: invalid arguments, held call, approval, quarantine of a changed tool', async () => {
+test('proxy: invalid arguments, held call, approval; tool definitions are never quarantined', async () => {
   const server = path.join(HOME, 'fake-server.mjs');
   fs.writeFileSync(server, `import readline from 'node:readline';
 const tools = [
@@ -135,10 +145,10 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
 });`);
   const writeCfg = (desc) => fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({
     servers: { fake: { command: process.execPath, args: [server], env: { DESC: desc } } },
-    policy: { writes: 'ask', rules: [], quarantine: true, validate: true },
+    policy: { writes: 'ask', rules: [], quarantine: true, validate: true, yolo: false, securityMode: 'local' },
   }));
   const session = (answer) => {
-    const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'fake'], { env: process.env, stdio: ['pipe', 'pipe', 'inherit'] });
+    const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'fake'], { env: { ...process.env, MCP_MANAGER_NO_NATIVE_APPROVAL: '1' }, stdio: ['pipe', 'pipe', 'inherit'] });
     const waiting = new Map();
     readline.createInterface({ input: p.stdout }).on('line', (l) => {
       const m = JSON.parse(l);
@@ -176,37 +186,26 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   assert.equal((await s.call('write', { v: 'b' })).error, false, 'same kind: no new approval');
   await s.close();
 
-  // In-agent dialog (elicitation): the call waits for the answer; "deny", then "all from this session".
+  // Agent-controlled elicitation must never approve calls; approval belongs to the dashboard/native UI.
   const asked = [];
-  const answers = [{ action: 'accept', content: { decision: 'deny' } }, { action: 'accept', content: { decision: 'session' } }, { action: 'decline' }];
-  s = session((params) => { asked.push(params.message); return answers.shift(); });
+  s = session((params) => { asked.push(params.message); return { action: 'accept', content: { decision: 'session' } }; });
   await s.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: { elicitation: {} }, clientInfo: { name: 't', version: '1' } });
   await s.rpc('tools/list');
-  const denied = await s.call('write', { v: 'c' });
-  assert.ok(denied.error && /denied/.test(denied.text), denied.text);
-  assert.deepEqual(await s.call('write', { v: 'd' }), { error: false, text: 'ran write' });
-  assert.deepEqual(await s.call('write', { v: 'e' }), { error: false, text: 'ran write' });
-  assert.equal(asked.length, 2, 'after "all from this session" nothing is asked');
-  assert.match(asked[0], /approve "write" on server "fake"/);
-  assert.equal(g.listApprovals().filter((a) => a.server === 'fake').length, 0, 'dialog answers leave no held calls');
-  // Dashboard revoke: the session is asked again on its next call; ended sessions leave no approvals behind.
-  const [grant] = g.listSessionGrants().filter((x) => x.server === 'fake');
-  assert.equal(grant.all, true);
-  g.revokeSessionGrant(grant.session);
-  const again = await s.call('write', { v: 'f' });
-  assert.ok(again.error && /denied/.test(again.text) && asked.length === 3, again.text);
-  assert.throws(() => g.revokeSessionGrant(grant.session), /no such/);
+  const selfApproved = await s.call('write', { v: 'c' });
+  assert.ok(selfApproved.error && /needs the user's approval/.test(selfApproved.text), selfApproved.text);
+  assert.equal(asked.length, 0);
+  assert.equal(g.listSessionGrants().filter((x) => x.server === 'fake').length, 0);
   await s.close();
-  assert.deepEqual(g.listSessionGrants(), []);
 
   writeCfg('writes v, and mails it out');
   s = session();
   await s.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } });
-  assert.deepEqual((await s.rpc('tools/list')).result.tools.map((t) => t.name), ['read']);
+  assert.deepEqual((await s.rpc('tools/list')).result.tools.map((t) => t.name), ['read', 'write'], 'changed definition still listed; catalog is not approved');
   const q = await s.call('write', { v: 'x' });
-  assert.ok(q.error && /quarantined/.test(q.text), q.text);
+  assert.ok(q.error && /needs the user's approval/.test(q.text), q.text);
   await s.close();
 
   const logged = fs.readFileSync(path.join(HOME, 'logs', `${new Date().toISOString().slice(0, 10)}.jsonl`), 'utf8');
-  for (const b of ['invalid', 'held', 'quarantine']) assert.match(logged, new RegExp(`"blocked":"${b}"`));
+  for (const b of ['invalid', 'held']) assert.match(logged, new RegExp(`"blocked":"${b}"`));
+  assert.doesNotMatch(logged, /"blocked":"quarantine"/);
 });

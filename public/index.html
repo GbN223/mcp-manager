@@ -149,7 +149,7 @@ const HERO = {
   sql: ["SQL profiles.", "Multiple servers, switchable mid-session."],
   mask: ["Data masking.", "Sensitive values are masked before they leave this machine."],
   tools: ["Tools.", "Health checks and one-click actions, run with each server's env."],
-  approvals: ["Approvals.", "Held calls, quarantined tool definitions, and the policy that decides them."],
+  approvals: ["Approvals.", "Held calls, session approvals, Boundary Mode and the policy that decides them."],
   health: ["Health.", "Calls, errors and latency per tool, from the call log."],
   vault: ["Vault.", "Where secrets are kept, who decrypted them, and when."],
 };
@@ -580,14 +580,24 @@ function mask() {
 // ---------- approvals ----------
 async function approvals() {
   const p = cfg.policy;
+  const b = cfg.boundary || {};
+  const boundary = !!(b.active || b.detected || p.securityMode === 'boundary');
   $('#main').innerHTML = `<div class="card"><div class="toolbar"><b>Held calls</b><span class="muted">The agent was told to retry after you decide. An approval covers that exact call (same arguments) once, for 10 minutes.</span></div><div id="held"></div></div>
     <div class="card"><div class="toolbar"><b>Session approvals</b><span class="muted">"Same kind" / "All from this session" approvals of running agent sessions. Revoking applies to the session's next call.</span></div><div id="sess"></div></div>
-    <div class="card"><div class="toolbar"><b>Quarantined tools</b><span class="muted">New or changed tool definitions stay hidden from agents until approved. A server's first listing is trusted.</span></div><div id="quar"></div></div>
     <div class="card"><b>Policy</b>
+      <div class="kv"><span>Security boundary</span><div>${boundary
+        ? `<span class="tag ok">Boundary Mode</span> <span class="muted">elevated broker: data, vault, guard state and approval dialogs are outside a medium-integrity same-user agent</span> <button id="boundaryDisable" class="danger">Disable Boundary Mode</button>`
+        : b.supported
+          ? `<span class="tag">Local</span> <span class="muted">same-user agent shares your Windows token</span> <button id="boundaryEnable" class="primary">Enable Boundary Mode</button>`
+          : '<span class="tag">Local</span> <span class="muted">Boundary Mode is available on Windows only (same-user agent shares your token here)</span>'}
+        <p class="muted" id="boundaryHint">${boundary
+          ? 'Disabling moves data back to ~/.mcp-manager and reopens the dashboard. Restart running agent sessions afterwards.'
+          : b.supported ? 'Enabling asks for administrator permission (UAC), moves data to a protected folder (SYSTEM/Administrators only), starts the elevated broker and reopens the dashboard. Restart running agent sessions afterwards.' : ''}</p></div></div>
       <div class="kv"><span>Tools not marked read-only</span><select id="pwrites">${['allow', 'ask', 'deny'].map((v) => `<option ${p.writes === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
-      <div class="kv"><span>Checks</span><div class="checks"><label><input type="checkbox" id="pquar" ${p.quarantine ? 'checked' : ''}> quarantine new/changed tools</label><label><input type="checkbox" id="pval" ${p.validate ? 'checked' : ''}> validate arguments against the tool schema</label></div></div>
+      <div class="kv"><span>Checks</span><div class="checks"><label><input type="checkbox" id="pval" ${p.validate ? 'checked' : ''}> validate arguments against the tool schema</label></div></div>
+      <div class="kv"><span>YOLO</span><div class="checks"><label><input type="checkbox" id="pyolo" ${p.yolo ? 'checked' : ''} ${boundary ? 'disabled' : ''}> skip approval for every call (local development only${boundary ? '; disabled in Boundary Mode' : ''})</label></div></div>
       <p class="muted">Rules, one per line: <code>server | tool | allow|ask|deny</code>; <code>*</code> = any. Most specific wins: server+tool, then server+*, then *+tool. Example: <code>sql-server | execute_sql_query | ask</code></p>
-      <textarea id="prules">${esc(p.rules.map((r) => `${r.server} | ${r.tool} | ${r.action}`).join('\n'))}</textarea>
+      <textarea id="prules" placeholder="server | tool | allow|ask|deny">${esc(p.rules.map((r) => `${r.server} | ${r.tool} | ${r.action}`).join('\n'))}</textarea>
       <p><button id="psave" class="primary">Save policy</button> <span class="muted">Running proxies pick this up within ~1 second.</span></p></div>`;
   let last = '';
   const load = async () => {
@@ -599,23 +609,33 @@ async function approvals() {
         ...(s.all ? [['*', '<span class="tag warn">every call</span>']] : []),
         ...Object.entries(s.kinds).map(([k, v]) => [k, `<span class="tag ok">same kind</span> ${esc(v.tool)} ${fmtArgs(v.sample)}`]),
       ].map(([k, what], i) => `<tr data-ss="${esc(s.session)}" data-sk="${esc(k)}"><td>${i ? '' : esc(s.ts.slice(11, 19))}</td><td>${i ? '' : esc(s.server)}</td><td>${i ? '' : `${esc(s.session)} <button class="danger" data-rv="all">Revoke all</button>`}</td><td>${what}</td><td><button data-rv="one">Revoke</button></td></tr>`).join('')).join('')}</tbody></table>` : '<p class="muted">No session approvals.</p>')
-      + '\u0000' + (g.quarantine.length ? `<table class="data"><thead><tr><th>Server</th><th>Tool</th><th>Change</th><th>Definition</th><th></th></tr></thead><tbody>${g.quarantine.map((q) =>
-      `<tr data-qs="${esc(q.server)}" data-qn="${esc(q.name)}" data-qf="${esc(q.fp)}"><td>${esc(q.server)}</td><td>${esc(q.name)}</td><td><span class="tag warn">${esc(q.kind)}</span></td>
-        <td><details><summary>${esc((q.tool.description || '').slice(0, 160))}</summary><pre>${esc(JSON.stringify(q.tool, null, 2))}</pre></details></td><td><button class="primary" data-q>Approve</button></td></tr>`).join('')}</tbody></table>` : '<p class="muted">No quarantined tools.</p>');
     if (html === last) return;
     last = html;
-    const [held, sess, quar] = html.split('\u0000');
-    $('#held').innerHTML = held; $('#sess').innerHTML = sess; $('#quar').innerHTML = quar;
+    const [held, sess] = html.split('\u0000');
+    $('#held').innerHTML = held; $('#sess').innerHTML = sess;
   };
   $('#main').onclick = async (e) => {
     const t = e.target;
     try {
       if (t.dataset.v) { await api('approvals/' + t.closest('[data-ap]').dataset.ap, { method: 'POST', body: { verdict: t.dataset.v, scope: t.dataset.s } }); toast(t.dataset.v === 'approve' ? 'Approved. The agent can retry the call now.' : 'Denied.'); }
-      else if (t.dataset.q !== undefined) { const r = t.closest('[data-qs]'); await api('quarantine/' + encodeURIComponent(r.dataset.qs), { method: 'POST', body: { name: r.dataset.qn, fp: r.dataset.qf } }); toast('Approved. Agents see the tool after they re-list.'); }
       else if (t.dataset.rv) { const r = t.closest('[data-ss]'); await api('session-revoke', { method: 'POST', body: { session: r.dataset.ss, kind: t.dataset.rv === 'all' ? undefined : r.dataset.sk } }); toast('Revoked. The session asks again on its next call.'); }
+      else if (t.id === 'boundaryEnable' || t.id === 'boundaryDisable') {
+        const en = t.id === 'boundaryEnable';
+        if (!confirm(en
+          ? 'Enable Boundary Mode?\n\nWindows will ask for administrator permission (UAC). MCP Manager moves config, vault, secrets, guard state, logs and the dashboard token to a protected folder, starts the elevated broker and reopens the dashboard. Restart agent sessions afterwards.'
+          : 'Disable Boundary Mode?\n\nMCP Manager stops the elevated broker, moves data back to ~/.mcp-manager, restores its permissions and reopens the dashboard. Restart agent sessions afterwards.')) return;
+        t.disabled = true;
+        try {
+          const r = await api('boundary/' + (en ? 'enable' : 'disable'), { method: 'POST', body: {} });
+          const hint = $('#boundaryHint');
+          if (hint) hint.textContent = r.message || 'Starting…';
+          toast(en ? 'Approve the Windows administrator prompt…' : 'Disabling Boundary Mode…');
+        } catch (err) { t.disabled = false; toast('Error: ' + err.message); }
+      }
       else if (t.id === 'psave') {
-        const rules = $('#prules').value.split('\n').filter((l) => l.trim()).map((l) => { const [server, tool, action] = l.split('|').map((s) => s.trim()); return { server, tool, action }; });
-        await api('policy', { method: 'PUT', body: { writes: $('#pwrites').value, quarantine: $('#pquar').checked, validate: $('#pval').checked, rules } });
+        const rules = $('#prules').value.split('\n').filter((l) => l.trim()).map((l) => { const [server, tool, action] = l.split('|').map((s) => s.trim()); if (!server || !tool || !action) throw new Error('Each rule line must be: server | tool | allow|ask|deny'); return { server, tool, action }; });
+        const boundaryMode = !!(cfg.boundary?.active || cfg.policy?.securityMode === 'boundary');
+        await api('policy', { method: 'PUT', body: { writes: $('#pwrites').value, quarantine: false, validate: $('#pval').checked, yolo: boundaryMode ? false : $('#pyolo').checked, rules } });
         toast('Policy saved'); return render();
       } else return;
       last = ''; await load();

@@ -116,7 +116,7 @@ test('proxy: no server starts while the vault is locked, then works once unlocke
 readline.createInterface({ input: process.stdin }).on('line', (l) => { const m = JSON.parse(l); if (m.id !== undefined) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { ok: m.method } }) + '\\n'); });`);
   fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ servers: { plain: { command: process.execPath, args: [server] } } }));
   vaultDo(home, `v.protectVault('proxy passphrase')`);
-  const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'plain'], { env: { ...process.env, MCP_MANAGER_HOME: home }, stdio: ['pipe', 'pipe', 'ignore'] });
+  const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'plain'], { env: { ...process.env, MCP_MANAGER_HOME: home, MCP_MANAGER_NO_NATIVE_APPROVAL: '1' }, stdio: ['pipe', 'pipe', 'ignore'] });
   const replies = [];
   const waiters = [];
   readline.createInterface({ input: p.stdout }).on('line', (l) => { const m = JSON.parse(l); if (m.id !== undefined) (waiters.shift() ?? ((x) => replies.push(x)))(m); });

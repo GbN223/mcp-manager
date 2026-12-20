@@ -11,6 +11,7 @@ import { projectStatus } from './projects.mjs';
 import { verifyConfig } from './integrity.mjs';
 import { AGENTS, isProxied } from './agents.mjs';
 import { accessOf, dbTypeOf } from './databases.mjs';
+import { BOUNDARY_ACTIVE, boundaryDetected, isElevated, pingBroker } from './boundary-meta.mjs';
 
 const DEFAULT_TIMEOUT = 30_000;
 const OUTPUT_MAX = 1024 * 1024; // characters of action output kept (the tail)
@@ -73,6 +74,17 @@ function checkVaultMode() {
   if (mode === 'passphrase') return { check: 'vault protection', status: 'pass', detail: 'passphrase: secrets and the config signing key are out of reach while locked' };
   if (mode === 'none') return { check: 'vault protection', status: 'skip', detail: 'no vault yet' };
   return { check: 'vault protection', status: 'warn', detail: 'OS credential store: any program running as you (an agent with a shell too) can read every secret and the config signing key. Set a passphrase in the Vault tab' };
+}
+
+async function checkBoundary(cfg) {
+  const mode = cfg.policy?.securityMode;
+  const on = boundaryDetected() || mode === 'boundary';
+  if (!on) return { check: 'boundary mode', status: 'skip', detail: 'off: same-user agent shares your Windows token (run: node dashboard.mjs boundary enable)' };
+  if (!BOUNDARY_ACTIVE) return { check: 'boundary mode', status: 'fail', detail: 'policy says boundary but the protected data dir is not active; run: node dashboard.mjs boundary enable' };
+  if (!isElevated()) return { check: 'boundary mode', status: 'warn', detail: 'this process is not elevated; management commands must run elevated' };
+  const broker = await pingBroker();
+  if (!broker) return { check: 'boundary mode', status: 'fail', detail: 'elevated broker is not running; open MCP Manager or start the "MCP Manager Boundary" scheduled task' };
+  return { check: 'boundary mode', status: 'pass', detail: 'elevated broker running; data, vault, guard state and approval popups are outside a medium-integrity agent token' };
 }
 
 /** Agent configs that start a managed server (or any database MCP server) directly, without the proxy. */
@@ -191,7 +203,7 @@ function checkProjects(cfg) {
  */
 export async function doctor(cfg, names = []) {
   const targets = names.length ? names : Object.entries(cfg.servers || {}).filter(([, s]) => s.enabled !== false).map(([n]) => n);
-  const checks = [checkVault(cfg), ...(names.length ? [] : [checkPlaintext(cfg), checkIntegrity(), checkVaultMode(), ...checkBypass(cfg)]),
+  const checks = [checkVault(cfg), ...(names.length ? [] : [checkPlaintext(cfg), checkIntegrity(), checkVaultMode(), await checkBoundary(cfg), ...checkBypass(cfg)]),
     ...(await Promise.all(targets.map((n) => probeServer(cfg, n)))), ...(names.length ? [] : checkProjects(cfg))];
   return { ok: !checks.some((c) => c.status === 'fail'), checks };
 }

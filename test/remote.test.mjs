@@ -70,7 +70,7 @@ async function upstream() {
 }
 
 function proxySession() {
-  const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'up'], { env: { ...process.env, MCP_MANAGER_HOME: HOME }, stdio: ['pipe', 'pipe', 'ignore'] });
+  const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'up'], { env: { ...process.env, MCP_MANAGER_HOME: HOME, MCP_MANAGER_NO_NATIVE_APPROVAL: '1' }, stdio: ['pipe', 'pipe', 'ignore'] });
   const waiting = new Map();
   readline.createInterface({ input: p.stdout }).on('line', (l) => { const m = JSON.parse(l); waiting.get(m.id)?.(m); });
   let id = 0;

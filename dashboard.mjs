@@ -21,6 +21,8 @@ import { approveTool, decideApproval, listApprovals, listQuarantine, listSession
 import { pruneLogs, statsCsv, usageStats } from './stats.mjs';
 import { guardInstalled, guardTargets, installGuard, uninstallGuard } from './dbguard.mjs';
 import { accessOf, buildDbServer, dbCatalog, dbTypeOf, profileWithAccess, withAccess } from './databases.mjs';
+import { BOUNDARY_ACTIVE, BOUNDARY_APPLICABLE, boundaryDetected, boundaryHome, isElevated, relaunchElevated } from './boundary-meta.mjs';
+import { boundaryStatus, disableBoundary, enableBoundary, openDashboardElevated, openDashboardMedium } from './boundary.mjs';
 
 // The API needs this token: the loopback port is reachable by every local program and user, not only the browser.
 const TOKEN_FILE = path.join(DATA_DIR, 'dashboard.token');
@@ -103,7 +105,8 @@ function publicConfig(c) {
   for (const [n, s] of Object.entries(c.servers)) { const x = accessOf(s); if (x) access[n] = x; }
   const sqlSrv = c.servers[c.sql.server];
   const profileAccess = sqlSrv && dbTypeOf(sqlSrv)?.access?.apply ? Object.fromEntries(Object.entries(c.sql.profiles).map(([n, p]) => [n, accessOf(sqlSrv, { ...sqlSrv.env, ...p })])) : {};
-  return { ...c, sig: undefined, servers, sql: { ...c.sql, profiles, access: profileAccess }, access, integrity, agents, installed, projects, projectHosts: PROJECT_HOST_IDS, dataDir: DATA_DIR, vault: { ...c.vault, ...vault } };
+  const boundary = { active: BOUNDARY_ACTIVE || c.policy?.securityMode === 'boundary', detected: boundaryDetected(), supported: BOUNDARY_APPLICABLE, elevated: isElevated(), platform: process.platform, dataDir: boundaryHome };
+  return { ...c, sig: undefined, servers, sql: { ...c.sql, profiles, access: profileAccess }, access, integrity, agents, installed, projects, projectHosts: PROJECT_HOST_IDS, dataDir: DATA_DIR, boundary, vault: { ...c.vault, ...vault } };
 }
 
 /** Pull stdio servers from agent configs. A server found in several agents is assigned to each of them. */
@@ -293,7 +296,39 @@ async function route(req, res) {
   const c = loadConfig();
 
   if (m === 'GET' && a === 'config') return json(res, 200, publicConfig(c));
-  if (m === 'GET' && a === 'logs') return json(res, 200, readLogs(Object.fromEntries(u.searchParams)));
+  // One-click Boundary Mode from the Approvals tab: a detached helper does the move outside this
+  // dashboard (which it stops), so the HTTP reply is sent before the window/page is replaced.
+  if (m === 'POST' && a === 'boundary' && (b === 'enable' || b === 'disable')) {
+    if (!BOUNDARY_APPLICABLE) throw httpError(400, 'Boundary Mode is only available on Windows with the normal data folder (not MCP_MANAGER_HOME)');
+    const active = BOUNDARY_ACTIVE || boundaryDetected() || c.policy?.securityMode === 'boundary';
+    if (b === 'enable' && active) throw httpError(409, 'Boundary Mode is already enabled');
+    if (b === 'disable' && !active) throw httpError(409, 'Boundary Mode is not enabled');
+    if (vaultStatus().locked) throw httpError(409, 'Unlock the vault before changing Boundary Mode');
+    if (verifyConfig().state === 'tampered') throw httpError(409, 'Resolve the config tamper alert before changing Boundary Mode');
+    const args = ['boundary', b, '--open'];
+    res.on('finish', () => setTimeout(() => {
+      try {
+        if (isElevated()) {
+          const child = spawn(process.execPath, [path.join(ROOT, 'dashboard.mjs'), ...args], { detached: true, stdio: 'ignore', windowsHide: true });
+          child.unref();
+        } else relaunchElevated({ wait: false, args });
+      } catch {}
+    }, 150));
+    return json(res, 202, { started: true, message: b === 'enable'
+      ? 'Approve the Windows administrator prompt (UAC). MCP Manager will move data to the protected folder and reopen the dashboard automatically. If you cancel the prompt, reload this page.'
+      : 'MCP Manager will move data back and reopen the dashboard automatically. If you cancel the prompt, reload this page.' });
+  }
+  if (m === 'GET' && a === 'logs') {
+    // The log stores results as the AI got them (aliased column/table names); the owner sees real names.
+    const dm = decodeMask(c.mask);
+    const rows = readLogs(Object.fromEntries(u.searchParams)).map((r) => ({
+      ...r,
+      args: revealNames(r.args, dm),
+      result: revealNames(r.result, dm),
+      error: revealNames(r.error, dm),
+    }));
+    return json(res, 200, rows);
+  }
   if (m === 'GET' && a === 'log-dates') return json(res, 200, fs.existsSync(LOG_DIR) ? fs.readdirSync(LOG_DIR).filter((f) => f.endsWith('.jsonl')).map((f) => f.slice(0, -6)).sort().reverse() : []);
   // Doctor and actions start programs: only from verified settings, never from an outside edit.
   const runnable = () => { const t = trustedConfig().config; if (!t) throw httpError(409, TAMPERED_MESSAGE); return t; };
@@ -327,7 +362,7 @@ async function route(req, res) {
     catch (e) { throw httpError(501, e.message); }
     finally { picking = false; }
   }
-  if (m === 'GET' && a === 'guard') return json(res, 200, { approvals: listApprovals(), quarantine: listQuarantine(), sessions: listSessionGrants() });
+  if (m === 'GET' && a === 'guard') return json(res, 200, { approvals: listApprovals(), quarantine: [], sessions: listSessionGrants() });
   if (m === 'POST' && a === 'session-revoke') {
     const { session, kind } = await body(req);
     try { revokeSessionGrant(String(session ?? ''), kind); } catch (e) { throw httpError(404, e.message); }
@@ -346,7 +381,9 @@ async function route(req, res) {
   if (m === 'PUT' && a === 'policy') {
     const pol = await body(req);
     try { validatePolicy(pol); } catch (e) { throw httpError(400, e.message); }
-    c.policy = { writes: pol.writes, rules: pol.rules.map(({ server, tool, action }) => ({ server, tool, action })), quarantine: pol.quarantine, validate: pol.validate };
+    const boundary = BOUNDARY_ACTIVE || boundaryDetected() || c.policy?.securityMode === 'boundary';
+    if (boundary && pol.yolo === true) throw httpError(400, 'YOLO cannot be enabled in Boundary Mode (approval popups must stay in the elevated trusted side)');
+    c.policy = { writes: pol.writes, rules: pol.rules.map(({ server, tool, action }) => ({ server, tool, action })), quarantine: false, validate: pol.validate, yolo: boundary ? false : (typeof pol.yolo === 'boolean' ? pol.yolo : c.policy?.yolo === true), securityMode: boundary ? 'boundary' : 'local' };
     saveConfig(c);
     return json(res, 200, publicConfig(c));
   }
@@ -731,7 +768,12 @@ const HELP = `mcp-manager <command>
   projects              list projects, hosts and per-server status
   decode [file]         put real table/column names back into text the AI wrote with aliases (file or stdin)
   doctor [server...]    check the vault, start each enabled server (MCP handshake, tools/list, SQL probes), project configs;
-                        without names also: config signature, vault protection, plaintext secrets, agents bypassing the proxy
+                        without names also: config signature, vault protection, plaintext secrets, Boundary Mode, agents bypassing the proxy
+  boundary status       show Boundary Mode state (data dir, broker pipe, policy.securityMode)
+  boundary enable       move data to the protected dir, lock its ACLs, register the logon task and start the elevated broker
+                        (run from an elevated terminal; UAC prompt otherwise)
+  boundary disable      stop the broker/task, move data back to ~/.mcp-manager and restore its ACLs (elevated)
+  boundary broker       run the elevated broker in the foreground (normally started by the scheduled task)
   actions               list configured actions (config.json "actions")
   action <name> [--cwd <dir>] [-- args...]
                         run a configured action with its server's env (in <dir> instead of its configured cwd); exit code passes through
@@ -894,7 +936,46 @@ async function cliUnlock() {
   if (!process.stdin.isTTY || !vaultStatus().locked) return;
   unlockVault(await readHidden('Vault passphrase: '));
 }
-if (self && ['run', 'import-env', 'secrets', 'doctor', 'actions', 'action', 'decode'].includes(cmd)) {
+// Boundary Mode: management commands and the dashboard need the elevated token; the agent runs medium.
+// The thin proxy needs no elevation (it only talks to the broker pipe).
+if (self && cmd !== 'boundary' && !['help', '--help', '-h'].includes(cmd) && boundaryDetected() && !isElevated()) {
+  const code = relaunchElevated({ wait: !['open', 'serve'].includes(cmd) });
+  process.exit(code ?? 0);
+}
+if (self && cmd === 'boundary') {
+  const sub = ids[0] || 'status';
+  if (sub === 'status') {
+    const st = await boundaryStatus();
+    console.log(`Boundary Mode: ${st.enabled ? 'enabled' : 'off'}${st.supported ? '' : ' (Windows only, needs a normal data dir)'}`);
+    console.log(`  elevated process: ${st.elevated ? 'yes' : 'no'}${st.enabled ? '  broker: ' + (st.broker ? 'running' : 'NOT running') : ''}`);
+    if (st.enabled) console.log(`  data: ${st.home}\n  pipe: ${st.pipe}\n  policy.securityMode: ${st.securityMode}`);
+    else console.log(`  data: ${st.dataDir}\n  enable: run an elevated terminal: node dashboard.mjs boundary enable`);
+    process.exit(0);
+  }
+  if (sub === 'broker') {
+    if (!isElevated()) { console.error('Boundary Mode: broker must run elevated (start the "MCP Manager Boundary" scheduled task)'); process.exit(1); }
+    try {
+      const { startBroker } = await import('./boundary-broker.mjs');
+      await startBroker();
+    } catch (e) { console.error(e.message); process.exit(1); }
+  } else if (sub === 'enable') {
+    if (!isElevated()) process.exit(relaunchElevated({ wait: true, args: ['boundary', ...ids] }) ?? 1);
+    try {
+      const r = await enableBoundary();
+      console.log(`Boundary Mode enabled.\n  data: ${r.home}\n  broker: ${r.broker ? 'running' : 'NOT running yet (check the scheduled task)'}\nRestart running agent sessions so their MCP proxies reconnect through the broker.`);
+      if (ids.includes('--open')) openDashboardElevated();
+      process.exit(r.broker ? 0 : 1);
+    } catch (e) { console.error(e.message); process.exit(1); }
+  } else if (sub === 'disable') {
+    if (!isElevated()) process.exit(relaunchElevated({ wait: true, args: ['boundary', ...ids] }) ?? 1);
+    try {
+      const r = await disableBoundary();
+      console.log(`Boundary Mode disabled. Data is back in ${r.home}; restart agents.`);
+      if (ids.includes('--open')) openDashboardMedium();
+      process.exit(0);
+    } catch (e) { console.error(e.message); process.exit(1); }
+  } else { console.error('usage: node dashboard.mjs boundary enable|disable|status|broker'); process.exit(2); }
+} else if (self && ['run', 'import-env', 'secrets', 'doctor', 'actions', 'action', 'decode'].includes(cmd)) {
   const needsKey = !(cmd === 'secrets' && ['protect', 'passphrase', 'lock', 'audit'].includes(ids[0])) && cmd !== 'actions';
   (needsKey ? cliUnlock() : Promise.resolve())
     .then(() => (['run', 'import-env', 'secrets'].includes(cmd) ? secretCli : toolCli)(cmd, ids))
@@ -935,7 +1016,11 @@ if (self && ['run', 'import-env', 'secrets', 'doctor', 'actions', 'action', 'dec
   const openBrowser = (token) => {
     if (cmd !== 'open') return;
     const url = linkFor(token);
-    const [c, a] = process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]] : [process.platform === 'darwin' ? 'open' : 'xdg-open', [url]];
+    // Boundary Mode runs the dashboard elevated. Launch the browser through the desktop shell
+    // (explorer.exe) so it stays medium-integrity and never inherits the elevated token.
+    const [c, a] = process.platform === 'win32'
+      ? (BOUNDARY_ACTIVE || isElevated() ? ['explorer.exe', [url]] : ['cmd', ['/c', 'start', '', url]])
+      : [process.platform === 'darwin' ? 'open' : 'xdg-open', [url]];
     spawn(c, a, { detached: true, stdio: 'ignore', windowsHide: true }).unref();
   };
   const srv = http.createServer((req, res) => route(req, res).catch((e) => json(res, e.status || 500, { error: e.message })));

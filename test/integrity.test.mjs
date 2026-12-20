@@ -45,7 +45,7 @@ const tamper = () => {
 const procs = []; // killed in after(), so a failed assertion cannot leave the test hanging
 after(() => { for (const p of procs) p.kill(); });
 const session = () => {
-  const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'fake'], { env: process.env, stdio: ['pipe', 'pipe', 'ignore'] });
+  const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'fake'], { env: { ...process.env, MCP_MANAGER_NO_NATIVE_APPROVAL: '1' }, stdio: ['pipe', 'pipe', 'ignore'] });
   procs.push(p);
   const waiting = new Map();
   readline.createInterface({ input: p.stdout }).on('line', (l) => { const m = JSON.parse(l); waiting.get(m.id)?.(m); });
