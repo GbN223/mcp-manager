@@ -132,6 +132,29 @@ A config written before this check existed is signed when the dashboard starts. 
   a managed server without the proxy, plaintext secrets in config.json, and SQL Server logins that can write while
   the connection is Read only. The real barrier is a database login with read permissions only.
 
+## DB guard (agents use the database only through MCP Manager)
+`node dashboard.mjs guard <agent...>` (also done by `setup`) hooks the agent's shell and eval tools: a call is
+refused, with a message telling the agent to use the MCP tools, when it
+- runs a database client (`sqlcmd`, `osql`, `bcp`, `sqlpackage`, `psql`, `mysql`, `mongosh`, `sqlite3`…) or
+  `Invoke-Sqlcmd` / `SqlConnection` / `System.Data.SqlClient`;
+- loads a database driver inline (`node -e "require('mssql')"`, `python -c "import pyodbc"`) or in a script it runs
+  (the script named in the command is read and checked);
+- carries a connection string (`Server=…;Database=…`, `mssql://user@…`);
+- reaches MCP Manager's secrets (`dashboard.mjs run|secrets|import-env`, `vault.mjs`, `secrets.enc`);
+- edits the guard's own hook files.
+
+| Agent | Hook |
+|---|---|
+| Claude Code | `PreToolUse` in `~/.claude/settings.json` |
+| Codex | `PreToolUse` in `~/.codex/hooks.json` (trust the new hook in Codex when asked) |
+| omp | extension `~/.omp/agent/extensions/mcp-manager-dbguard.ts` |
+| Antigravity | no pre-tool hook API: only the skill's rule |
+
+Restart the agent after `guard` / `unguard`. The guard runs as your user, like the agent: it stops an agent that
+uses its tools as given, not one that sets out to evade it (an import chain, an encoded command). The barrier that
+holds is the database login: give the MCP server's login only the databases and permissions it needs, and keep your
+own sysadmin Windows login away from agents where you can.
+
 ## Commands
 | Command | Does |
 |---|---|
@@ -141,6 +164,7 @@ A config written before this check existed is signed when the dashboard starts. 
 | `import [agent...]` | import stdio MCP servers |
 | `install <agent...>` / `uninstall <agent...>` | route through proxy / restore original commands |
 | `skill <agent...>` | install the skill into the agent's skills folder |
+| `guard <agent...>` / `unguard <agent...>` | install / remove the DB guard hook (see DB guard) |
 | `run <server> [--profile P] -- <command...>` | run a command with the server's env (active SQL profile applied, secrets decrypted) |
 | `import-env <server\|profile:NAME> <file>` | copy `KEY=VALUE` lines into a server or SQL profile; secret-named keys go to the vault |
 | `secrets list` / `set <id>` / `delete <id>` | vault ids and their users / store a value (prompted) / remove an unused one |

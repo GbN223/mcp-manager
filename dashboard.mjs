@@ -19,6 +19,7 @@ import { maskData, validateMask, MASK_KEY_ID } from './mask.mjs';
 import { decodeMask, renamerFor, revealNames } from './rename.mjs';
 import { approveTool, decideApproval, listApprovals, listQuarantine, listSessionGrants, revokeSessionGrant, validatePolicy } from './guard.mjs';
 import { pruneLogs, statsCsv, usageStats } from './stats.mjs';
+import { guardInstalled, guardTargets, installGuard, uninstallGuard } from './dbguard.mjs';
 import { accessOf, buildDbServer, dbCatalog, dbTypeOf, profileWithAccess, withAccess } from './databases.mjs';
 
 // The API needs this token: the loopback port is reachable by every local program and user, not only the browser.
@@ -704,7 +705,10 @@ const HELP = `mcp-manager <command>
   install <agent...>    route agent MCP servers through the proxy
   uninstall <agent...>  restore original commands
   skill <agent...>      copy the mcp-manager skill into the agent's skills folder
-  agents                list agents, config files and proxied servers
+  guard <agent...>      DB guard: hook the agent's shell/eval tools so databases are reached only through MCP Manager
+                        (claude, codex: PreToolUse hook; omp: extension) — restart the agent afterwards
+  unguard <agent...>    remove the DB guard hook
+  agents                list agents, config files, proxied servers and DB guard
   run <server> [--profile P] -- <command...>
                         run a command with the server's env, secrets decrypted (no .env files)
   import-env <server|profile:NAME> <file>
@@ -902,15 +906,22 @@ if (self && ['run', 'import-env', 'secrets', 'doctor', 'actions', 'action', 'dec
   if (cmd === 'install') each(install);
   if (cmd === 'uninstall') each(uninstall);
   if (cmd === 'skill') each(installSkill);
+  if (cmd === 'guard' || cmd === 'unguard') {
+    try { each(cmd === 'guard' ? installGuard : uninstallGuard); } catch (e) { console.error(e.message); process.exit(1); }
+  }
   if (cmd === 'project' || cmd === 'projects') {
     try { projectCli(cmd, ids); } catch (e) { console.error(e.message); process.exit(1); }
     process.exit(0);
   }
-  if (cmd === 'agents') { for (const a of agentStatus(loadConfig())) console.log(`${a.detected ? '●' : '○'} ${a.id.padEnd(12)} ${a.file}\n    proxied: ${a.proxied.join(', ') || '-'}  skill: ${a.skill ? 'yes' : 'no'}`); process.exit(0); }
+  if (cmd === 'agents') {
+    const guardText = (g) => (g === null ? 'n/a' : g ? 'yes' : 'no');
+    for (const a of agentStatus(loadConfig())) console.log(`${a.detected ? '●' : '○'} ${a.id.padEnd(12)} ${a.file}\n    proxied: ${a.proxied.join(', ') || '-'}  skill: ${a.skill ? 'yes' : 'no'}  db guard: ${guardText(guardInstalled(a.id))}`);
+    process.exit(0);
+  }
   if (cmd === 'setup') {
     const added = importFrom(ids.length ? ids : undefined);
     const targets = ids.length ? ids : AGENTS.filter((a) => a.detected()).map((a) => a.id);
-    for (const id of targets) { install(id); installSkill(id); }
+    for (const id of targets) { install(id); installSkill(id); if (guardTargets()[id]) installGuard(id); }
     console.log('imported:', added, '\ninstalled into:', targets.join(', '), '(backups *.bak-<ts>) — restart those agents');
     // Imported servers bring their passwords along in plaintext: move them (and old backups) to the vault once.
     try { printMigration(migrateAll()); } catch (e) { console.error(`secrets not migrated: ${e.message}`); }
