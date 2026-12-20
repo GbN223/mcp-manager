@@ -1,4 +1,7 @@
-# PeterGuard
+<p align="center">
+  <img src="public/peter-guard-logo.png" alt="PeterGuard logo" width="120" height="120">
+</p>
+<h1 align="center">PeterGuard</h1>
 
 Proxy + dashboard for MCP servers, shared by **omp, Claude Code, Codex and Antigravity**.
 
