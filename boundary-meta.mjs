@@ -73,18 +73,51 @@ export function resolveDataDir() {
 
 export const BOUNDARY_ACTIVE = WINDOWS && (process.env.MCPM_BOUNDARY === '1' || (!EXPLICIT_HOME && boundaryHomePresent()));
 
-let elevationCache;
-/** True when this process runs with an elevated (High/System integrity) Windows token. */
-export function isElevated() {
-  if (process.env[ELEVATED_ENV] === '1') return true;
-  if (!WINDOWS) return process.getuid?.() === 0;
-  if (elevationCache !== undefined) return elevationCache;
+let groupsCache;
+/** `whoami /groups` of this process's token (Windows), cached. */
+function tokenGroups() {
+  if (groupsCache !== undefined) return groupsCache;
   try {
     const r = spawnSync('whoami.exe', ['/groups'], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
-    const out = `${r.stdout || ''}\n${r.stderr || ''}`;
-    elevationCache = /S-1-16-(?:12288|16384)\b/.test(out) || /High Mandatory Level|System Mandatory Level/i.test(out);
-  } catch { elevationCache = false; }
-  return elevationCache;
+    groupsCache = `${r.stdout || ''}\n${r.stderr || ''}`;
+  } catch { groupsCache = ''; }
+  return groupsCache;
+}
+
+/** True when this process's own token is elevated (High/System integrity); ignores ELEVATED_ENV. */
+export function tokenElevated() {
+  if (!WINDOWS) return process.getuid?.() === 0;
+  const out = tokenGroups();
+  return /S-1-16-(?:12288|16384)\b/.test(out) || /High Mandatory Level|System Mandatory Level/i.test(out);
+}
+
+/** True when this process runs with an elevated (High/System integrity) Windows token. */
+export function isElevated() {
+  return process.env[ELEVATED_ENV] === '1' || tokenElevated();
+}
+
+/**
+ * The Windows account is in the local Administrators group: listed in its token whether enabled (elevated)
+ * or deny-only (UAC-filtered medium token), so the account can raise itself to High integrity.
+ */
+export function isAdminAccount() {
+  return WINDOWS && /\bS-1-5-32-544\b/.test(tokenGroups());
+}
+
+/**
+ * UAC settings that decide how hard elevation is: EnableLUA (0 = UAC off), ConsentPromptBehaviorAdmin
+ * (0 no prompt, 1/3 credentials, 2/4 consent, 5 consent for non-Windows binaries = default) and
+ * PromptOnSecureDesktop. Missing values take Windows defaults. null off Windows or when unreadable.
+ */
+export function readUacPolicy() {
+  if (!WINDOWS) return null;
+  const r = spawnSync('reg.exe', ['query', 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System'], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+  if (r.status !== 0 || !r.stdout) return null;
+  const val = (name, def) => {
+    const m = new RegExp(`^\\s*${name}\\s+REG_DWORD\\s+0x([0-9a-f]+)`, 'im').exec(r.stdout);
+    return m ? parseInt(m[1], 16) : def;
+  };
+  return { enableLUA: val('EnableLUA', 1), consentAdmin: val('ConsentPromptBehaviorAdmin', 5), secureDesktop: val('PromptOnSecureDesktop', 1) };
 }
 
 /** Ping the boundary broker on its named pipe. */

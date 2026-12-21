@@ -11,7 +11,7 @@ import { projectStatus } from './projects.mjs';
 import { verifyConfig } from './integrity.mjs';
 import { AGENTS, isProxied } from './agents.mjs';
 import { accessOf, dbTypeOf } from './databases.mjs';
-import { BOUNDARY_ACTIVE, boundaryDetected, isElevated, pingBroker } from './boundary-meta.mjs';
+import { BOUNDARY_ACTIVE, boundaryDetected, isAdminAccount, isElevated, pingBroker, readUacPolicy } from './boundary-meta.mjs';
 
 const DEFAULT_TIMEOUT = 30_000;
 const OUTPUT_MAX = 1024 * 1024; // characters of action output kept (the tail)
@@ -120,6 +120,58 @@ async function checkBoundary(cfg) {
   const broker = await pingBroker();
   if (!broker) return { check: 'boundary mode', status: 'fail', detail: 'elevated broker is not running; open PeterGuard or start the "PeterGuard Boundary" scheduled task' };
   return { check: 'boundary mode', status: 'pass', detail: 'elevated broker running; data, vault, guard state and approval popups are outside a medium-integrity agent token' };
+}
+
+/**
+ * How easily the agent's Windows account can climb over the UAC boundary, from the UAC settings (readUacPolicy)
+ * and whether the account is a local administrator. UAC is not a security boundary for admin accounts.
+ */
+export function checkUac(uac, admin) {
+  const check = 'boundary: account and UAC';
+  if (!uac) return { check, status: 'warn', detail: 'cannot read UAC settings (HKLM\\...\\Policies\\System); check them by hand' };
+  if (uac.enableLUA === 0) return { check, status: 'fail', detail: 'UAC is off (EnableLUA=0): every admin process runs with the full token, so Boundary Mode protects nothing' };
+  if (!admin) return { check, status: 'pass', detail: 'not an administrator account: elevation needs an administrator password' };
+  const fix = 'set UAC to ask for credentials: ConsentPromptBehaviorAdmin=1 with PromptOnSecureDesktop=1';
+  if (uac.consentAdmin === 0) return { check, status: 'fail', detail: `admin account elevates without any prompt (ConsentPromptBehaviorAdmin=0): an agent gets High integrity at will; ${fix}` };
+  const desktop = uac.secureDesktop === 0 ? '; prompts are not on the secure desktop (PromptOnSecureDesktop=0), so a program can click them' : '';
+  if (uac.consentAdmin === 5) return { check, status: 'warn', detail: `admin account at the default UAC level: auto-elevating Windows programs allow known silent UAC bypasses${desktop}; ${fix}` };
+  if (uac.consentAdmin === 2 || uac.consentAdmin === 4) return { check, status: 'warn', detail: `admin account: one "Yes" on a UAC prompt (which an agent can trigger) lifts it over the boundary${desktop}; ${fix}` };
+  return { check, status: desktop ? 'warn' : 'pass', detail: `admin account, elevation asks for credentials${desktop}` };
+}
+
+/** session-open events in broker log text since `sinceMs` whose agent-side proxy ran elevated, as server names. */
+export function elevatedSessions(logText, sinceMs) {
+  const servers = new Set();
+  for (const line of logText.split('\n')) {
+    if (!line.includes('"clientElevated":true')) continue;
+    try {
+      const e = JSON.parse(line);
+      if (e.event === 'session-open' && e.clientElevated === true && Date.parse(e.ts) >= sinceMs) servers.add(e.server);
+    } catch {}
+  }
+  return [...servers];
+}
+
+const ELEVATED_WINDOW_MS = 7 * 24 * 3600_000;
+const LOG_TAIL = 2 * 1024 * 1024;
+
+function checkElevatedAgents() {
+  const check = 'boundary: agent token';
+  let text = '';
+  try {
+    const file = path.join(DATA_DIR, 'boundary-broker.log');
+    const fd = fs.openSync(file, 'r');
+    try {
+      const size = fs.fstatSync(fd).size;
+      const len = Math.min(size, LOG_TAIL);
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, size - len);
+      text = buf.toString('utf8');
+    } finally { fs.closeSync(fd); }
+  } catch { return { check, status: 'skip', detail: 'no broker sessions logged yet' }; }
+  const servers = elevatedSessions(text, Date.now() - ELEVATED_WINDOW_MS);
+  if (servers.length) return { check, status: 'fail', detail: `an agent ran elevated ("Run as administrator") in the last 7 days (servers: ${servers.join(', ')}): it shares the broker's integrity level and can read the protected data. Start agents unelevated` };
+  return { check, status: 'pass', detail: 'no elevated agent sessions in the last 7 days' };
 }
 
 /** Agent configs that start a managed server (or any database MCP server) directly, without the proxy. */
@@ -238,7 +290,9 @@ function checkProjects(cfg) {
  */
 export async function doctor(cfg, names = []) {
   const targets = names.length ? names : Object.entries(cfg.servers || {}).filter(([, s]) => s.enabled !== false).map(([n]) => n);
-  const checks = [checkVault(cfg), ...(names.length ? [] : [checkPlaintext(cfg), checkIntegrity(), checkVaultMode(), checkSqlTls(cfg), checkSchemaNames(cfg), await checkBoundary(cfg), ...checkBypass(cfg)]),
+  const boundaryOn = BOUNDARY_ACTIVE || boundaryDetected() || cfg.policy?.securityMode === 'boundary';
+  const boundaryRisks = boundaryOn && !names.length ? [checkUac(readUacPolicy(), isAdminAccount()), checkElevatedAgents()] : [];
+  const checks = [checkVault(cfg), ...(names.length ? [] : [checkPlaintext(cfg), checkIntegrity(), checkVaultMode(), checkSqlTls(cfg), checkSchemaNames(cfg), await checkBoundary(cfg), ...boundaryRisks, ...checkBypass(cfg)]),
     ...(await Promise.all(targets.map((n) => probeServer(cfg, n)))), ...(names.length ? [] : checkProjects(cfg))];
   return { ok: !checks.some((c) => c.status === 'fail'), checks };
 }

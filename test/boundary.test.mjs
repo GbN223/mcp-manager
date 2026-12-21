@@ -85,7 +85,7 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
     const r = (await rpc('tools/call', { name, arguments: args })).result;
     return { error: !!r.isError, text: r.content[0].text };
   };
-  sock.write(JSON.stringify({ mcpManager: 'boundary', v: 1, server: 'fake' }) + '\n');
+  sock.write(JSON.stringify({ mcpManager: 'boundary', v: 1, server: 'fake', elevated: true }) + '\n');
   await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } });
   assert.deepEqual((await rpc('tools/list')).result.tools.map((t) => t.name), ['read', 'write']);
   assert.deepEqual(await call('read', {}), { error: false, text: 'ran read' });
@@ -98,6 +98,25 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   sock.destroy();
   await new Promise((r) => setTimeout(r, 200));
   await new Promise((resolve) => broker.close(resolve));
+  // The elevated agent-side proxy is logged, and doctor's reader finds it.
+  const { elevatedSessions } = await import('../actions.mjs');
+  assert.deepEqual(elevatedSessions(fs.readFileSync(path.join(HOME, 'boundary-broker.log'), 'utf8'), Date.now() - 60_000), ['fake']);
+});
+
+test('doctor UAC check: UAC off and silent elevation fail, default level and consent warn, credentials and standard users pass', async () => {
+  const { checkUac, elevatedSessions } = await import('../actions.mjs');
+  const uac = (enableLUA, consentAdmin, secureDesktop = 1) => ({ enableLUA, consentAdmin, secureDesktop });
+  assert.equal(checkUac(uac(0, 1), false).status, 'fail');
+  assert.equal(checkUac(uac(1, 0), true).status, 'fail');
+  assert.equal(checkUac(uac(1, 5), true).status, 'warn');
+  assert.equal(checkUac(uac(1, 2), true).status, 'warn');
+  assert.equal(checkUac(uac(1, 1), true).status, 'pass');
+  assert.equal(checkUac(uac(1, 1, 0), true).status, 'warn');
+  assert.equal(checkUac(uac(1, 0), false).status, 'pass');
+  assert.equal(checkUac(null, true).status, 'warn');
+  const old = JSON.stringify({ ts: new Date(Date.now() - 8 * 86400_000).toISOString(), event: 'session-open', server: 'a', clientElevated: true });
+  const unelevated = JSON.stringify({ ts: new Date().toISOString(), event: 'session-open', server: 'b' });
+  assert.deepEqual(elevatedSessions(`${old}\n${unelevated}\nnot json "clientElevated":true\n`, Date.now() - 7 * 86400_000), []);
 });
 
 test('boundary metadata: normal mode is off and never points at a protected dir without a pointer/dir', async () => {

@@ -47,7 +47,7 @@ export function startBroker({ home = process.env.MCP_MANAGER_HOME || boundaryHom
       try { socket.destroy(); } catch {}
       closeSession();
     };
-    const openWorker = (serverName) => {
+    const openWorker = (serverName, clientElevated) => {
       opened = true;
       if (active >= MAX_SESSIONS) return fail('Boundary Mode: too many active proxy sessions');
       const env = { ...process.env, MCP_MANAGER_HOME: dataHome, MCPM_BOUNDARY: '1', MCP_MANAGER_BOUNDARY_WORKER: '1' };
@@ -59,7 +59,7 @@ export function startBroker({ home = process.env.MCP_MANAGER_HOME || boundaryHom
       } catch (e) { return fail(`Boundary Mode: could not start proxy worker (${e.message})`); }
       worker = child;
       active++;
-      log('session-open', { server: serverName, pid: child.pid, active });
+      log('session-open', { server: serverName, pid: child.pid, active, ...(clientElevated ? { clientElevated: true } : {}) });
       readline.createInterface({ input: child.stdout }).on('line', (line) => {
         if (!socket.destroyed) { try { socket.write(line + '\n'); } catch {} }
       });
@@ -91,7 +91,7 @@ export function startBroker({ home = process.env.MCP_MANAGER_HOME || boundaryHom
             return;
           }
           if (msg?.mcpManager !== 'boundary' || msg.v !== 1 || !validServer(msg.server)) return fail('Boundary Mode: bad handshake');
-          openWorker(msg.server);
+          openWorker(msg.server, msg.elevated === true);
           if (closed) return;
           continue;
         }

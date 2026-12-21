@@ -147,7 +147,8 @@ elevated process (High integrity) while agents stay at medium integrity:
 - a per-user logon scheduled task `PeterGuard Boundary <id>` (`RunLevel Highest`) starts the broker. YOLO is rejected and
   forced off while Boundary Mode is on (`policy.securityMode: "boundary"`), so approval popups stay on the trusted side;
   dashboard `PUT /api/policy` refuses `yolo: true` in Boundary Mode;
-- `doctor` adds a `boundary mode` check (protected dir active, process elevated, broker reachable).
+- `doctor` adds a `boundary mode` check (protected dir active, process elevated, broker reachable), plus the two
+  checks in *Administrator accounts* below.
 
 Setup from the dashboard: **Approvals tab → Policy → Security boundary → Enable Boundary Mode** (or **Disable
 Boundary Mode**). Windows shows the UAC prompt; PeterGuard moves the data, locks/unlocks the ACLs, starts/stops the
@@ -164,6 +165,30 @@ DB guard), it can use tools exposed through the proxy but cannot read the vault/
 held calls, and the named pipe accepts local connections from any process of the same user (the guard still decides
 each call in the elevated worker). Enabling requires a normal (non-`MCP_MANAGER_HOME`) Windows data dir; a locked
 passphrase vault must be unlocked when enabling/disabling so the config can be re-signed.
+
+**Administrator accounts.** Boundary Mode rests on UAC, and Microsoft does not treat UAC as a security boundary for
+an administrator account: the agent's medium token is filtered, but the account can raise itself to High integrity.
+That can happen through a known silent UAC bypass (auto-elevating Windows programs, at the default UAC level), through
+a UAC prompt that the agent triggers and you approve with one click, or because the agent was started with "Run as
+administrator" or UAC is off. At High integrity the agent can read the vault, edit policy and approve its own calls.
+`doctor` reports:
+
+| Check | Fail | Warn | Pass |
+|---|---|---|---|
+| `boundary: account and UAC` | UAC off (`EnableLUA=0`); admin elevates without a prompt (`ConsentPromptBehaviorAdmin=0`) | admin at the default level (`5`) or one-click consent (`2`/`4`); prompts off the secure desktop (`PromptOnSecureDesktop=0`); settings unreadable | admin asked for credentials (`1`/`3`) |
+| `boundary: agent token` | an agent-side proxy ran elevated in the last 7 days (logged by the broker) | | no elevated sessions |
+
+The agent-side proxy reports its own token in the pipe handshake. An agent that is already elevated could hide this,
+but by then it has crossed the boundary. The check exists to catch a misconfigured launch.
+
+Boundary Mode runs the broker as the same Windows account at High integrity, so that account must be an
+administrator; the setting that matters is how elevation is granted. To fix:
+1. Set UAC to ask for credentials on the secure desktop (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`:
+   `ConsentPromptBehaviorAdmin=1`, `PromptOnSecureDesktop=1`; Local Security Policy → "Behavior of the elevation prompt
+   for administrators in Admin Approval Mode" → *Prompt for credentials on the secure desktop*). Silent bypasses then
+   stop, and an agent-triggered prompt needs your password, not one click.
+2. Never start an agent, terminal or IDE elevated.
+3. Keep the database login limited to what it needs: that holds even if the boundary is crossed.
 
 ## DB guard (agents use the database only through PeterGuard)
 `node dashboard.mjs guard <agent...>` (also done by `setup`) hooks the agent's shell and eval tools: a call is

@@ -2,7 +2,7 @@
 // proxy.mjs stops touching data/secrets and simply bridges stdio JSON-RPC to the elevated broker.
 import net from 'node:net';
 import readline from 'node:readline';
-import { BOUNDARY_APPLICABLE, PIPE_NAME, boundaryHomePresent, readBoundaryPointer } from './boundary-meta.mjs';
+import { BOUNDARY_APPLICABLE, PIPE_NAME, boundaryHomePresent, readBoundaryPointer, tokenElevated } from './boundary-meta.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -50,7 +50,8 @@ export async function maybeBridge(name) {
     sock.on('error', (e) => { process.stderr.write(`[proxy] boundary pipe error: ${e.message}\n`); finish(); });
     sock.on('end', finish);
   });
-  sock.write(JSON.stringify({ mcpManager: 'boundary', v: 1, server: name }) + '\n');
+  // elevated: the agent itself runs at High integrity, which voids the boundary; the broker logs it for doctor.
+  sock.write(JSON.stringify({ mcpManager: 'boundary', v: 1, server: name, elevated: tokenElevated() }) + '\n');
   const stdin = readline.createInterface({ input: process.stdin });
   stdin.on('line', (line) => { try { sock.write(line + '\n'); } catch {} });
   stdin.on('close', () => { try { sock.end(); } catch {} });
