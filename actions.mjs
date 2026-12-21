@@ -5,8 +5,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { ROOT, expandRoot, serverSpec, spawnCommand } from './lib.mjs';
-import { readSecrets, refId, serverEnv } from './vault.mjs';
+import { liveAgentPlaintext, plainSecrets, plaintextBackups } from './secrets-migrate.mjs';
+import { readSecrets, refId, serverEnv, vaultMode } from './vault.mjs';
 import { projectStatus } from './projects.mjs';
+import { verifyConfig } from './integrity.mjs';
+import { AGENTS, isProxied } from './agents.mjs';
+import { accessOf, dbTypeOf } from './databases.mjs';
+import { BOUNDARY_ACTIVE, boundaryDetected, isElevated, pingBroker } from './boundary-meta.mjs';
 
 const DEFAULT_TIMEOUT = 30_000;
 const OUTPUT_MAX = 1024 * 1024; // characters of action output kept (the tail)
@@ -43,6 +48,67 @@ function checkVault(cfg) {
   if (missing.length) return { check: 'vault', status: 'fail', detail: `missing: ${missing.map(([id, users]) => `${id} (${users.join(', ')})`).join('; ')}` };
   return { check: 'vault', status: 'pass', detail: `${refs.size} reference(s) resolve` };
 }
+
+// ---------- tamper resistance: what an agent with a shell could use to get around the proxy ----------
+function checkIntegrity() {
+  const { state } = verifyConfig();
+  const detail = {
+    ok: 'signed by PeterGuard',
+    unsigned: 'not signed yet: open the dashboard (it signs the config on start)',
+    locked: 'vault locked: cannot check until it is unlocked',
+    tampered: 'changed outside PeterGuard: proxies keep the last signed settings; accept or revert it on the dashboard',
+  }[state];
+  return { check: 'config signature', status: state === 'ok' ? 'pass' : state === 'locked' ? 'skip' : state === 'unsigned' ? 'warn' : 'fail', detail };
+}
+
+function checkPlaintext(cfg) {
+  const found = [...plainSecrets(cfg).map(([, k, scope]) => `config.json ${scope}/${k}`), ...plaintextBackups().map((b) => `${b.file} (${b.count})`)];
+  const live = liveAgentPlaintext();
+  if (found.length) return { check: 'plaintext secrets', status: 'fail', detail: `readable by any program: ${found.join(', ')}. Run: node dashboard.mjs secrets migrate` };
+  if (live.length) return { check: 'plaintext secrets', status: 'warn', detail: `in agent configs, for servers not run through PeterGuard: ${live.join(', ')}` };
+  return { check: 'plaintext secrets', status: 'pass', detail: 'config.json and backups hold vault references only' };
+}
+
+function checkVaultMode() {
+  const mode = vaultMode();
+  if (mode === 'passphrase') return { check: 'vault protection', status: 'pass', detail: 'passphrase: secrets and the config signing key are out of reach while locked' };
+  if (mode === 'none') return { check: 'vault protection', status: 'skip', detail: 'no vault yet' };
+  return { check: 'vault protection', status: 'warn', detail: 'OS credential store: any program running as you (an agent with a shell too) can read every secret and the config signing key. Set a passphrase in the Vault tab' };
+}
+
+async function checkBoundary(cfg) {
+  const mode = cfg.policy?.securityMode;
+  const on = boundaryDetected() || mode === 'boundary';
+  if (!on) return { check: 'boundary mode', status: 'skip', detail: 'off: same-user agent shares your Windows token (run: node dashboard.mjs boundary enable)' };
+  if (!BOUNDARY_ACTIVE) return { check: 'boundary mode', status: 'fail', detail: 'policy says boundary but the protected data dir is not active; run: node dashboard.mjs boundary enable' };
+  if (!isElevated()) return { check: 'boundary mode', status: 'warn', detail: 'this process is not elevated; management commands must run elevated' };
+  const broker = await pingBroker();
+  if (!broker) return { check: 'boundary mode', status: 'fail', detail: 'elevated broker is not running; open PeterGuard or start the "PeterGuard Boundary" scheduled task' };
+  return { check: 'boundary mode', status: 'pass', detail: 'elevated broker running; data, vault, guard state and approval popups are outside a medium-integrity agent token' };
+}
+
+/** Agent configs that start a managed server (or any database MCP server) directly, without the proxy. */
+function checkBypass(cfg) {
+  const out = [];
+  for (const a of AGENTS) {
+    let servers;
+    try { servers = a.detected() ? a.read() : {}; } catch { continue; }
+    const direct = [], db = [];
+    for (const [n, s] of Object.entries(servers)) {
+      if (s.remote || isProxied(s)) continue;
+      if (Object.hasOwn(cfg.servers || {}, n)) direct.push(n);
+      else if (dbTypeOf(s)) db.push(n);
+    }
+    if (direct.length) out.push({ check: `bypass ${a.id}`, status: 'fail', detail: `${direct.join(', ')} run directly, without masking, policy or logs (${a.file}): click "Install proxy" in the Agents tab` });
+    if (db.length) out.push({ check: `bypass ${a.id}`, status: 'warn', detail: `database MCP server(s) not managed by PeterGuard: ${db.join(', ')} (${a.file})` });
+  }
+  return out.length ? out : [{ check: 'bypass', status: 'pass', detail: 'every managed server runs through the proxy' }];
+}
+
+// 'CAN_WRITE_YES' when the login holds a database-level write right (directly or through a role such as
+// db_datawriter / db_owner); read-only for the MCP server's checker, so it runs in read-only mode.
+const WRITE_PERMS_SQL = `SELECT CASE WHEN HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'INSERT') = 1 OR HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'UPDATE') = 1
+  OR HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'DELETE') = 1 OR HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'ALTER') = 1 THEN 'CAN_WRITE_YES' ELSE 'CAN_WRITE_NO' END AS w`;
 
 /**
  * Start a server, run the MCP handshake and tools/list (plus `SELECT 1` through execute_sql_query
@@ -92,10 +158,18 @@ async function probeServer(cfg, name) {
     send({ method: 'notifications/initialized' });
     const tools = (await request('tools/list', {}))?.tools ?? [];
     let detail = `${tools.length} tools`;
-    if (name === cfg.sql?.server) {
+    if (name === cfg.sql?.server && tools.some((t) => t.name === 'execute_sql_query')) {
       const r = await request('tools/call', { name: 'execute_sql_query', arguments: { query: 'SELECT 1 AS ok' } });
       if (r?.isError) return fail(`${detail}; SELECT 1 failed: ${(r.content || []).map((c) => c.text ?? '').join(' ').trim()}`);
       detail += '; SELECT 1 ok';
+    }
+    // Access "Read only" is a switch an agent with a shell could flip; the login's own grants are not.
+    const acc = accessOf(cfg.servers[name], spec.env);
+    if (acc?.type === 'mssql' && acc.level === 'read' && tools.some((t) => t.name === 'mssql_query')) {
+      const r = await request('tools/call', { name: 'mssql_query', arguments: { query: WRITE_PERMS_SQL } });
+      const text = (r?.content || []).map((c) => c.text ?? '').join(' ');
+      if (text.includes('CAN_WRITE_YES')) return { check, status: 'warn', detail: `${detail}; access is Read only but this login can write (INSERT/UPDATE/DELETE/ALTER): only PeterGuard's switch stops writes. Use a login with read permissions only` };
+      detail += text.includes('CAN_WRITE_NO') ? '; login is read-only' : '; write permissions could not be checked';
     }
     return { check, status: 'pass', detail };
   } catch (e) {
@@ -123,11 +197,14 @@ function checkProjects(cfg) {
 
 /**
  * Health report: vault references, each enabled server (or `names`) started and listed, project
- * host files. Returns { ok, checks: [{ check, status: 'pass'|'fail'|'skip', detail }] }.
+ * host files, plus what an agent with a shell could use to get around the proxy (config signature,
+ * vault protection, agent configs that skip the proxy, database logins that can write).
+ * Returns { ok, checks: [{ check, status: 'pass'|'warn'|'fail'|'skip', detail }] }; warnings do not fail.
  */
 export async function doctor(cfg, names = []) {
   const targets = names.length ? names : Object.entries(cfg.servers || {}).filter(([, s]) => s.enabled !== false).map(([n]) => n);
-  const checks = [checkVault(cfg), ...(await Promise.all(targets.map((n) => probeServer(cfg, n)))), ...(names.length ? [] : checkProjects(cfg))];
+  const checks = [checkVault(cfg), ...(names.length ? [] : [checkPlaintext(cfg), checkIntegrity(), checkVaultMode(), await checkBoundary(cfg), ...checkBypass(cfg)]),
+    ...(await Promise.all(targets.map((n) => probeServer(cfg, n)))), ...(names.length ? [] : checkProjects(cfg))];
   return { ok: !checks.some((c) => c.status === 'fail'), checks };
 }
 

@@ -3,14 +3,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { BOUNDARY_ACTIVE, resolveDataDir } from './boundary-meta.mjs';
 
 export const ROOT = path.dirname(fileURLToPath(import.meta.url));
 // User data lives outside the code folder so git pull / plugin updates never touch it.
-export const DATA_DIR = process.env.MCP_MANAGER_HOME || path.join(os.homedir(), '.mcp-manager');
+// In Windows Boundary Mode (see boundary-meta.mjs) it lives in the elevated-only ProgramData folder.
+export { BOUNDARY_ACTIVE };
+export const DATA_DIR = resolveDataDir();
 export const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 export const LOG_DIR = path.join(DATA_DIR, 'logs');
 // Env names whose values are secrets: kept in the vault, shown as *** (not KEYS lists or CONNECT_TIMEOUT).
-export const SECRET_RE = /(PASS|PWD|SECRET|TOKEN|KEY(?!S)|AUTH|CREDENTIAL|CONN_?STR|CONNECTION_?STRING)/i;
+export const SECRET_RE = /(PASS|PWD|SECRET|TOKEN|KEY(?!S)|AUTH|CREDENTIAL|CONN_?STR|CONNECTION_?STRING|DATABASE_UR[IL])/i;
 // Owner-only permissions on POSIX for config (passwords), logs and the dashboard token; Windows uses the profile ACL.
 export const DIR_MODE = 0o700;
 export const FILE_MODE = 0o600;
@@ -22,31 +25,47 @@ export const DEFAULT_CONFIG = {
   logMaxChars: 200000,
   logRetentionDays: 90, // older call logs are deleted by the dashboard
   servers: {},
-  sql: { server: 'sql-server', active: '', profiles: {} },
+  sql: { server: 'sql-server', active: '', profiles: {}, hideAll: [] },
   // Built-in rules (mask.mjs) cover emails, phones, names, addresses, IDs, cards, VINs, secrets;
   // columns: extra words masked as PII; keep: words never masked; patterns: regex -> replacement.
   mask: { enabled: true, columns: ['sdt', 'cmnd', 'cccd'], keep: [], patterns: [] },
   // Tool calls: writes = what non-read-only tools get without a rule (allow | ask | deny); rules = { server, tool, action }
   // ("*" = any); quarantine = hide new/changed tool definitions until approved; validate = check arguments against inputSchema.
-  policy: { writes: 'allow', rules: [], quarantine: true, validate: true },
+  // yolo is intentionally available only in local mode; it bypasses approval for development servers.
+  // Quarantine is opt-in: normal use approves calls, not every tools/list catalog entry.
+  // Set true when newly discovered tool definitions must be reviewed first.
+  policy: { writes: 'ask', rules: [], quarantine: false, validate: true, yolo: false },
   // Passphrase vault: an unlock lasts while the dashboard runs, at most this long.
   vault: { lockAfterHours: 12 },
   // Agent configs: off | warn (doctor and dashboard flag MCP entries that bypass MCP Manager) | enforce (pulled back every minute).
   exclusive: 'off',
 };
 
-export function loadConfig() {
-  if (!fs.existsSync(CONFIG_PATH)) return structuredClone(DEFAULT_CONFIG);
-  const c = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
-  return { ...structuredClone(DEFAULT_CONFIG), ...c, sql: { ...DEFAULT_CONFIG.sql, ...c.sql }, mask: { ...DEFAULT_CONFIG.mask, ...c.mask }, policy: { ...structuredClone(DEFAULT_CONFIG.policy), ...c.policy }, vault: { ...DEFAULT_CONFIG.vault, ...c.vault } };
+/** Config object as code uses it: stored values over the defaults. */
+export function normalizeConfig(c = {}) {
+  const out = { ...structuredClone(DEFAULT_CONFIG), ...c, sql: { ...DEFAULT_CONFIG.sql, ...c.sql }, mask: { ...DEFAULT_CONFIG.mask, ...c.mask }, policy: { ...structuredClone(DEFAULT_CONFIG.policy), ...c.policy }, vault: { ...DEFAULT_CONFIG.vault, ...c.vault } };
+  // Configs saved under the old defaults (allow everything, quarantine tools) would never ask for a call.
+  // Upgrade that untouched combination once so query calls go through approval.
+  const p = c.policy || {};
+  if (p.writes === 'allow' && p.quarantine === true && Array.isArray(p.rules) && p.rules.length === 0 && p.yolo !== true) {
+    out.policy = { ...out.policy, writes: 'ask', quarantine: false };
+  }
+  return out;
 }
 
-export function saveConfig(c) {
+/** The config file as stored, unverified; integrity.mjs `trustedConfig` is what servers must run with. */
+export function loadConfig() {
+  if (!fs.existsSync(CONFIG_PATH)) return structuredClone(DEFAULT_CONFIG);
+  return normalizeConfig(JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')));
+}
+
+/** Atomic owner-only write; PeterGuard's own saves go through integrity.mjs `saveConfig`, which signs. */
+export function writeConfigFile(c, file = CONFIG_PATH) {
   fs.mkdirSync(DATA_DIR, { recursive: true, mode: DIR_MODE });
-  const tmp = CONFIG_PATH + '.tmp';
+  const tmp = file + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(c, null, 2), { mode: FILE_MODE });
   fs.chmodSync(tmp, FILE_MODE); // mode is ignored when tmp already existed
-  fs.renameSync(tmp, CONFIG_PATH);
+  fs.renameSync(tmp, file);
 }
 
 // Built-in servers live in this folder; config paths say {{MCP_MANAGER_ROOT}} so a moved checkout keeps working.

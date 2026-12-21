@@ -1,6 +1,12 @@
-# MCP Manager
+<p align="center">
+  <img src="public/peter-guard-logo.png" alt="PeterGuard logo" width="120" height="120">
+</p>
+<h1 align="center">PeterGuard</h1>
 
 Proxy + dashboard for MCP servers, shared by **omp, Claude Code, Codex and Antigravity**.
+
+> Internal file names, the `mcp-manager` CLI/package name, `~/.mcp-manager` data folder and the `MCP_MANAGER_HOME`
+> environment variable keep the old identifier for compatibility with existing installs.
 
 - See every tool call: the SQL a database MCP ran and the rows it returned, **before** the data reaches the AI provider.
 - Mask sensitive data before it leaves the machine: one engine, keyed tokens that keep equality (`EMAIL_1a2b3c4d5e`).
@@ -8,7 +14,8 @@ Proxy + dashboard for MCP servers, shared by **omp, Claude Code, Codex and Antig
 - Add/edit/enable MCP servers once; install them into any agent, user-level or per repo (`.mcp.json`, `.opencode`, `.codex`, `.grok`, `.zcode`).
 - Keep server secrets (passwords, tokens) in an encrypted vault instead of `.env` files or agent configs; run any other command with the same env (`run`, configured `actions`).
 - `doctor`: vault, every server's handshake (and `SELECT 1` on the SQL server), per-repo host registrations.
-- Guard every call: allow/ask/deny policies with held calls you approve on the dashboard, quarantine of new or changed tool definitions, argument checks against each tool's JSON Schema.
+- Guard every call: allow/ask/deny policies with held calls you approve on the dashboard, native approval dialogs, argument checks against each tool's JSON Schema.
+- Boundary Mode (Windows): put config, vault, guard state, logs, dashboard token and approval dialogs behind the UAC integrity boundary so same-user agents at medium integrity cannot read secrets, self-approve or edit policy.
 - Health: calls, errors, blocked calls and p50/p95 latency per tool, exportable as JSON/CSV; call logs kept `logRetentionDays` (90).
 
 ```
@@ -32,6 +39,12 @@ Windows: double-click **Setup.cmd** instead (also creates a Desktop shortcut).
 
 `setup` imports stdio MCP servers from the agents' configs, points those agents at the proxy, and installs the `mcp-manager` skill. Restart the agents afterwards. Keep the folder where it is: agent configs reference `proxy.mjs` by absolute path.
 
+It then runs `secrets migrate` once: passwords, tokens and keys the import brought into `config.json` move to the
+vault, and so do the ones left in backups (`<agent config>.bak-*`, `~/.mcp-manager/config.json.bak*`): each value
+goes to the vault (reusing an entry with the same value, else `backups/<file>/<KEY>`) and the backup keeps
+`vault:<id>`. Live agent configs of servers that PeterGuard does not run are only listed, since an agent cannot
+read vault references. Running it again finds nothing; the report shows names, never values.
+
 Update: `git pull && npm install --omit=dev` — your data in `~/.mcp-manager/` is untouched.
 
 ### Claude Code plugin (optional: `/mcp-manager` command + skill)
@@ -42,8 +55,27 @@ claude plugin install mcp-manager@mcp-manager
 Still run `setup` from the cloned folder so the proxy path stays stable across plugin updates.
 
 ## Daily use
-- Dashboard: Desktop shortcut **MCP Manager**, `Open MCP Manager.cmd`, `./open.sh` or `node dashboard.mjs open`. Each run creates a new access code (stored in `~/.mcp-manager/dashboard.token`) and opens the link that carries it; `serve` prints that link instead. Other programs and users on the machine cannot use the dashboard API without it.
+- Dashboard: Desktop shortcut **PeterGuard**, `Open PeterGuard.cmd`, `./open.sh` or `node dashboard.mjs open`. Each run creates a new access code (stored in `~/.mcp-manager/dashboard.token`) and opens the link that carries it; `serve` prints that link instead. Other programs and users on the machine cannot use the dashboard API without it.
 - Tabs: **Call log** (arguments / sent to AI, results shown as tables), **Agents** (install/uninstall per agent; per-repo **Projects**), **MCP servers**, **SQL profiles**, **Data masking**, **Tools** (doctor, actions).
+
+## Databases and access
+**MCP servers → + Add database** picks a type (SQL Server/Azure SQL, PostgreSQL, MySQL/MariaDB, MongoDB, SQLite),
+fills in suggested values (port, SSL, default user…), marks required fields, and stores passwords and connection
+strings in the vault. PostgreSQL and SQLite run through `uvx` ([uv](https://docs.astral.sh/uv/)); the rest through `npx`.
+
+**Access** (server card, or per profile in **SQL profiles**) sets the package's own switch, enforced by that server:
+
+| Type | Read only | Confirm each write | Read & write |
+|---|---|---|---|
+| SQL Server | `MSSQL_READ_ONLY=true` | `MSSQL_READ_ONLY=false`, `MSSQL_WRITE_CONFIRMATION=elicit` | `MSSQL_READ_ONLY=false` |
+| PostgreSQL | `--access-mode=restricted` | — | `--access-mode=unrestricted` |
+| MySQL | `ALLOW_INSERT/UPDATE/DELETE_OPERATION=false` | — | `…=true` |
+| MongoDB | `MDB_MCP_READ_ONLY=true` | — | `MDB_MCP_READ_ONLY=false` |
+
+A change applies when the server restarts (new agent session, or a profile switch). **Approval** on any server
+card adds the policy rule `server | * | allow|ask|deny` (see Call guard), e.g. for SQLite, which has no read-only switch.
+For SQL Server, **Databases** on a profile chooses what that one profile reaches: all databases the login can open
+(`MSSQL_ALLOWED_DATABASES` unset; tools pick one with their `database` argument), only its default database, or a list.
 
 ## Built-in SQL server
 `servers/sql-server/main.mjs` (formerly the `@gbn223/dba-workflow` plugin). Configure it as a server named like
@@ -63,13 +95,103 @@ keys become `[REDACTED]`; emails, AU/VN phones and Luhn-valid card numbers insid
 tab): extra column words (masked as `PII_…`), keep words (never masked), regex patterns (applied last). The HMAC key
 is the vault entry `mask/hmac-key`, created on first use; tokens already masked are never masked again.
 
+**Hidden schema names** (Data masking tab, `mask.hide`): listed tables and columns reach the AI as keyed aliases
+— `Customer.Salary` → `t_3fa1c2.c_money_91bc07` — in results, keys, errors and definitions; the AI's tool calls
+are mapped back to the real names before the server, the guard and the call log see them. Lines: `Table`,
+`Table.Column`, `.Column` (any table), optional `:hint` (`date`, `money`, `id`, `flag`, `text`; guessed from the
+name otherwise). The agent's own reply to you still carries aliases (PeterGuard never sees it): paste it into
+*Decode* on that tab or run `node dashboard.mjs decode [file]`. Only whole names are replaced; names built inside
+dynamic SQL strings are not caught. Opaque names cost the AI accuracy, so hide only what is sensitive.
+
+**Hide all** (SQL profiles tab, per profile, `sql.hideAll`): every table and column name of that profile's
+database is hidden, without listing them. On the session's first call with that profile the proxy reads the names
+from `INFORMATION_SCHEMA` (not shown to the AI) and keeps them for the session; SQL keywords and names under 3
+characters stay readable. If the names cannot be read the call is refused. Names of other databases referenced by
+three-part names are not covered. Decode knows these names too (`~/.mcp-manager/schema-names/`).
+
 ## Call guard
 Settings in the Approvals tab (`policy` in config.json); running proxies apply changes within ~1 s.
-- **Policy**: rules `server | tool | allow|ask|deny` (`*` = any; server+tool beats server+`*` beats `*`+tool). Without a rule, tools the server marks `readOnlyHint` are allowed and every other tool gets `writes` (default `allow`).
-- **Held calls**: an `ask` call is not run; the agent is told to ask you. Approve once (that exact call, same arguments, retried within 10 minutes) or deny it in the Approvals tab.
-- **Quarantine**: the first tool listing of a server is trusted; afterwards a new tool, or one whose name, description, schemas or annotations changed, is hidden until you approve that exact definition.
+- **Policy**: rules `server | tool | allow|ask|deny` (`*` = any; server+tool beats server+`*` beats `*`+tool). Without a rule, metadata tools the server marks `readOnlyHint` (e.g. `list_tables`, `describe_table`) are allowed and every other tool gets `writes` (default `ask`). The hint is not trusted for any call that carries a query/sql/statement/command text: every SQL query call asks.
+- **Held calls**: an `ask` call is not run until you decide it. On Windows local mode a native dialog opens for that exact call; managed mode decides only in the Approvals tab. Approval is never delegated to MCP elicitation (the agent could answer it itself). The agent is told to ask you, and retries the exact call within 10 minutes. Choices:
+  - *Approve once*: that exact call (same arguments).
+  - *Same kind, this session*: later calls of that tool whose arguments have the same shape — query/sql/statement/command text with literals, comments and spacing ignored (`WHERE id = 5` ≈ `WHERE id = 7`), other values by type only.
+  - *All from this session*: every `ask` call of that server from that agent session.
+  - *Deny*.
+  Session approvals end with the session; while it runs, the Approvals tab lists them (*Session approvals*) with *Revoke* per kind and *Revoke all*: the session is asked again on its next call. `session-approval` events show in the call log.
+- **Tool catalog**: `tools/list` is never hidden or put up for approval; only tool calls are gated.
 - **Validation**: arguments that do not match the tool's `inputSchema` are refused before the server sees them.
-State: `~/.mcp-manager/guard/` (`approvals/`, `catalog/<server>.json`).
+State: `~/.mcp-manager/guard/` (`approvals/`, `sessions/`, `catalog/<server>.json`).
+
+## Config integrity (an agent editing the settings)
+An agent with a shell runs as you and can edit `~/.mcp-manager/config.json` directly, e.g. to switch Access to
+write or turn masking off. Every save PeterGuard makes signs the file (HMAC-SHA256, key `config/hmac-key` in the
+vault) and keeps the signed copy in `config.trusted.json`. A change made anywhere else:
+- is **not applied**: running proxies keep their settings, a new session starts with the last signed copy (and
+  refuses to start when there is none); doctor and actions also run only signed settings;
+- is logged (`config-tampered`) and shown at the top of the dashboard with a diff (secret values as `***`);
+- blocks saving until you **Revert** (restore the signed copy) or **Accept** it (only if you made it).
+
+A config written before this check existed is signed when the dashboard starts. In local mode the limits, which
+`doctor` reports, are:
+- the signature is as safe as the vault: in OS-credential-store mode any program of your user can read the key
+  (and every secret). With a passphrase the key is out of reach while the vault is locked;
+- the dashboard API works for whoever can read `dashboard.token`;
+- an agent can still start a database client itself or edit its own MCP config. Doctor lists agent configs that run
+  a managed server without the proxy, plaintext secrets in config.json, and SQL Server logins that can write while
+  the connection is Read only. The real barrier is a database login with read permissions only.
+
+**Boundary Mode** (Windows) closes the same-user access to PeterGuard's state by putting the trusted side in an
+elevated process (High integrity) while agents stay at medium integrity:
+- data (config, vault, secrets, guard state, logs, dashboard token) moves from `~/.mcp-manager` to
+  `C:\ProgramData\MCP-Manager\<id>\data`, owned by Administrators/SYSTEM with only SYSTEM + Administrators ACEs;
+  `~/.mcp-manager-boundary.json` is a public pointer (no secrets) telling the agent's `proxy.mjs` to bridge to the broker;
+- an elevated broker listens on `\\.\pipe\mcp-manager-boundary-<id>` and spawns the real proxy/MCP servers/guard/popup
+  in its elevated token. Agent-facing `proxy.mjs` becomes a thin stdio→pipe bridge and fails closed when the broker is down;
+- the dashboard and management CLI commands self-relaunch elevated through UAC; the dashboard opens the browser at medium
+  integrity via the desktop shell;
+- a per-user logon scheduled task `PeterGuard Boundary <id>` (`RunLevel Highest`) starts the broker. YOLO is rejected and
+  forced off while Boundary Mode is on (`policy.securityMode: "boundary"`), so approval popups stay on the trusted side;
+  dashboard `PUT /api/policy` refuses `yolo: true` in Boundary Mode;
+- `doctor` adds a `boundary mode` check (protected dir active, process elevated, broker reachable).
+
+Setup from the dashboard: **Approvals tab → Policy → Security boundary → Enable Boundary Mode** (or **Disable
+Boundary Mode**). Windows shows the UAC prompt; PeterGuard moves the data, locks/unlocks the ACLs, starts/stops the
+broker and reopens the dashboard automatically. The same actions are available on the CLI (asks for UAC or run in an
+elevated terminal):
+```sh
+node dashboard.mjs boundary enable    # move data, lock ACLs, register logon task, start broker
+node dashboard.mjs boundary status    # state, broker ping, data dir, pipe, securityMode
+node dashboard.mjs boundary disable   # stop task/broker, move data back, restore ACLs/ownership/keyring
+```
+Restart running agent sessions after enabling or disabling so their MCP proxies reconnect. Boundary Mode still has
+limits: an agent can edit its own MCP config to call a database client directly (keep the DB login read-only and use the
+DB guard), it can use tools exposed through the proxy but cannot read the vault/config/guard files or approve its own
+held calls, and the named pipe accepts local connections from any process of the same user (the guard still decides
+each call in the elevated worker). Enabling requires a normal (non-`MCP_MANAGER_HOME`) Windows data dir; a locked
+passphrase vault must be unlocked when enabling/disabling so the config can be re-signed.
+
+## DB guard (agents use the database only through PeterGuard)
+`node dashboard.mjs guard <agent...>` (also done by `setup`) hooks the agent's shell and eval tools: a call is
+refused, with a message telling the agent to use the MCP tools, when it
+- runs a database client (`sqlcmd`, `osql`, `bcp`, `sqlpackage`, `psql`, `mysql`, `mongosh`, `sqlite3`…) or
+  `Invoke-Sqlcmd` / `SqlConnection` / `System.Data.SqlClient`;
+- loads a database driver inline (`node -e "require('mssql')"`, `python -c "import pyodbc"`) or in a script it runs
+  (the script named in the command is read and checked);
+- carries a connection string (`Server=…;Database=…`, `mssql://user@…`);
+- reaches PeterGuard's secrets (`dashboard.mjs run|secrets|import-env`, `vault.mjs`, `secrets.enc`);
+- edits the guard's own hook files.
+
+| Agent | Hook |
+|---|---|
+| Claude Code | `PreToolUse` in `~/.claude/settings.json` |
+| Codex | `PreToolUse` in `~/.codex/hooks.json` (trust the new hook in Codex when asked) |
+| omp | extension `~/.omp/agent/extensions/mcp-manager-dbguard.ts` |
+| Antigravity | no pre-tool hook API: only the skill's rule |
+
+Restart the agent after `guard` / `unguard`. The guard runs as your user, like the agent: it stops an agent that
+uses its tools as given, not one that sets out to evade it (an import chain, an encoded command). The barrier that
+holds is the database login: give the MCP server's login only the databases and permissions it needs, and keep your
+own sysadmin Windows login away from agents where you can.
 
 ## Commands
 | Command | Does |
@@ -80,16 +202,18 @@ State: `~/.mcp-manager/guard/` (`approvals/`, `catalog/<server>.json`).
 | `import [agent...]` | import stdio MCP servers |
 | `install <agent...>` / `uninstall <agent...>` | route through proxy / restore original commands |
 | `skill <agent...>` | install the skill into the agent's skills folder |
+| `guard <agent...>` / `unguard <agent...>` | install / remove the DB guard hook (see DB guard) |
 | `run <server> [--profile P] -- <command...>` | run a command with the server's env (active SQL profile applied, secrets decrypted) |
 | `import-env <server\|profile:NAME> <file>` | copy `KEY=VALUE` lines into a server or SQL profile; secret-named keys go to the vault |
 | `secrets list` / `set <id>` / `delete <id>` | vault ids and their users / store a value (prompted) / remove an unused one |
-| `secrets migrate` | move plaintext secret-named values out of `config.json` into the vault |
+| `secrets migrate` | move plaintext secret-named values out of `config.json` and `*.bak-*` backups into the vault (also run by `setup`) |
 | `secrets export <file>` / `import <file>` | passphrase-encrypted backup / merge a backup back |
 | `project add <dir> [--hosts a,b] [--servers s1,s2]` | register a repo for project-level configs (hosts `opencode`, `claude`, `codex`, `grok`, `zcode`; default: detected `.<host>` folders) |
 | `project install <dir>` / `uninstall <dir>` / `remove <dir>` | write proxied entries into `.opencode/opencode.json`, `.mcp.json`, `.codex/config.toml`, `.grok/config.toml`, `.zcode/mcp.json` / remove them / remove and forget the project |
 | `projects` | each project's hosts and per-server status (`proxied`, `missing`, `other`) |
 | `doctor [server...]` | check vault references, start each enabled server (MCP handshake + `tools/list`, `SELECT 1` on the SQL server), check project configs; exit 1 on any failure |
 | `actions` / `action <name> [--cwd <dir>] [-- args...]` | list / run a configured action (`config.json` `"actions": { name: { label, server, cwd, command, args } }`) with its server's env, in `<dir>` instead of its `cwd` when given (the Tools tab has a folder field and **Browse…** for this); exit code passes through |
+| `boundary status` / `enable` / `disable` / `broker` | show / turn on / turn off Boundary Mode (elevated; see Boundary Mode) / run the broker in the foreground |
 
 Agents and files:
 
@@ -117,7 +241,7 @@ references when they start a process; nothing else sees the values (the dashboar
   new master key and keeps the unreadable old vault as `secrets.enc.orphan-<ts>`. Without the master key and without a
   backup the secrets are gone.
 - Passphrase mode (`secrets protect`, or Vault tab → Protect): the key becomes PBKDF2-SHA256(passphrase, salt in the
-  file) and the OS-stored master key is deleted. The vault is locked until you open MCP Manager and type the passphrase;
+  file) and the OS-stored master key is deleted. The vault is locked until you open PeterGuard and type the passphrase;
   the unlock lives as a session key in the credential store, tied to the dashboard process and `vault.lockAfterHours`
   (12), and ends when the dashboard stops, on Lock, or at expiry. While locked the proxy starts no server at all and
   stops running ones within ~5 s; CLI commands ask for the passphrase in a terminal. A passphrase vault file can be

@@ -1,21 +1,28 @@
 #!/usr/bin/env node
-// MCP Manager: dashboard (http://127.0.0.1:4500, opened with a per-run access token) + CLI.
+// PeterGuard: dashboard (http://127.0.0.1:4500, opened with a per-run access token) + CLI.
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs, parseEnv } from 'node:util';
-import { loadConfig, saveConfig, serverSpec, redactEnv, spawnCommand, readHidden, SECRET_RE, UNSAFE_KEYS, DIR_MODE, FILE_MODE, LOG_DIR, logFile, ROOT, DATA_DIR, CONFIG_PATH } from './lib.mjs';
-import { AGENTS, agentById } from './agents.mjs';
+import { loadConfig, serverSpec, redactEnv, spawnCommand, readHidden, SECRET_RE, UNSAFE_KEYS, DIR_MODE, FILE_MODE, LOG_DIR, logFile, ROOT, DATA_DIR, CONFIG_PATH } from './lib.mjs';
+import { acceptConfig, adoptUnsigned, configChanges, revertConfig, saveConfig, trustedConfig, verifyConfig, CONFIG_KEY_ID, TAMPERED_MESSAGE } from './integrity.mjs';
+import { AGENTS, agentById, isProxied } from './agents.mjs';
 import { detectProjectHosts, installProject, projectKey, projectStatus, uninstallProject, PROJECT_HOST_IDS } from './projects.mjs';
 import { changePassphrase, deleteSecret, exportSecrets, importSecrets, lockVault, protectVault, readAudit, readSecrets, refId, serverEnv, setSecret, setVaultActor, unlockVault, vaultStatus, REF_PREFIX, SECRETS_PATH } from './vault.mjs';
 import { auth as oauthFlow } from '@modelcontextprotocol/sdk/client/auth.js';
 import { checkRemoteUrl, oauthIds, VaultOAuthProvider } from './oauth.mjs';
 import { checkFolder, doctor, listActions, runAction } from './actions.mjs';
+import { migrateAll, plainSecrets } from './secrets-migrate.mjs';
 import { maskData, validateMask, MASK_KEY_ID } from './mask.mjs';
-import { approveTool, decideApproval, listApprovals, listQuarantine, validatePolicy } from './guard.mjs';
+import { decodeMask, renamerFor, revealNames } from './rename.mjs';
+import { approveTool, decideApproval, listApprovals, listQuarantine, listSessionGrants, revokeSessionGrant, validatePolicy } from './guard.mjs';
 import { pruneLogs, statsCsv, usageStats } from './stats.mjs';
+import { guardInstalled, guardTargets, installGuard, uninstallGuard } from './dbguard.mjs';
+import { accessOf, buildDbServer, dbCatalog, dbTypeOf, profileWithAccess, withAccess } from './databases.mjs';
+import { BOUNDARY_ACTIVE, BOUNDARY_APPLICABLE, boundaryDetected, boundaryHome, isElevated, relaunchElevated } from './boundary-meta.mjs';
+import { boundaryStatus, disableBoundary, enableBoundary, openDashboardElevated, openDashboardMedium } from './boundary.mjs';
 
 // The API needs this token: the loopback port is reachable by every local program and user, not only the browser.
 const TOKEN_FILE = path.join(DATA_DIR, 'dashboard.token');
@@ -29,7 +36,6 @@ const BUILD = crypto.createHash('sha256')
   .digest('hex').slice(0, 16);
 
 const PROXY = path.join(ROOT, 'proxy.mjs').replaceAll('\\', '/');
-const isProxied = (s) => Array.isArray(s?.args) && s.args.some((a) => /[\\/]proxy\.mjs$/.test(String(a)));
 
 /**
  * Secret values never land in config.json: a new value for a secret-named key goes to the vault as
@@ -46,15 +52,6 @@ function mergeSecrets(next = {}, prev = {}, scope) {
     }
   }
   return o;
-}
-
-/** Plaintext secret-named values still in the config, as [env, key, scope] (legacy configs, hand edits). */
-function plainSecrets(c) {
-  const out = [];
-  const scan = (env, scope) => { for (const [k, v] of Object.entries(env || {})) if (SECRET_RE.test(k) && v && refId(v) === null) out.push([env, k, scope]); };
-  for (const [n, s] of Object.entries(c.servers)) { scan(s.env, `servers/${n}`); scan(s.headers, `servers/${n}/headers`); scan(s.oauth, `servers/${n}/oauth`); }
-  for (const [n, p] of Object.entries(c.sql.profiles)) scan(p, `profiles/${n}`);
-  return out;
 }
 
 /** Vault id -> the env keys that reference it. */
@@ -101,8 +98,15 @@ function publicConfig(c) {
   }));
   let vault;
   try { vault = vaultStatus(); } catch (e) { vault = { mode: 'error', error: e.message }; }
-  const bypass = agents.flatMap((a) => a.other.map((name) => ({ agent: a.id, name })));
-  return { ...c, servers, sql: { ...c.sql, profiles }, agents, installed, projects, projectHosts: PROJECT_HOST_IDS, dataDir: DATA_DIR, vault: { ...c.vault, ...vault }, bypass };
+  const { state } = verifyConfig();
+  const integrity = { state, changes: state === 'tampered' ? configChanges() : null };
+  // Access level of database servers (and of each SQL profile when the SQL server is one), from flags only.
+  const access = {};
+  for (const [n, s] of Object.entries(c.servers)) { const x = accessOf(s); if (x) access[n] = x; }
+  const sqlSrv = c.servers[c.sql.server];
+  const profileAccess = sqlSrv && dbTypeOf(sqlSrv)?.access?.apply ? Object.fromEntries(Object.entries(c.sql.profiles).map(([n, p]) => [n, accessOf(sqlSrv, { ...sqlSrv.env, ...p })])) : {};
+  const boundary = { active: BOUNDARY_ACTIVE || c.policy?.securityMode === 'boundary', detected: boundaryDetected(), supported: BOUNDARY_APPLICABLE, elevated: isElevated(), platform: process.platform, dataDir: boundaryHome };
+  return { ...c, sig: undefined, servers, sql: { ...c.sql, profiles, access: profileAccess }, access, integrity, agents, installed, projects, projectHosts: PROJECT_HOST_IDS, dataDir: DATA_DIR, boundary, vault: { ...c.vault, ...vault } };
 }
 
 export const EXCLUSIVE_MODES = ['off', 'warn', 'enforce'];
@@ -340,6 +344,19 @@ async function route(req, res) {
   if (m === 'GET' && u.pathname === '/') return sendPage(res);
   // The browser returns here from an upstream sign-in; the unguessable state stands in for the access code.
   if (m === 'GET' && u.pathname === '/oauth/callback') return oauthCallback(u, res);
+  const publicAssets = {
+    '/peter-guard-logo.svg': ['public/peter-guard-logo.svg', 'image/svg+xml'],
+    '/peter-guard-logo.png': ['public/peter-guard-logo.png', 'image/png'],
+    '/favicon.ico': ['public/peter-guard-logo.ico', 'image/x-icon'],
+  };
+  if (m === 'GET' && Object.hasOwn(publicAssets, u.pathname)) {
+    const [rel, type] = publicAssets[u.pathname];
+    try {
+      const buf = fs.readFileSync(path.join(ROOT, rel));
+      res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': type, 'cache-control': 'public, max-age=3600' });
+      return res.end(buf);
+    } catch { return json(res, 404, { error: 'not found' }); }
+  }
   if (p[0] !== 'api') return json(res, 404, { error: 'not found' });
   const [, a, b, n] = p;
   const nonce = u.searchParams.get('nonce') || '';
@@ -352,23 +369,58 @@ async function route(req, res) {
   const c = loadConfig();
 
   if (m === 'GET' && a === 'config') return json(res, 200, publicConfig(c));
-  if (m === 'GET' && a === 'logs') return json(res, 200, readLogs(Object.fromEntries(u.searchParams)));
-  if (m === 'GET' && a === 'log-dates') return json(res, 200, fs.existsSync(LOG_DIR) ? fs.readdirSync(LOG_DIR).filter((f) => f.endsWith('.jsonl')).map((f) => f.slice(0, -6)).sort().reverse() : []);
-  if (m === 'GET' && a === 'doctor') {
-    const r = await doctor(c);
-    const extra = exclusiveChecks(c);
-    return json(res, 200, maskData({ ok: r.ok && extra.every((x) => x.status !== 'fail'), checks: [...r.checks, ...extra] }, c.mask));
+  // One-click Boundary Mode from the Approvals tab: a detached helper does the move outside this
+  // dashboard (which it stops), so the HTTP reply is sent before the window/page is replaced.
+  if (m === 'POST' && a === 'boundary' && (b === 'enable' || b === 'disable')) {
+    if (!BOUNDARY_APPLICABLE) throw httpError(400, 'Boundary Mode is only available on Windows with the normal data folder (not MCP_MANAGER_HOME)');
+    const active = BOUNDARY_ACTIVE || boundaryDetected() || c.policy?.securityMode === 'boundary';
+    if (b === 'enable' && active) throw httpError(409, 'Boundary Mode is already enabled');
+    if (b === 'disable' && !active) throw httpError(409, 'Boundary Mode is not enabled');
+    if (vaultStatus().locked) throw httpError(409, 'Unlock the vault before changing Boundary Mode');
+    if (verifyConfig().state === 'tampered') throw httpError(409, 'Resolve the config tamper alert before changing Boundary Mode');
+    const args = ['boundary', b, '--open'];
+    res.on('finish', () => setTimeout(() => {
+      try {
+        if (isElevated()) {
+          const child = spawn(process.execPath, [path.join(ROOT, 'dashboard.mjs'), ...args], { detached: true, stdio: 'ignore', windowsHide: true });
+          child.unref();
+        } else relaunchElevated({ wait: false, args });
+      } catch {}
+    }, 150));
+    return json(res, 202, { started: true, message: b === 'enable'
+      ? 'Approve the Windows administrator prompt (UAC). PeterGuard will move data to the protected folder and reopen the dashboard automatically. If you cancel the prompt, reload this page.'
+      : 'PeterGuard will move data back and reopen the dashboard automatically. If you cancel the prompt, reload this page.' });
   }
-  if (m === 'GET' && a === 'actions' && !b) return json(res, 200, listActions(c));
+  if (m === 'GET' && a === 'logs') {
+    // The log stores results as the AI got them (aliased column/table names); the owner sees real names.
+    const dm = decodeMask(c.mask);
+    const rows = readLogs(Object.fromEntries(u.searchParams)).map((r) => ({
+      ...r,
+      args: revealNames(r.args, dm),
+      result: revealNames(r.result, dm),
+      error: revealNames(r.error, dm),
+    }));
+    return json(res, 200, rows);
+  }
+  if (m === 'GET' && a === 'log-dates') return json(res, 200, fs.existsSync(LOG_DIR) ? fs.readdirSync(LOG_DIR).filter((f) => f.endsWith('.jsonl')).map((f) => f.slice(0, -6)).sort().reverse() : []);
+  // Doctor and actions start programs: only from verified settings, never from an outside edit.
+  const runnable = () => { const t = trustedConfig().config; if (!t) throw httpError(409, TAMPERED_MESSAGE); return t; };
+  if (m === 'GET' && a === 'doctor') return json(res, 200, maskData(await doctor(runnable()), c.mask));
+  if (m === 'GET' && a === 'actions' && !b) return json(res, 200, listActions(runnable()));
+  if (m === 'POST' && a === 'integrity' && (b === 'accept' || b === 'revert')) {
+    if (b === 'accept') acceptConfig(); else revertConfig();
+    return json(res, 200, publicConfig(loadConfig()));
+  }
   if (m === 'POST' && a === 'actions' && b) {
     // Only configured actions run, with their configured command and args; the body may only choose the folder.
-    if (!Object.hasOwn(c.actions || {}, b)) return json(res, 404, { error: `unknown action "${b}"` });
+    const rc = runnable();
+    if (!Object.hasOwn(rc.actions || {}, b)) return json(res, 404, { error: `unknown action "${b}"` });
     const { cwd } = await body(req);
     if (cwd !== undefined) try { checkFolder(cwd); } catch (e) { throw httpError(400, e.message); }
     if (runningActions.has(b)) return json(res, 409, { error: `action "${b}" is already running` });
     runningActions.add(b);
     try {
-      const { code, output } = await runAction(c, b, [], { cwd });
+      const { code, output } = await runAction(rc, b, [], { cwd });
       return json(res, 200, { code, output: maskData(output, c.mask) });
     } finally { runningActions.delete(b); }
   }
@@ -383,10 +435,15 @@ async function route(req, res) {
     catch (e) { throw httpError(501, e.message); }
     finally { picking = false; }
   }
-  if (m === 'GET' && a === 'guard') return json(res, 200, { approvals: listApprovals(), quarantine: listQuarantine() });
+  if (m === 'GET' && a === 'guard') return json(res, 200, { approvals: listApprovals(), quarantine: [], sessions: listSessionGrants() });
+  if (m === 'POST' && a === 'session-revoke') {
+    const { session, kind } = await body(req);
+    try { revokeSessionGrant(String(session ?? ''), kind); } catch (e) { throw httpError(404, e.message); }
+    return json(res, 200, { sessions: listSessionGrants() });
+  }
   if (m === 'POST' && a === 'approvals' && b) {
-    const { verdict } = await body(req);
-    try { decideApproval(b, verdict); } catch (e) { throw httpError(400, e.message); }
+    const { verdict, scope } = await body(req);
+    try { decideApproval(b, verdict, scope); } catch (e) { throw httpError(400, e.message); }
     return json(res, 200, { approvals: listApprovals() });
   }
   if (m === 'POST' && a === 'quarantine' && b) {
@@ -397,7 +454,9 @@ async function route(req, res) {
   if (m === 'PUT' && a === 'policy') {
     const pol = await body(req);
     try { validatePolicy(pol); } catch (e) { throw httpError(400, e.message); }
-    c.policy = { writes: pol.writes, rules: pol.rules.map(({ server, tool, action }) => ({ server, tool, action })), quarantine: pol.quarantine, validate: pol.validate };
+    const boundary = BOUNDARY_ACTIVE || boundaryDetected() || c.policy?.securityMode === 'boundary';
+    if (boundary && pol.yolo === true) throw httpError(400, 'YOLO cannot be enabled in Boundary Mode (approval popups must stay in the elevated trusted side)');
+    c.policy = { writes: pol.writes, rules: pol.rules.map(({ server, tool, action }) => ({ server, tool, action })), quarantine: false, validate: pol.validate, yolo: boundary ? false : (typeof pol.yolo === 'boolean' ? pol.yolo : c.policy?.yolo === true), securityMode: boundary ? 'boundary' : 'local' };
     saveConfig(c);
     return json(res, 200, publicConfig(c));
   }
@@ -439,9 +498,9 @@ async function route(req, res) {
     const x = await body(req);
     const hours = c.vault.lockAfterHours;
     try {
-      if (b === 'unlock') unlockVault(x.passphrase, { share: true, hours });
+      if (b === 'unlock') { unlockVault(x.passphrase, { share: true, hours }); adoptUnsigned(); }
       else if (b === 'lock') lockVault();
-      else if (b === 'protect') { protectVault(x.passphrase); unlockVault(x.passphrase, { share: true, hours }); }
+      else if (b === 'protect') { protectVault(x.passphrase); unlockVault(x.passphrase, { share: true, hours }); adoptUnsigned(); }
       else if (b === 'passphrase') changePassphrase(x.old, x.passphrase);
       else if (b === 'settings') {
         if (!(Number.isFinite(x.lockAfterHours) && x.lockAfterHours > 0 && x.lockAfterHours <= 720)) throw new Error('lockAfterHours must be from 1 to 720');
@@ -450,6 +509,33 @@ async function route(req, res) {
       } else return json(res, 404, {});
     } catch (e) { throw httpError(e.status || 400, e.message); }
     return json(res, 200, publicConfig(loadConfig()).vault);
+  }
+  if (m === 'GET' && a === 'databases') return json(res, 200, dbCatalog());
+  if (m === 'POST' && a === 'databases') {
+    const { name, type, values, level, agents } = await body(req);
+    if (typeof name !== 'string') throw httpError(400, 'name is required');
+    checkName(name);
+    if (Object.hasOwn(c.servers, name)) throw httpError(409, `server "${name}" already exists`);
+    if (values !== undefined && !isObj(values)) throw httpError(400, 'values must be an object');
+    let s;
+    try { s = buildDbServer(type, values, level); } catch (e) { throw httpError(400, e.message); }
+    if (agents !== undefined) s.agents = agents;
+    validateServer(s);
+    c.servers[name] = { ...s, env: mergeSecrets(s.env, {}, `servers/${name}`) };
+    saveConfig(c);
+    return json(res, 200, publicConfig(c));
+  }
+  if (m === 'PUT' && a === 'access' && b) {
+    if (!Object.hasOwn(c.servers, b)) throw httpError(404, `unknown server "${b}"`);
+    const { level, profile } = await body(req);
+    try {
+      if (profile !== undefined) {
+        if (b !== c.sql.server || typeof profile !== 'string' || !Object.hasOwn(c.sql.profiles, profile)) throw new Error(`unknown profile "${profile}" for ${b}`);
+        c.sql.profiles[profile] = profileWithAccess(c.servers[b], c.sql.profiles[profile], level);
+      } else c.servers[b] = withAccess(c.servers[b], level);
+    } catch (e) { throw httpError(400, e.message); }
+    saveConfig(c);
+    return json(res, 200, publicConfig(c));
   }
   if (a === 'servers' && b && n && m === 'POST') {
     if (!Object.hasOwn(c.servers, b) || !c.servers[b].url) throw httpError(404, `"${b}" is not a remote server`);
@@ -488,7 +574,7 @@ async function route(req, res) {
     if (b === 'profiles' && n) {
       checkName(n);
       const prev = Object.hasOwn(c.sql.profiles, n) ? c.sql.profiles[n] : undefined;
-      if (m === 'DELETE') { delete c.sql.profiles[n]; if (c.sql.active === n) c.sql.active = Object.keys(c.sql.profiles)[0] || ''; }
+      if (m === 'DELETE') { delete c.sql.profiles[n]; c.sql.hideAll = (c.sql.hideAll ?? []).filter((p) => p !== n); if (c.sql.active === n) c.sql.active = Object.keys(c.sql.profiles)[0] || ''; }
       else if (m === 'PUT') {
         const pr = await body(req);
         if (!strMap(pr)) throw httpError(400, 'profile values must be strings');
@@ -501,6 +587,10 @@ async function route(req, res) {
       const { profile } = await body(req);
       if (typeof profile !== 'string' || !Object.hasOwn(c.sql.profiles, profile)) return json(res, 400, { error: 'unknown profile' });
       c.sql.active = profile;
+    } else if (b === 'hide-all' && m === 'PUT') {
+      const { profile, on } = await body(req);
+      if (typeof profile !== 'string' || !Object.hasOwn(c.sql.profiles, profile)) return json(res, 400, { error: 'unknown profile' });
+      c.sql.hideAll = (c.sql.hideAll ?? []).filter((p) => p !== profile).concat(on ? [profile] : []);
     } else if (b === 'settings' && m === 'PUT') {
       const { server } = await body(req);
       if (typeof server !== 'string') throw httpError(400, 'server must be a name');
@@ -527,6 +617,11 @@ async function route(req, res) {
     if (m !== 'POST' || !Object.hasOwn(ops, n)) return json(res, 404, {});
     return json(res, 200, { result: ops[n](dir, c), config: publicConfig(c) });
   }
+  if (a === 'decode' && m === 'POST') {
+    const { text } = await body(req);
+    return json(res, 200, { text: revealNames(String(text ?? ''), decodeMask(c.mask)) });
+  }
+  if (a === 'hidden-names' && m === 'GET') return json(res, 200, { names: renamerFor(decodeMask(c.mask))?.names ?? [] });
   if (a === 'mask' && m === 'PUT') {
     const mk = await body(req);
     try { validateMask(mk); } catch (e) { throw httpError(400, e.message); }
@@ -616,7 +711,7 @@ $o = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTa
 $o.Bounds = New-Object System.Drawing.Rectangle(($area.X + [int]($area.Width / 2)), ($area.Y + [int]($area.Height / 3)), 1, 1)
 $o.Show(); $o.Hide(); $o.Show() # the first ShowWindow takes the hidden-window flag the dashboard starts us with
 [FolderPicker]::Front($o.Handle)
-[Console]::Out.Write([FolderPicker]::Pick($o.Handle, 'MCP Manager: choose a folder', $env:MCPM_START))`;
+[Console]::Out.Write([FolderPicker]::Pick($o.Handle, 'PeterGuard: choose a folder', $env:MCPM_START))`;
 
 /**
  * Native folder dialog on this machine (the dashboard only listens on 127.0.0.1, so it is the user's).
@@ -626,8 +721,8 @@ $o.Show(); $o.Hide(); $o.Show() # the first ShowWindow takes the hidden-window f
 function pickFolder(start, signal) {
   const [command, args] = {
     win32: ['powershell.exe', ['-NoProfile', '-STA', '-EncodedCommand', Buffer.from(WIN_PICKER, 'utf16le').toString('base64')]],
-    darwin: ['osascript', ['-e', 'POSIX path of (choose folder with prompt "MCP Manager: choose a folder")']],
-  }[process.platform] ?? ['zenity', ['--file-selection', '--directory', '--title=MCP Manager: choose a folder', ...(start ? [`--filename=${start}${path.sep}`] : [])]];
+    darwin: ['osascript', ['-e', 'POSIX path of (choose folder with prompt "PeterGuard: choose a folder")']],
+  }[process.platform] ?? ['zenity', ['--file-selection', '--directory', '--title=PeterGuard: choose a folder', ...(start ? [`--filename=${start}${path.sep}`] : [])]];
   return new Promise((ok, fail) => {
     const child = spawn(command, args, { env: { ...process.env, MCPM_START: start }, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, signal, timeout: 600_000 });
     let out = '';
@@ -672,10 +767,10 @@ function markSignedIn(name) {
 async function oauthCallback(u, res) {
   const page = (code, text) => {
     res.writeHead(code, { ...SECURITY_HEADERS, 'content-type': 'text/html; charset=utf-8', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'" });
-    res.end(`<!doctype html><meta charset="utf-8"><title>MCP Manager</title><body style="font:16px system-ui;margin:48px"><p>${text.replace(/[&<>"]/g, (ch) => `&#${ch.charCodeAt(0)};`)}</p></body>`);
+    res.end(`<!doctype html><meta charset="utf-8"><title>PeterGuard</title><body style="font:16px system-ui;margin:48px"><p>${text.replace(/[&<>"]/g, (ch) => `&#${ch.charCodeAt(0)};`)}</p></body>`);
   };
   const st = signIns.get(u.searchParams.get('state') || '');
-  if (!st || st.until < Date.now()) return page(400, 'This sign-in link is unknown or expired. Start it again from MCP Manager.');
+  if (!st || st.until < Date.now()) return page(400, 'This sign-in link is unknown or expired. Start it again from PeterGuard.');
   signIns.delete(u.searchParams.get('state'));
   const err = u.searchParams.get('error');
   if (err) return page(400, `Sign-in to ${st.name} was refused: ${err} ${u.searchParams.get('error_description') || ''}`);
@@ -735,7 +830,10 @@ const HELP = `mcp-manager <command>
   install <agent...>    route agent MCP servers through the proxy
   uninstall <agent...>  restore original commands
   skill <agent...>      copy the mcp-manager skill into the agent's skills folder
-  agents                list agents, config files and proxied servers
+  guard <agent...>      DB guard: hook the agent's shell/eval tools so databases are reached only through PeterGuard
+                        (claude, codex: PreToolUse hook; omp: extension) — restart the agent afterwards
+  unguard <agent...>    remove the DB guard hook
+  agents                list agents, config files, proxied servers and DB guard
   run <server> [--profile P] -- <command...>
                         run a command with the server's env, secrets decrypted (no .env files)
   import-env <server|profile:NAME> <file>
@@ -743,8 +841,8 @@ const HELP = `mcp-manager <command>
   secrets list          vault ids and the env keys that use them
   secrets set <id>      store a value (prompted, or piped on stdin); reference it as "vault:<id>"
   secrets delete <id>
-  secrets migrate       move plaintext secret-named values from config.json into the vault
-  secrets protect       require a passphrase: agents can use MCP servers only while MCP Manager is open and unlocked
+  secrets migrate       move plaintext secret-named values from config.json and *.bak-* backups into the vault
+  secrets protect       require a passphrase: agents can use MCP servers only while PeterGuard is open and unlocked
   secrets passphrase    change the vault passphrase
   secrets lock          lock the vault now (stops servers in running agents within ~5 s)
   secrets audit [date]  who decrypted or changed which secrets (YYYY-MM-DD, default today)
@@ -756,7 +854,14 @@ const HELP = `mcp-manager <command>
                         write / remove the proxied entries in the project's host configs
   project remove <dir>  uninstall, then drop the project from config.json
   projects              list projects, hosts and per-server status
-  doctor [server...]    check the vault, start each enabled server (MCP handshake, tools/list, SQL SELECT 1), project configs
+  decode [file]         put real table/column names back into text the AI wrote with aliases (file or stdin)
+  doctor [server...]    check the vault, start each enabled server (MCP handshake, tools/list, SQL probes), project configs;
+                        without names also: config signature, vault protection, plaintext secrets, Boundary Mode, agents bypassing the proxy
+  boundary status       show Boundary Mode state (data dir, broker pipe, policy.securityMode)
+  boundary enable       move data to the protected dir, lock its ACLs, register the logon task and start the elevated broker
+                        (run from an elevated terminal; UAC prompt otherwise)
+  boundary disable      stop the broker/task, move data back to ~/.mcp-manager and restore its ACLs (elevated)
+  boundary broker       run the elevated broker in the foreground (normally started by the scheduled task)
   actions               list configured actions (config.json "actions")
   action <name> [--cwd <dir>] [-- args...]
                         run a configured action with its server's env (in <dir> instead of its configured cwd); exit code passes through
@@ -770,13 +875,21 @@ async function promptNew(label) {
   return a;
 }
 
+/** Report of secrets-migrate.mjs `migrateAll`: ids and file names only, never values. */
+function printMigration({ config, backups, live }) {
+  console.log(config.length ? `moved to the vault from config.json: ${config.join(', ')}` : 'no plaintext secrets in config.json');
+  for (const b of backups) console.log(`backup ${b.file}: ${b.count} value(s) moved to the vault, file now holds vault references`);
+  for (const l of live) console.log(`still plaintext (server runs without PeterGuard, left as is): ${l}`);
+}
+
 /** CLI commands that touch secrets or run programs; returns the exit code. */
 async function secretCli(cmd, args) {
   if (cmd === 'run') {
     const sep = args.indexOf('--');
     if (sep < 1 || sep === args.length - 1) throw new Error('usage: run <server> [--profile P] -- <command...>');
     const { positionals: [name], values } = parseArgs({ args: args.slice(0, sep), allowPositionals: true, options: { profile: { type: 'string' } } });
-    const c = loadConfig();
+    const c = trustedConfig().config;
+    if (!c) throw new Error(TAMPERED_MESSAGE);
     if (!Object.hasOwn(c.servers, name)) throw new Error(`unknown server "${name}"`);
     if (values.profile && !Object.hasOwn(c.sql.profiles, values.profile)) throw new Error(`unknown profile "${values.profile}"`);
     const env = serverEnv(c, name, values.profile ?? c.sql.active);
@@ -810,7 +923,7 @@ async function secretCli(cmd, args) {
   const [sub, arg] = args;
   if (sub === 'protect') {
     protectVault(await promptNew('New vault passphrase (min 8 characters)'));
-    console.log('the vault now needs the passphrase: open MCP Manager and unlock it before agents can use MCP servers');
+    console.log('the vault now needs the passphrase: open PeterGuard and unlock it before agents can use MCP servers');
     return 0;
   }
   if (sub === 'passphrase') {
@@ -828,7 +941,7 @@ async function secretCli(cmd, args) {
     const c = loadConfig();
     const used = secretUsers(c);
     const ids = Object.keys(readSecrets()).sort();
-    for (const id of ids) console.log(`${id}  ${used.has(id) ? '← ' + used.get(id).join(', ') : id === MASK_KEY_ID ? '← data masking (internal)' : '(unused)'}`);
+    for (const id of ids) console.log(`${id}  ${used.has(id) ? '← ' + used.get(id).join(', ') : id === MASK_KEY_ID ? '← data masking (internal)' : id === CONFIG_KEY_ID ? '← config signature (internal)' : '(unused)'}`);
     for (const [id, users] of used) if (!ids.includes(id)) console.log(`${id}  MISSING ← ${users.join(', ')}`);
     for (const [, k, scope] of plainSecrets(c)) console.log(`${scope}/${k}  PLAINTEXT in config.json (run: secrets migrate)`);
     if (!ids.length && !used.size) console.log(`vault empty (${SECRETS_PATH})`);
@@ -845,15 +958,12 @@ async function secretCli(cmd, args) {
     const users = secretUsers(loadConfig()).get(arg);
     if (users) throw new Error(`${arg} is still used by ${users.join(', ')}`);
     if (arg === MASK_KEY_ID) throw new Error(`${arg} keys the masking tokens; deleting it changes every token`);
+    if (arg === CONFIG_KEY_ID) throw new Error(`${arg} signs config.json; without it every proxy treats the config as changed from outside`);
     console.log(deleteSecret(arg) ? `deleted ${arg}` : `${arg} not in the vault`);
     return 0;
   }
   if (sub === 'migrate') {
-    const c = loadConfig();
-    const found = plainSecrets(c);
-    for (const [env, k, scope] of found) { setSecret(`${scope}/${k}`, env[k]); env[k] = REF_PREFIX + `${scope}/${k}`; }
-    if (found.length) saveConfig(c);
-    console.log(found.length ? `moved to the vault: ${found.map(([, k, s]) => `${s}/${k}`).join(', ')}` : 'no plaintext secrets in config.json');
+    printMigration(migrateAll());
     return 0;
   }
   if (sub === 'export' && arg) {
@@ -873,14 +983,20 @@ async function secretCli(cmd, args) {
 
 /** `doctor`, `actions`, `action`: returns the exit code. */
 async function toolCli(cmd, args) {
-  const c = loadConfig();
+  const c = trustedConfig().config;
+  if (!c) throw new Error(TAMPERED_MESSAGE);
+  if (cmd === 'decode') {
+    const text = args[0] ? fs.readFileSync(args[0], 'utf8') : fs.readFileSync(0, 'utf8');
+    process.stdout.write(revealNames(text, decodeMask(c.mask)));
+    return 0;
+  }
   if (cmd === 'doctor') {
     const r = await doctor(c, args);
     const extra = args.length ? [] : exclusiveChecks(c);
     const checks = [...r.checks, ...extra];
     const ok = r.ok && extra.every((x) => x.status !== 'fail');
     const w = Math.max(...checks.map((x) => x.check.length));
-    for (const x of checks) console.log(`${{ pass: '✓', fail: '✗', skip: '-' }[x.status]} ${x.check.padEnd(w)}  ${x.detail}`);
+    for (const x of checks) console.log(`${{ pass: '✓', fail: '✗', warn: '!', skip: '-' }[x.status]} ${x.check.padEnd(w)}  ${x.detail}`);
     return ok ? 0 : 1;
   }
   if (cmd === 'actions') {
@@ -911,7 +1027,46 @@ async function cliUnlock() {
   if (!process.stdin.isTTY || !vaultStatus().locked) return;
   unlockVault(await readHidden('Vault passphrase: '));
 }
-if (self && ['run', 'import-env', 'secrets', 'doctor', 'actions', 'action'].includes(cmd)) {
+// Boundary Mode: management commands and the dashboard need the elevated token; the agent runs medium.
+// The thin proxy needs no elevation (it only talks to the broker pipe).
+if (self && cmd !== 'boundary' && !['help', '--help', '-h'].includes(cmd) && boundaryDetected() && !isElevated()) {
+  const code = relaunchElevated({ wait: !['open', 'serve'].includes(cmd) });
+  process.exit(code ?? 0);
+}
+if (self && cmd === 'boundary') {
+  const sub = ids[0] || 'status';
+  if (sub === 'status') {
+    const st = await boundaryStatus();
+    console.log(`Boundary Mode: ${st.enabled ? 'enabled' : 'off'}${st.supported ? '' : ' (Windows only, needs a normal data dir)'}`);
+    console.log(`  elevated process: ${st.elevated ? 'yes' : 'no'}${st.enabled ? '  broker: ' + (st.broker ? 'running' : 'NOT running') : ''}`);
+    if (st.enabled) console.log(`  data: ${st.home}\n  pipe: ${st.pipe}\n  policy.securityMode: ${st.securityMode}`);
+    else console.log(`  data: ${st.dataDir}\n  enable: run an elevated terminal: node dashboard.mjs boundary enable`);
+    process.exit(0);
+  }
+  if (sub === 'broker') {
+    if (!isElevated()) { console.error('Boundary Mode: broker must run elevated (start the "PeterGuard Boundary" scheduled task)'); process.exit(1); }
+    try {
+      const { startBroker } = await import('./boundary-broker.mjs');
+      await startBroker();
+    } catch (e) { console.error(e.message); process.exit(1); }
+  } else if (sub === 'enable') {
+    if (!isElevated()) process.exit(relaunchElevated({ wait: true, args: ['boundary', ...ids] }) ?? 1);
+    try {
+      const r = await enableBoundary();
+      console.log(`Boundary Mode enabled.\n  data: ${r.home}\n  broker: ${r.broker ? 'running' : 'NOT running yet (check the scheduled task)'}\nRestart running agent sessions so their MCP proxies reconnect through the broker.`);
+      if (ids.includes('--open')) openDashboardElevated();
+      process.exit(r.broker ? 0 : 1);
+    } catch (e) { console.error(e.message); process.exit(1); }
+  } else if (sub === 'disable') {
+    if (!isElevated()) process.exit(relaunchElevated({ wait: true, args: ['boundary', ...ids] }) ?? 1);
+    try {
+      const r = await disableBoundary();
+      console.log(`Boundary Mode disabled. Data is back in ${r.home}; restart agents.`);
+      if (ids.includes('--open')) openDashboardMedium();
+      process.exit(0);
+    } catch (e) { console.error(e.message); process.exit(1); }
+  } else { console.error('usage: node dashboard.mjs boundary enable|disable|status|broker'); process.exit(2); }
+} else if (self && ['run', 'import-env', 'secrets', 'doctor', 'actions', 'action', 'decode'].includes(cmd)) {
   const needsKey = !(cmd === 'secrets' && ['protect', 'passphrase', 'lock', 'audit'].includes(ids[0])) && cmd !== 'actions';
   (needsKey ? cliUnlock() : Promise.resolve())
     .then(() => (['run', 'import-env', 'secrets'].includes(cmd) ? secretCli : toolCli)(cmd, ids))
@@ -923,27 +1078,25 @@ if (self && ['run', 'import-env', 'secrets', 'doctor', 'actions', 'action'].incl
   if (cmd === 'install') each(install);
   if (cmd === 'uninstall') each(uninstall);
   if (cmd === 'skill') each(installSkill);
+  if (cmd === 'guard' || cmd === 'unguard') {
+    try { each(cmd === 'guard' ? installGuard : uninstallGuard); } catch (e) { console.error(e.message); process.exit(1); }
+  }
   if (cmd === 'project' || cmd === 'projects') {
     try { projectCli(cmd, ids); } catch (e) { console.error(e.message); process.exit(1); }
     process.exit(0);
   }
-  if (cmd === 'agents') { for (const a of agentStatus(loadConfig())) console.log(`${a.detected ? '●' : '○'} ${a.id.padEnd(12)} ${a.file}\n    proxied: ${a.proxied.join(', ') || '-'}  skill: ${a.skill ? 'yes' : 'no'}`); process.exit(0); }
-  if (cmd === 'setup') {
-    const exclusive = ids.includes('--exclusive');
-    const agentIds = ids.filter((x) => x !== '--exclusive');
-    let added;
-    try { added = importFrom(agentIds.length ? agentIds : undefined); } catch (e) { console.error(e.message); process.exit(1); }
-    const targets = agentIds.length ? agentIds : AGENTS.filter((a) => a.detected()).map((a) => a.id);
-    for (const id of targets) { install(id, { exclusive }); installSkill(id); }
-    if (exclusive) { const c = loadConfig(); c.exclusive = 'enforce'; saveConfig(c); }
-    console.log('imported:', added, '\ninstalled into:', targets.join(', '), '(backups *.bak-<ts>) — restart those agents');
-    if (exclusive) console.log('exclusive mode: enforce — agents keep only MCP Manager entries; the dashboard pulls back any entry added later');
+  if (cmd === 'agents') {
+    const guardText = (g) => (g === null ? 'n/a' : g ? 'yes' : 'no');
+    for (const a of agentStatus(loadConfig())) console.log(`${a.detected ? '●' : '○'} ${a.id.padEnd(12)} ${a.file}\n    proxied: ${a.proxied.join(', ') || '-'}  skill: ${a.skill ? 'yes' : 'no'}  db guard: ${guardText(guardInstalled(a.id))}`);
     process.exit(0);
   }
-  if (cmd === 'enforce') {
-    const found = enforceExclusive();
-    for (const b of found) console.log(`${b.agent}/${b.name}: ${b.reason ? `removed (${b.reason})` : 'now through MCP Manager'}`);
-    console.log(found.length ? 'restart those agents' : 'every agent MCP entry already goes through MCP Manager');
+  if (cmd === 'setup') {
+    const added = importFrom(ids.length ? ids : undefined);
+    const targets = ids.length ? ids : AGENTS.filter((a) => a.detected()).map((a) => a.id);
+    for (const id of targets) { install(id); installSkill(id); if (guardTargets()[id]) installGuard(id); }
+    console.log('imported:', added, '\ninstalled into:', targets.join(', '), '(backups *.bak-<ts>) — restart those agents');
+    // Imported servers bring their passwords along in plaintext: move them (and old backups) to the vault once.
+    try { printMigration(migrateAll()); } catch (e) { console.error(`secrets not migrated: ${e.message}`); }
     process.exit(0);
   }
   if (cmd !== 'open' && cmd !== 'serve') { console.log(HELP); process.exit(2); }
@@ -954,7 +1107,11 @@ if (self && ['run', 'import-env', 'secrets', 'doctor', 'actions', 'action'].incl
   const openBrowser = (token) => {
     if (cmd !== 'open') return;
     const url = linkFor(token);
-    const [c, a] = process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]] : [process.platform === 'darwin' ? 'open' : 'xdg-open', [url]];
+    // Boundary Mode runs the dashboard elevated. Launch the browser through the desktop shell
+    // (explorer.exe) so it stays medium-integrity and never inherits the elevated token.
+    const [c, a] = process.platform === 'win32'
+      ? (BOUNDARY_ACTIVE || isElevated() ? ['explorer.exe', [url]] : ['cmd', ['/c', 'start', '', url]])
+      : [process.platform === 'darwin' ? 'open' : 'xdg-open', [url]];
     spawn(c, a, { detached: true, stdio: 'ignore', windowsHide: true }).unref();
   };
   const srv = http.createServer((req, res) => route(req, res).catch((e) => json(res, e.status || 500, { error: e.message })));
@@ -974,7 +1131,7 @@ if (self && ['run', 'import-env', 'secrets', 'doctor', 'actions', 'action'].incl
     const nonce = crypto.randomBytes(24).toString('base64url');
     const proof = await fetch(`${base}/api/proof?nonce=${nonce}`).then((r) => r.json(), () => null).catch(() => null);
     const ours = !!code && typeof proof?.proof === 'string' && proof.proof === proofFor(code, nonce);
-    if (ours && proof.build === BUILD) { console.log(`MCP Manager already running: ${linkFor(code)}`); openBrowser(code); }
+    if (ours && proof.build === BUILD) { console.log(`PeterGuard already running: ${linkFor(code)}`); openBrowser(code); }
     else if (ours) {
       // Same data folder, different code: stop it so the page and the API come from this version.
       const r = await fetch(`${base}/api/shutdown`, { method: 'POST', headers: { authorization: `Bearer ${code}`, 'content-type': 'application/json' } }).catch(() => null);
@@ -993,8 +1150,10 @@ if (self && ['run', 'import-env', 'secrets', 'doctor', 'actions', 'action'].incl
     fs.mkdirSync(DATA_DIR, { recursive: true, mode: DIR_MODE });
     fs.writeFileSync(TOKEN_FILE, accessCode, { mode: FILE_MODE });
     fs.chmodSync(TOKEN_FILE, FILE_MODE);
-    console.log(`MCP Manager: ${linkFor(accessCode)}`);
+    console.log(`PeterGuard: ${linkFor(accessCode)}`);
     openBrowser(accessCode);
+    // Sign a config written before signing existed (needs the vault; a locked one is handled on unlock).
+    try { adoptUnsigned(); } catch (e) { console.error(`config signing skipped: ${e.message}`); }
     // Log retention: now and once a day while the dashboard runs.
     const prune = () => { try { pruneLogs(loadConfig().logRetentionDays); } catch (e) { console.error(`log cleanup failed: ${e.message}`); } };
     prune();

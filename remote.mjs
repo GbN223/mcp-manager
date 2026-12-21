@@ -6,16 +6,21 @@ import readline from 'node:readline';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js';
-import { loadConfig } from './lib.mjs';
+import { TAMPERED_MESSAGE, trustedConfig } from './integrity.mjs';
 import { checkRemoteUrl, VaultOAuthProvider } from './oauth.mjs';
 import { resolveEnv, setVaultActor } from './vault.mjs';
 
 const NAME = process.argv[2];
 setVaultActor(`remote:${NAME}`);
-const cfg = loadConfig();
+// Never the url/headers of a config edited outside PeterGuard: that could send credentials elsewhere.
+const cfg = trustedConfig().config;
+if (!cfg) {
+  process.stderr.write(`[remote] ${TAMPERED_MESSAGE}\n`);
+  process.exit(2);
+}
 const s = cfg.servers[NAME];
 if (!s?.url) {
-  process.stderr.write(`[remote] server "${NAME}" has no url in the MCP Manager config\n`);
+  process.stderr.write(`[remote] server "${NAME}" has no url in the PeterGuard config\n`);
   process.exit(2);
 }
 const send = (m) => process.stdout.write(JSON.stringify(m) + '\n');
@@ -41,8 +46,8 @@ transport.onerror = (e) => process.stderr.write(`[remote] ${NAME}: ${brief(e.mes
 await transport.start();
 
 const failure = (e) => (e instanceof UnauthorizedError || /not signed in/.test(e.message)
-  ? `Not signed in to remote MCP server "${NAME}" (or the sign-in expired). Ask the user to click "Sign in" for it in MCP Manager → MCP servers.`
-  : `Remote MCP server "${NAME}" (${s.url}): ${brief(e.message)}`);
+  ? `Not signed in to remote MCP server "${NAME}" (or the sign-in expired). Ask the user to click "Sign in" for it in PeterGuard → MCP servers.`
+  : `Remote MCP server "${NAME}" (${s.url}): ${e.message}`);
 
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   if (!line.trim()) return;

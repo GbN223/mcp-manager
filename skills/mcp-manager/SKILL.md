@@ -1,12 +1,18 @@
 ---
 name: mcp-manager
-description: Manage MCP servers through MCP Manager — inspect what each MCP tool call ran and returned before it reached the AI (e.g. SQL queries and result rows), mask sensitive data, switch SQL Server profiles inside a session, add/edit MCP servers and install them for omp, Claude Code, Codex and Antigravity. Use when the user says "MCP Manager", "manage mcp", "show MCP logs", "what did the SQL MCP run", "switch SQL server", "mask MCP data", "add an MCP server".
+description: Manage MCP servers through PeterGuard — inspect what each MCP tool call ran and returned before it reached the AI (e.g. SQL queries and result rows), mask sensitive data, switch SQL Server profiles inside a session, add/edit MCP servers and install them for omp, Claude Code, Codex and Antigravity. Use when the user says "PeterGuard", "manage mcp", "show MCP logs", "what did the SQL MCP run", "switch SQL server", "mask MCP data", "add an MCP server".
 ---
 
-# MCP Manager
+# PeterGuard
 
 Code: `{{MCP_MANAGER_ROOT}}` (in a Claude Code plugin install: `${CLAUDE_PLUGIN_ROOT}`).
 Data: `~/.mcp-manager/` (`config.json`: servers and SQL profiles, secrets only as `vault:<id>` references; `secrets.enc`: the encrypted vault, master key in the OS credential store; `logs/<YYYY-MM-DD>.jsonl`). Override with env `MCP_MANAGER_HOME`. Never print decrypted secrets or the vault contents.
+
+## Rule: databases only through PeterGuard
+Every database read or write goes through PeterGuard's MCP tools (`mssql_query`, `execute_sql_query`, `list_tables`, …), so it is logged, masked and checked by the call guard.
+- Never run a database client (`sqlcmd`, `Invoke-Sqlcmd`, `psql`, `mysql`, `mongosh`, `sqlite3`, `bcp`…), never load a driver (`mssql`, `tedious`, `pyodbc`, `psycopg`, `SqlConnection`…) inline or in a script you write, never build a connection string, and never read secrets (`run`, `secrets`, `vault.mjs`).
+- A tool missing, quarantined or failing (permissions, held call): tell the user what to approve or grant; do not work around it.
+- The DB guard hook (`node dashboard.mjs guard <agent>`) refuses such shell/eval calls in Claude Code, Codex and omp.
 
 ## How it works
 Each agent's MCP entry becomes `node <root>/proxy.mjs <server>`. The proxy starts the real server from `config.json`, logs every `tools/call` (args + result), masks everything the server sends towards the AI (results, errors, notifications, stderr; by JSON key, table column and regex), and for the SQL server adds tools:
@@ -22,7 +28,8 @@ Each agent's MCP entry becomes `node <root>/proxy.mjs <server>`. The proxy start
 | Route one agent through the proxy / undo | `node dashboard.mjs install <agent>` / `uninstall <agent>` |
 | Import MCP servers from an agent | `node dashboard.mjs import <agent>` |
 | Install this skill into an agent | `node dashboard.mjs skill <agent>` |
-| Run a command with a server's env (no `.env` files; secrets decrypted) | `node dashboard.mjs run <server> [--profile P] -- <command...>` |
+| Run a command with a server's env (no `.env` files; secrets decrypted) — for the user's own terminal; agents are refused | `node dashboard.mjs run <server> [--profile P] -- <command...>` |
+| DB guard: install / remove the agent hook, status in `agents` | `node dashboard.mjs guard <agent>` / `unguard <agent>` |
 | Bring a `KEY=VALUE` file into a server / SQL profile (secret keys → vault) | `node dashboard.mjs import-env <server\|profile:NAME> <file>` |
 | Vault: list ids / store a value / remove | `node dashboard.mjs secrets list` / `secrets set <id>` (the user types it) / `secrets delete <id>` |
 | Move plaintext secrets out of config.json | `node dashboard.mjs secrets migrate` |

@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // Built-in SQL Server MCP server (formerly the dba-workflow plugin). `execute_sql_query` runs the batch
 // as given; the connected login's grants are the only limit. Result rows and error text are masked here
-// with MCP Manager's engine and mask settings (exact columns, before formatting); the proxy masks again,
+// with PeterGuard's engine and mask settings (exact columns, before formatting); the proxy masks again,
 // which leaves tokens unchanged.
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { loadConfig } from '../../lib.mjs';
+import { DEFAULT_CONFIG } from '../../lib.mjs';
+import { trustedConfig } from '../../integrity.mjs';
 import { describeReport, maskerFor } from '../../mask.mjs';
 import { describeTable, executeQuery, listTables } from './database.mjs';
 
@@ -23,8 +24,8 @@ const ExecuteQuerySchema = z.object({
 const ListTablesSchema = z.object({ schema: z.string().optional() });
 const DescribeTableSchema = z.object({ tableName: z.string(), schema: z.string().optional() });
 
-/** Read per call: dashboard edits to the mask settings apply without a restart. */
-const masker = () => maskerFor(loadConfig().mask);
+/** Read per call: dashboard edits to the mask settings apply without a restart; an outside edit cannot turn masking off. */
+const masker = () => maskerFor((trustedConfig().config ?? DEFAULT_CONFIG).mask);
 const message = (e) => (e instanceof Error ? e.message : String(e));
 const truncate = (text, limit) => (text.length <= limit ? text : `${text.substring(0, limit - 100)}\n... [TRUNCATED]`);
 const fail = (text) => ({ content: [{ type: 'text', text }], isError: true });
@@ -88,6 +89,7 @@ server.registerTool('execute_sql_query', {
 server.registerTool('list_tables', {
   description: 'List all tables in the SQL Server database. Use this to discover available tables and their schemas. Returns table names with their schema prefixes (e.g., "dbo.TableName").',
   inputSchema: ListTablesSchema,
+  annotations: { readOnlyHint: true },
 }, async (args) => {
   try {
     const { schema } = ListTablesSchema.parse(args);
@@ -101,6 +103,7 @@ server.registerTool('list_tables', {
 server.registerTool('describe_table', {
   description: 'Get detailed schema information for a specific table. Returns column names, data types, nullability, defaults, and primary key info. Use this before executing queries to understand table structure.',
   inputSchema: DescribeTableSchema,
+  annotations: { readOnlyHint: true },
 }, async (args) => {
   try {
     const { tableName, schema = 'dbo' } = DescribeTableSchema.parse(args);

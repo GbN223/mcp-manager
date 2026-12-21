@@ -3,7 +3,7 @@
 //   Keychain, Secret Service), service "mcp-manager", account "master-key:<data dir>". Any program of this
 //   user can read it, so the vault opens without a prompt.
 // - "passphrase" (v2): the key is PBKDF2-SHA256(passphrase, salt in the file) and is stored nowhere. Opening
-//   MCP Manager and typing the passphrase unlocks it: the dashboard puts the key in the OS credential store
+//   PeterGuard and typing the passphrase unlocks it: the dashboard puts the key in the OS credential store
 //   (account "session-key:<data dir>") tagged with its own pid and an expiry, and removes it when it locks or
 //   exits. Proxies and CLI commands use that session; while it is absent the vault is locked and no server
 //   with secrets (and, in the proxy, no server at all) starts.
@@ -28,7 +28,7 @@ export const SESSION_ACCOUNT = `session-key:${path.resolve(DATA_DIR)}`;
 const AAD = Buffer.from('mcp-manager/secrets/v1');
 const ITERATIONS = 600_000; // OWASP 2023 recommendation for PBKDF2-HMAC-SHA256
 const TAG = 16;
-export const LOCKED_MESSAGE = 'the MCP Manager vault is locked: open MCP Manager (node dashboard.mjs open) and enter the passphrase';
+export const LOCKED_MESSAGE = 'the PeterGuard vault is locked: open PeterGuard (node dashboard.mjs open) and enter the passphrase';
 
 // ---------- audit ----------
 let actor = `${path.basename(process.argv[1] || 'node')}`;

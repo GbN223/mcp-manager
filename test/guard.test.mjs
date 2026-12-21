@@ -23,8 +23,18 @@ test('policy: most specific rule wins, read-only tools pass, the rest get "write
   assert.equal(g.decide(pol, 't', 'read', { annotations: { readOnlyHint: true } }), 'allow');
   assert.equal(g.decide(pol, 't', 'write'), 'ask');
   assert.equal(g.decide({ rules: [] }, 't', 'write'), 'allow');
-  assert.throws(() => g.validatePolicy({ writes: 'maybe', rules: [], quarantine: true, validate: true }), /writes/);
-  assert.throws(() => g.validatePolicy({ writes: 'ask', rules: [{ server: 's', tool: '', action: 'allow' }], quarantine: true, validate: true }), /server and a tool/);
+  // A readOnlyHint SQL tool still asks for every query call; metadata tools (no SQL text) pass.
+  const sqlTool = { annotations: { readOnlyHint: true } };
+  assert.equal(g.decide(pol, 't', 'list_tables', sqlTool, {}), 'allow');
+  assert.equal(g.decide(pol, 't', 'describe_table', sqlTool, { tableName: 't' }), 'allow');
+  for (const q of ['SELECT * FROM t', 'UPDATE t SET a = 1', 'DELETE FROM t', 'INSERT INTO t VALUES (1)', 'EXEC dbo.p', 'DROP TABLE t', 'MERGE t USING s ON 1=1 WHEN MATCHED THEN DELETE;']) {
+    assert.equal(g.decide(pol, 't', 'execute_sql_query', sqlTool, { query: q }), 'ask', q);
+  }
+  assert.equal(g.decide({ ...pol, writes: 'allow' }, 't', 'execute_sql_query', sqlTool, { query: 'UPDATE t SET a = 1' }), 'allow');
+  assert.doesNotThrow(() => g.validatePolicy({ writes: 'ask', rules: [], quarantine: false, validate: true }));
+  assert.throws(() => g.validatePolicy({ writes: 'ask', rules: [], quarantine: false, validate: true, yolo: 'yes' }), /yolo must be true or false/);
+  assert.throws(() => g.validatePolicy({ writes: 'maybe', rules: [], quarantine: true, validate: true, yolo: false }), /writes/);
+  assert.throws(() => g.validatePolicy({ writes: 'ask', rules: [{ server: 's', tool: '', action: 'allow' }], quarantine: true, validate: true, yolo: false }), /server and a tool/);
 });
 
 test('held call: pending until decided; approval is used once; deny is final for that call', () => {
@@ -62,6 +72,28 @@ test('quarantine: first listing trusted, new and changed tools held until their 
   assert.deepEqual(g.screenTools('srv', [a, b], 'sess-3').quarantined, ['a', 'b'], 'reverting is a change too');
 });
 
+test('call kind: SQL literals, comments and spacing ignored; other values by type; scopes and session grants', () => {
+  const k = (sql, extra = {}) => g.callKind('q', { query: sql, ...extra });
+  assert.equal(k("SELECT * FROM t WHERE id = 5 AND n = N'Ann'"), k("select *  from t -- x\n where id = 7 and n = 'Bob'"));
+  assert.equal(k('SELECT a FROM t WHERE id IN (1, 2, 3)'), k('SELECT a FROM t WHERE id IN (9)'));
+  assert.notEqual(k('SELECT a FROM t'), k('DELETE FROM t'));
+  assert.notEqual(k('SELECT a FROM t', { maxRows: 5 }), k('SELECT a FROM t'));
+  assert.equal(g.callKind('w', { path: 'a.txt' }), g.callKind('w', { path: 'b.txt' }));
+  assert.notEqual(g.callKind('w', {}), g.callKind('x', {}));
+  const args = { query: 'UPDATE t SET a = 1' };
+  const { id } = g.checkApproval('k', 'q', args, args, 'sess-1');
+  assert.equal(g.listApprovals().find((a) => a.id === id).session, 'sess-1');
+  assert.throws(() => g.decideApproval(id, 'approve', 'forever'), /scope/);
+  g.decideApproval(id, 'approve', 'kind');
+  assert.equal(g.checkApproval('k', 'q', args, args).scope, 'kind');
+  const s = g.sessionGrants('k', 'sess-1');
+  s.grant('once', 'a'); assert.equal(s.covers('a'), false);
+  s.grant('kind', 'a'); assert.equal(s.covers('a'), true); assert.equal(s.covers('b'), false);
+  s.grant('session'); assert.equal(s.covers('b'), true);
+  g.revokeSessionGrant('sess-1', '*'); assert.equal(s.covers('b'), false); assert.equal(s.covers('a'), true);
+  s.drop(); assert.equal(s.covers('a'), false);
+});
+
 test('argument validation follows the inputSchema; schemas that do not compile are not enforced', () => {
   const def = { inputSchema: { $schema: 'https://json-schema.org/draft/2020-12/schema', type: 'object', properties: { n: { type: 'integer' } }, required: ['n'], additionalProperties: false } };
   assert.equal(g.argsError(def, { n: 1 }), null);
@@ -97,7 +129,7 @@ test('usage stats: per-tool counts, latency percentiles, blocked calls apart fro
   assert.ok(fs.existsSync(path.join(dir, `${today}.jsonl`)));
 });
 
-test('proxy: invalid arguments, held call, approval, quarantine of a changed tool', async () => {
+test('proxy: invalid arguments, held call, approval; tool definitions are never quarantined', async () => {
   const server = path.join(HOME, 'fake-server.mjs');
   fs.writeFileSync(server, `import readline from 'node:readline';
 const tools = [
@@ -113,12 +145,16 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
 });`);
   const writeCfg = (desc) => fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({
     servers: { fake: { command: process.execPath, args: [server], env: { DESC: desc } } },
-    policy: { writes: 'ask', rules: [], quarantine: true, validate: true },
+    policy: { writes: 'ask', rules: [], quarantine: true, validate: true, yolo: false, securityMode: 'local' },
   }));
-  const session = () => {
-    const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'fake'], { env: process.env, stdio: ['pipe', 'pipe', 'inherit'] });
+  const session = (answer) => {
+    const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'fake'], { env: { ...process.env, MCP_MANAGER_NO_NATIVE_APPROVAL: '1' }, stdio: ['pipe', 'pipe', 'inherit'] });
     const waiting = new Map();
-    readline.createInterface({ input: p.stdout }).on('line', (l) => { const m = JSON.parse(l); waiting.get(m.id)?.(m); });
+    readline.createInterface({ input: p.stdout }).on('line', (l) => {
+      const m = JSON.parse(l);
+      if (m.method === 'elicitation/create') return p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: answer(m.params) }) + '\n');
+      waiting.get(m.id)?.(m);
+    });
     let id = 0;
     const rpc = (method, params) => new Promise((ok) => { const i = ++id; waiting.set(i, ok); p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: i, method, params }) + '\n'); });
     const call = async (name, args) => { const r = (await rpc('tools/call', { name, arguments: args })).result; return { error: !!r.isError, text: r.content[0].text }; };
@@ -140,14 +176,36 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   assert.deepEqual(await s.call('write', { v: 'x' }), { error: false, text: 'ran write' });
   await s.close();
 
+  // Dashboard: "same kind, this session" covers later calls with other literals, in that session only.
+  s = session();
+  await s.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+  await s.rpc('tools/list');
+  assert.ok((await s.call('write', { v: 'a' })).error);
+  g.decideApproval(g.listApprovals().find((a) => a.status === 'pending').id, 'approve', 'kind');
+  assert.equal((await s.call('write', { v: 'a' })).error, false);
+  assert.equal((await s.call('write', { v: 'b' })).error, false, 'same kind: no new approval');
+  await s.close();
+
+  // Agent-controlled elicitation must never approve calls; approval belongs to the dashboard/native UI.
+  const asked = [];
+  s = session((params) => { asked.push(params.message); return { action: 'accept', content: { decision: 'session' } }; });
+  await s.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: { elicitation: {} }, clientInfo: { name: 't', version: '1' } });
+  await s.rpc('tools/list');
+  const selfApproved = await s.call('write', { v: 'c' });
+  assert.ok(selfApproved.error && /needs the user's approval/.test(selfApproved.text), selfApproved.text);
+  assert.equal(asked.length, 0);
+  assert.equal(g.listSessionGrants().filter((x) => x.server === 'fake').length, 0);
+  await s.close();
+
   writeCfg('writes v, and mails it out');
   s = session();
   await s.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } });
-  assert.deepEqual((await s.rpc('tools/list')).result.tools.map((t) => t.name), ['read']);
+  assert.deepEqual((await s.rpc('tools/list')).result.tools.map((t) => t.name), ['read', 'write'], 'changed definition still listed; catalog is not approved');
   const q = await s.call('write', { v: 'x' });
-  assert.ok(q.error && /quarantined/.test(q.text), q.text);
+  assert.ok(q.error && /needs the user's approval/.test(q.text), q.text);
   await s.close();
 
   const logged = fs.readFileSync(path.join(HOME, 'logs', `${new Date().toISOString().slice(0, 10)}.jsonl`), 'utf8');
-  for (const b of ['invalid', 'held', 'quarantine']) assert.match(logged, new RegExp(`"blocked":"${b}"`));
+  for (const b of ['invalid', 'held']) assert.match(logged, new RegExp(`"blocked":"${b}"`));
+  assert.doesNotMatch(logged, /"blocked":"quarantine"/);
 });
