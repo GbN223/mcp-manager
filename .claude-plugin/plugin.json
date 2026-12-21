@@ -4,6 +4,6 @@
   "description": "PeterGuard: Proxy + dashboard for MCP servers: see every tool call and the data returned before it reaches the AI, mask sensitive data, switch SQL Server profiles in-session. Works with omp, Claude Code, Codex and Antigravity.",
   "author": { "name": "GbN223" },
   "repository": "https://github.com/GbN223/mcp-manager",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "keywords": ["mcp", "proxy", "dashboard", "sql-server", "audit"]
 }

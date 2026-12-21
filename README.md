@@ -303,4 +303,4 @@ database logins. Set `MCP_MANAGER_HOME` to move the data dir (each data dir gets
 servers found in agent configs are not imported; add them in the MCP servers tab with a url.
 
 ## License
-MIT
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

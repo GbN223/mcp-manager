@@ -3,7 +3,7 @@
   "version": "1.2.0",
   "description": "PeterGuard: Proxy + dashboard for MCP servers: log calls, mask data, switch SQL Server profiles, keep secrets in an encrypted vault; for omp, Claude Code, Codex, Antigravity",
   "type": "module",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "engines": {
     "node": ">=22"
   },
