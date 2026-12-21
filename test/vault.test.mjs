@@ -19,6 +19,12 @@ const newHome = () => {
   return h;
 };
 const keyEntry = (home) => new Entry('mcp-manager', `master-key:${path.resolve(home)}`);
+/** Delete the master key and wait until reads agree: Windows Credential Manager can serve a deleted entry briefly. */
+const dropKey = (home) => {
+  const e = keyEntry(home);
+  e.deletePassword();
+  for (let i = 0; i < 100 && e.getPassword(); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+};
 after(() => {
   for (const h of homes) {
     keyEntry(h).deletePassword();
@@ -36,13 +42,13 @@ const isolated = (home) => ({ ...process.env, MCP_MANAGER_HOME: home, USERPROFIL
 const vaultDo = (home, body) => {
   const url = JSON.stringify(pathToFileURL(path.join(ROOT, 'vault.mjs')).href);
   const code = `import * as v from ${url}; const out = {}; const t = (k, f) => { try { out[k] = f(); } catch (e) { out[k] = 'ERR ' + e.message; } }; ${body}; process.stdout.write(JSON.stringify(out));`;
-  const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { env: isolated(home), encoding: 'utf8' });
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { env: isolated(home), encoding: 'utf8', timeout: 60_000 });
   assert.equal(r.status, 0, r.stderr);
   return JSON.parse(r.stdout);
 };
 const vaultFile = (home) => path.join(home, 'secrets.enc');
 const cli = (home, args, input) =>
-  spawnSync(process.execPath, [path.join(ROOT, 'dashboard.mjs'), ...args], { env: isolated(home), input, encoding: 'utf8' });
+  spawnSync(process.execPath, [path.join(ROOT, 'dashboard.mjs'), ...args], { env: isolated(home), input, encoding: 'utf8', timeout: 60_000 });
 const writeConfig = (home, c) => fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(c));
 const readConfig = (home) => JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'));
 
@@ -139,7 +145,7 @@ test('a tampered vault and a missing master key are refused', () => {
   fs.writeFileSync(vaultFile(home), JSON.stringify({ ...blob, ct: ct.toString('base64') }));
   assert.match(vaultDo(home, `t('read', () => v.readSecrets())`).read, /cannot be decrypted/);
   fs.writeFileSync(vaultFile(home), good);
-  keyEntry(home).deletePassword();
+  dropKey(home);
   // Writing must not silently replace an unreadable vault with a new key.
   const out = vaultDo(home, `t('read', () => v.readSecrets()); t('write', () => v.setSecret('k2', 'x'))`);
   assert.match(out.read, /master key not found/);
@@ -155,7 +161,7 @@ test('backup restores into a home whose master key was lost; wrong passphrase is
   assert.equal(fs.readFileSync(backupFile, 'utf8').includes('"1"'), false);
   const load = `JSON.parse((await import('node:fs')).readFileSync(${JSON.stringify(backupFile)}, 'utf8'))`;
   assert.match(vaultDo(home, `const b = ${load}; t('wrong', () => v.importSecrets(b, 'wrong'))`).wrong, /wrong passphrase/);
-  keyEntry(home).deletePassword(); // credential lost: the old vault is unreadable
+  dropKey(home); // credential lost: the old vault is unreadable
   const out = vaultDo(home, `const b = ${load}; t('n', () => v.importSecrets(b, 'correct horse')); t('all', () => v.readSecrets())`);
   assert.equal(out.n, 2);
   assert.deepEqual(out.all, { a: '1', b: '2' });
@@ -251,7 +257,12 @@ test('dashboard: a typed secret goes to the vault, *** keeps it, removing the ke
   writeConfig(home, { dashboardPort: port, servers: { s: { command: 'node', args: [], env: {} } } });
   const srv = spawn(process.execPath, [path.join(ROOT, 'dashboard.mjs'), 'serve'], { env: { ...process.env, MCP_MANAGER_HOME: home } });
   try {
-    await new Promise((ok) => srv.stdout.once('data', ok));
+    let stderr = '';
+    srv.stderr.on('data', (d) => { stderr += d; });
+    await new Promise((ok, fail) => {
+      srv.stdout.once('data', ok);
+      srv.once('exit', (code) => fail(new Error(`dashboard exited (${code}) before it was ready: ${stderr}`)));
+    });
     const token = fs.readFileSync(path.join(home, 'dashboard.token'), 'utf8').trim();
     const put = (env) => fetch(`http://127.0.0.1:${port}/api/servers/s`, {
       method: 'PUT', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },

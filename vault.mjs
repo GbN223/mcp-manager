@@ -85,8 +85,27 @@ function credential(account) {
   return (entries[account] = new Entry(SERVICE, account));
 }
 
+/**
+ * Read a credential, or null when it is absent. Windows Credential Manager occasionally reports an existing entry
+ * as missing while other processes write to the store, so an empty read is retried before it is believed:
+ * a spurious miss would otherwise read as "vault locked" or "master key not found".
+ */
+function readCredential(account, waitMs = 80) {
+  const entry = credential(account);
+  const until = Date.now() + waitMs;
+  for (let delay = 10; ; delay = Math.min(delay * 2, 200)) {
+    let v = null;
+    try { v = entry.getPassword(); } catch {}
+    if (v || Date.now() >= until) return v || null;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+  }
+}
+
+// A key another process just wrote can take a while to become visible; wait longer when it must exist.
+const KEY_EXPECTED_WAIT_MS = 2_000;
+
 function masterKey({ create = false } = {}) {
-  const stored = credential(KEY_ACCOUNT).getPassword();
+  const stored = readCredential(KEY_ACCOUNT, create ? 80 : KEY_EXPECTED_WAIT_MS);
   if (stored) return Buffer.from(stored, 'base64');
   if (!create) throw new Error(`vault master key not found in the OS credential store (${SERVICE} / ${KEY_ACCOUNT}); restore with "secrets import <backup>"`);
   const key = crypto.randomBytes(32);
@@ -112,12 +131,35 @@ const alive = (pid) => {
 
 let memKey = null; // passphrase key held by this process (the dashboard, or a CLI command that prompted)
 
+/**
+ * Non-secret hint ({ pid, until }) that a shared session exists. The credential store stays the source of truth;
+ * the hint only says how long an empty read is worth retrying, so a locked vault answers fast while a session
+ * that another process just opened is not missed.
+ */
+const SESSION_HINT = path.join(DATA_DIR, 'vault-session.json');
+function writeSession(s) {
+  credential(SESSION_ACCOUNT).setPassword(JSON.stringify(s));
+  try { fs.writeFileSync(SESSION_HINT, JSON.stringify({ pid: s.pid, until: s.until }), { mode: FILE_MODE }); } catch {}
+}
+function dropSession() {
+  credential(SESSION_ACCOUNT).deletePassword();
+  try { fs.rmSync(SESSION_HINT, { force: true }); } catch {}
+}
+function sessionExpected() {
+  try {
+    const h = JSON.parse(fs.readFileSync(SESSION_HINT, 'utf8'));
+    return Date.now() < h.until && alive(h.pid);
+  } catch { return false; }
+}
+const readSession = () => {
+  try { return JSON.parse(readCredential(SESSION_ACCOUNT, sessionExpected() ? KEY_EXPECTED_WAIT_MS : 80) || 'null'); } catch { return null; }
+};
+
 /** The unlocked session, or null; a session whose holder exited or that expired is removed. */
 function session() {
-  let s;
-  try { s = JSON.parse(credential(SESSION_ACCOUNT).getPassword() || 'null'); } catch { s = null; }
+  const s = readSession();
   if (!s) return null;
-  if (!(Date.now() < s.until) || !alive(s.pid)) { credential(SESSION_ACCOUNT).deletePassword(); notifyVaultChange(); return null; }
+  if (!(Date.now() < s.until) || !alive(s.pid)) { dropSession(); notifyVaultChange(); return null; }
   return s;
 }
 
@@ -218,7 +260,7 @@ function writeSecrets(map, key, header) {
   fs.renameSync(tmp, SECRETS_PATH);
 }
 
-const LOCK_WAIT_MS = 5_000;
+const LOCK_WAIT_MS = 20_000;
 /** Serialize read-modify-write vault updates across processes with an exclusive lock file. */
 function withVaultLock(fn) {
   fs.mkdirSync(DATA_DIR, { recursive: true, mode: DIR_MODE });
@@ -227,7 +269,9 @@ function withVaultLock(fn) {
   let fd;
   for (;;) {
     try { fd = fs.openSync(lock, 'wx', FILE_MODE); break; } catch (e) {
-      if (e.code !== 'EEXIST') throw e;
+      // Windows reports a lock file that another process is deleting (delete pending) as EPERM/EACCES.
+      const busy = e.code === 'EEXIST' || (process.platform === 'win32' && (e.code === 'EPERM' || e.code === 'EACCES'));
+      if (!busy) throw e;
       if (Date.now() - start > LOCK_WAIT_MS) {
         try { if (Date.now() - fs.statSync(lock).mtimeMs > 60_000) fs.unlinkSync(lock); } catch {}
         throw new Error(`vault is busy: timed out waiting for ${lock}`);
@@ -301,8 +345,8 @@ export function changePassphrase(oldPhrase, phrase) {
   const s = session();
   writeSecrets(map, key, { key: 'passphrase', kdf });
   if (memKey) memKey = key;
-  if (s?.pid === process.pid) credential(SESSION_ACCOUNT).setPassword(JSON.stringify({ ...s, key: key.toString('base64') }));
-  else if (s) credential(SESSION_ACCOUNT).deletePassword();
+  if (s?.pid === process.pid) writeSession({ ...s, key: key.toString('base64') });
+  else if (s) dropSession();
   notifyVaultChange();
   audit('change-passphrase');
 }
@@ -323,7 +367,7 @@ export function unlockVault(phrase, { share = false, hours = 12 } = {}) {
     throw e;
   }
   // A shared unlock lives only in the session, so its expiry locks this process too.
-  if (share) { memKey = null; credential(SESSION_ACCOUNT).setPassword(JSON.stringify({ key: key.toString('base64'), pid: process.pid, until: Date.now() + hours * 3600_000 })); }
+  if (share) { memKey = null; writeSession({ key: key.toString('base64'), pid: process.pid, until: Date.now() + hours * 3600_000 }); }
   else memKey = key;
   notifyVaultChange();
   audit('unlock', { share, hours: share ? hours : undefined });
@@ -333,9 +377,8 @@ export function unlockVault(phrase, { share = false, hours = 12 } = {}) {
 export function lockVault({ ownOnly = false } = {}) {
   const had = !!memKey;
   memKey = null;
-  let s = null;
-  try { s = JSON.parse(credential(SESSION_ACCOUNT).getPassword() || 'null'); } catch {}
-  if (s && (!ownOnly || s.pid === process.pid)) credential(SESSION_ACCOUNT).deletePassword();
+  const s = readSession();
+  if (s && (!ownOnly || s.pid === process.pid)) dropSession();
   notifyVaultChange();
   if (had || s) audit('lock');
 }
@@ -406,7 +449,7 @@ export function importSecrets(blob, phrase) {
   if (!blob || typeof blob !== 'object' || blob.v !== 1) throw new Error('not an mcp-manager secrets backup');
   try { checkKdf(blob.kdf, MIN_BACKUP_ITERATIONS); } catch (e) { throw new Error(`not an mcp-manager secrets backup (${e.message})`); }
   const data = checkMap(unseal(kdfKey(phrase, blob.kdf), blob, 'wrong passphrase or damaged backup'));
-  if (vaultMode() === 'os' && !credential(KEY_ACCOUNT).getPassword()) fs.renameSync(SECRETS_PATH, `${SECRETS_PATH}.orphan-${Date.now()}`);
+  if (vaultMode() === 'os' && !readCredential(KEY_ACCOUNT, KEY_EXPECTED_WAIT_MS)) fs.renameSync(SECRETS_PATH, `${SECRETS_PATH}.orphan-${Date.now()}`);
   update((m) => Object.assign(m, data), Object.keys(data));
   notifyVaultChange();
   audit('import', { ids: Object.keys(data) });

@@ -18,7 +18,7 @@
     "start": "node dashboard.mjs open",
     "setup": "node dashboard.mjs setup",
     "pack": "node pack.mjs",
-    "test": "node --test \"test/*.test.mjs\""
+    "test": "node --test --test-timeout=120000 \"test/*.test.mjs\""
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

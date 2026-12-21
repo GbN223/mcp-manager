@@ -30,7 +30,7 @@ const env = (home) => ({ ...process.env, MCP_MANAGER_HOME: home, USERPROFILE: ho
 const writeConfig = (home, c) => fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(c));
 const storeValue = (home, id, value) => {
   const url = JSON.stringify(pathToFileURL(path.join(ROOT, 'vault.mjs')).href);
-  const r = spawnSync(process.execPath, ['--input-type=module', '-e', `import { setSecret } from ${url}; setSecret(${JSON.stringify(id)}, ${JSON.stringify(value)});`], { env: env(home), encoding: 'utf8' });
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', `import { setSecret } from ${url}; setSecret(${JSON.stringify(id)}, ${JSON.stringify(value)});`], { env: env(home), encoding: 'utf8', timeout: 60_000 });
   assert.equal(r.status, 0, r.stderr);
 };
 /** doctor(loadConfig(), names) in a process bound to `home` (DATA_DIR is fixed at import time). */

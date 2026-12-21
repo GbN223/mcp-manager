@@ -30,7 +30,7 @@ after(() => {
 const url = JSON.stringify(pathToFileURL(path.join(ROOT, 'vault.mjs')).href);
 const prelude = `import * as v from ${url}; v.setVaultActor('test'); const out = {}; const t = (k, f) => { try { out[k] = f(); } catch (e) { out[k] = 'ERR ' + e.message; } };`;
 const vaultDo = (home, body) => {
-  const r = spawnSync(process.execPath, ['--input-type=module', '-e', `${prelude} ${body}; process.stdout.write(JSON.stringify(out));`], { env: { ...process.env, MCP_MANAGER_HOME: home }, encoding: 'utf8' });
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', `${prelude} ${body}; process.stdout.write(JSON.stringify(out));`], { env: { ...process.env, MCP_MANAGER_HOME: home }, encoding: 'utf8', timeout: 60_000 });
   assert.equal(r.status, 0, r.stderr);
   return JSON.parse(r.stdout);
 };
@@ -38,9 +38,14 @@ const vaultDo = (home, body) => {
 const holder = (home, phrase, hours = 1) => new Promise((ok, fail) => {
   const p = spawn(process.execPath, ['--input-type=module', '-e', `${prelude} v.unlockVault(${JSON.stringify(phrase)}, { share: true, hours: ${hours} }); console.log('ready'); setInterval(() => {}, 1000);`], { env: { ...process.env, MCP_MANAGER_HOME: home }, stdio: ['ignore', 'pipe', 'inherit'] });
   p.on('error', fail);
+  p.on('exit', (code) => fail(new Error(`holder exited (${code}) before unlocking`)));
   readline.createInterface({ input: p.stdout }).once('line', () => ok(p));
 });
-const kill = (p) => new Promise((ok) => { p.on('exit', ok); p.kill(); });
+const kill = (p) => new Promise((ok) => {
+  if (p.exitCode !== null || p.signalCode !== null) return ok();
+  p.on('exit', ok);
+  p.kill();
+});
 
 test('protect: locked for every other process; the OS master key is gone; values survive', () => {
   const home = newHome();
