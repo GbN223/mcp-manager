@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { CONFIG_PATH, DATA_DIR, SECRET_RE, normalizeConfig, writeConfigFile } from './lib.mjs';
-import { readSecrets, refId, setSecret } from './vault.mjs';
+import { onVaultChange, readSecrets, refId, setSecret } from './vault.mjs';
 
 export const CONFIG_KEY_ID = 'config/hmac-key';
 export const TRUSTED_PATH = path.join(DATA_DIR, 'config.trusted.json');
@@ -25,6 +25,7 @@ const mac = (key, body) => crypto.createHmac('sha256', key).update(canon(body)).
 const readRaw = (file) => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null);
 
 let cachedKey = null;
+onVaultChange(() => { cachedKey = null; });
 /** Signing key; null when none exists yet (and `create` is false). Throws when the vault is locked. */
 function configKey(create = false) {
   if (cachedKey) return cachedKey;
@@ -48,9 +49,12 @@ function signedBy(key, raw) {
  */
 export function verifyConfig() {
   const raw = readRaw(CONFIG_PATH);
-  if (!raw) return { state: 'ok', raw: null };
+  if (!raw) {
+    // Fresh install (neither file) is fine; a deleted config with a signed copy left is tampering.
+    return { state: fs.existsSync(TRUSTED_PATH) ? 'tampered' : 'ok', raw: null };
+  }
   let key;
-  try { key = configKey(); } catch (e) { return { state: 'locked', raw, error: e.message }; }
+  try { key = configKey(); } catch (e) { return { state: 'locked', raw: null, error: e.message }; }
   // A signature without a key means the key was removed from the vault.
   if (!key) return { state: raw.sig ? 'tampered' : 'unsigned', raw };
   return { state: signedBy(key, raw) ? 'ok' : 'tampered', raw };
@@ -68,6 +72,7 @@ function trustedCopy() {
  */
 export function trustedConfig() {
   const v = verifyConfig();
+  if (v.state === 'locked') return { state: v.state, config: null };
   if (v.state !== 'tampered') return { state: v.state, config: normalizeConfig(v.raw ?? {}) };
   const t = trustedCopy();
   return { state: v.state, config: t && normalizeConfig(t) };

@@ -4,9 +4,9 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import { ROOT, expandRoot, serverSpec, spawnCommand } from './lib.mjs';
+import { DATA_DIR, ROOT, expandRoot, serverSpec, spawnCommand } from './lib.mjs';
 import { liveAgentPlaintext, plainSecrets, plaintextBackups } from './secrets-migrate.mjs';
-import { readSecrets, refId, serverEnv, vaultMode } from './vault.mjs';
+import { readSecrets, refId, refInScope, serverEnv, vaultMode } from './vault.mjs';
 import { projectStatus } from './projects.mjs';
 import { verifyConfig } from './integrity.mjs';
 import { AGENTS, isProxied } from './agents.mjs';
@@ -25,16 +25,21 @@ function killTree(c) {
   else c.kill();
 }
 
-/** Every "vault:<id>" reference in servers and SQL profiles, as id -> ["servers/<name>/<KEY>", ...]. */
+/** Every "vault:<id>" reference in servers, headers, oauth and SQL profiles, as id -> [{ user, scope }]. */
 function vaultRefs(cfg) {
   const refs = new Map();
   const scan = (env, scope) => {
     for (const [k, v] of Object.entries(env || {})) {
       const id = refId(v);
-      if (id !== null) refs.set(id, [...(refs.get(id) || []), `${scope}/${k}`]);
+      if (id === null) continue;
+      refs.set(id, [...(refs.get(id) || []), { user: `${scope}/${k}`, scope }]);
     }
   };
-  for (const [n, s] of Object.entries(cfg.servers || {})) scan(s.env, `servers/${n}`);
+  for (const [n, s] of Object.entries(cfg.servers || {})) {
+    scan(s.env, `servers/${n}`);
+    scan(s.headers, `servers/${n}/headers`);
+    scan(s.oauth, `servers/${n}/oauth`);
+  }
   for (const [n, p] of Object.entries(cfg.sql?.profiles || {})) scan(p, `profiles/${n}`);
   return refs;
 }
@@ -42,11 +47,28 @@ function vaultRefs(cfg) {
 function checkVault(cfg) {
   const refs = vaultRefs(cfg);
   if (!refs.size) return { check: 'vault', status: 'skip', detail: 'no vault references' };
+  const wrong = [];
+  for (const [id, uses] of refs) for (const { user, scope } of uses) if (!refInScope(id, scope)) wrong.push(`${user} -> ${id} (allowed only under ${scope}/…)`);
+  if (wrong.length) return { check: 'vault', status: 'fail', detail: `vault reference outside its scope: ${wrong.join('; ')}` };
   let secrets;
   try { secrets = readSecrets(); } catch (e) { return { check: 'vault', status: 'fail', detail: e.message }; }
   const missing = [...refs].filter(([id]) => !Object.hasOwn(secrets, id));
-  if (missing.length) return { check: 'vault', status: 'fail', detail: `missing: ${missing.map(([id, users]) => `${id} (${users.join(', ')})`).join('; ')}` };
+  if (missing.length) return { check: 'vault', status: 'fail', detail: `missing: ${missing.map(([id, uses]) => `${id} (${uses.map((u) => u.user).join(', ')})`).join('; ')}` };
   return { check: 'vault', status: 'pass', detail: `${refs.size} reference(s) resolve` };
+}
+
+/** "hide all" schema inventories are plaintext files used to decode aliases; flag stale or broken ones. */
+function checkSchemaNames(cfg) {
+  const dir = path.join(DATA_DIR, 'schema-names');
+  let files;
+  try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { return { check: 'schema names', status: 'skip', detail: 'no cached table/column names' }; }
+  if (!files.length) return { check: 'schema names', status: 'skip', detail: 'no cached table/column names' };
+  const allowed = new Set((cfg.sql?.hideAll || []).map((p) => `${encodeURIComponent(p)}.json`));
+  const stale = files.filter((f) => !allowed.has(f));
+  const broken = files.filter((f) => { try { return !Array.isArray(JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'))); } catch { return true; } });
+  const note = `schema-names/ keeps table/column names in plaintext (used to decode aliases, not encrypted): ${files.length} file(s)`;
+  if (stale.length || broken.length) return { check: 'schema names', status: 'warn', detail: `${note}; stale/unreadable: ${[...new Set([...stale, ...broken])].join(', ')} (remove or turn Hide all off to prune)` };
+  return { check: 'schema names', status: 'warn', detail: note };
 }
 
 // ---------- tamper resistance: what an agent with a shell could use to get around the proxy ----------
@@ -67,6 +89,19 @@ function checkPlaintext(cfg) {
   if (found.length) return { check: 'plaintext secrets', status: 'fail', detail: `readable by any program: ${found.join(', ')}. Run: node dashboard.mjs secrets migrate` };
   if (live.length) return { check: 'plaintext secrets', status: 'warn', detail: `in agent configs, for servers not run through PeterGuard: ${live.join(', ')}` };
   return { check: 'plaintext secrets', status: 'pass', detail: 'config.json and backups hold vault references only' };
+}
+
+function checkSqlTls(cfg) {
+  const base = cfg.servers?.[cfg.sql?.server]?.env || {};
+  const weak = [];
+  for (const [name, p] of Object.entries(cfg.sql?.profiles || {})) {
+    const env = { ...base, ...p };
+    if (String(env.DB_TRUST_SERVER_CERTIFICATE).toLowerCase() === 'true') weak.push(`${name}: trusts any server certificate (DB_TRUST_SERVER_CERTIFICATE=true)`);
+    if (env.DB_ENCRYPT !== undefined && String(env.DB_ENCRYPT).toLowerCase() === 'false') weak.push(`${name}: encryption disabled (DB_ENCRYPT=false)`);
+  }
+  if (weak.length) return { check: 'SQL TLS', status: 'warn', detail: `weakened SQL Server transport: ${weak.join('; ')}` };
+  const count = Object.keys(cfg.sql?.profiles || {}).length;
+  return { check: 'SQL TLS', status: count ? 'pass' : 'skip', detail: count ? 'SQL profiles verify server certificates and encrypt' : 'no SQL profiles configured' };
 }
 
 function checkVaultMode() {
@@ -203,7 +238,7 @@ function checkProjects(cfg) {
  */
 export async function doctor(cfg, names = []) {
   const targets = names.length ? names : Object.entries(cfg.servers || {}).filter(([, s]) => s.enabled !== false).map(([n]) => n);
-  const checks = [checkVault(cfg), ...(names.length ? [] : [checkPlaintext(cfg), checkIntegrity(), checkVaultMode(), await checkBoundary(cfg), ...checkBypass(cfg)]),
+  const checks = [checkVault(cfg), ...(names.length ? [] : [checkPlaintext(cfg), checkIntegrity(), checkVaultMode(), checkSqlTls(cfg), checkSchemaNames(cfg), await checkBoundary(cfg), ...checkBypass(cfg)]),
     ...(await Promise.all(targets.map((n) => probeServer(cfg, n)))), ...(names.length ? [] : checkProjects(cfg))];
   return { ok: !checks.some((c) => c.status === 'fail'), checks };
 }

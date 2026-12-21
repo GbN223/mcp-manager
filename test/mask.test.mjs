@@ -13,7 +13,7 @@ test('sensitive columns become keyed tokens that keep equality across formatting
     rowOf([['Email', ' jane.doe@example.com '], ['MobilePhone', '0412345678'], ['FirstName', 'JANE '], ['Address', null], ['VIN', ''], ['DateOfBirth', null]]),
   ]);
   const [a, b] = rows;
-  assert.match(a.Email, /^EMAIL_[0-9a-f]{10}$/);
+  assert.match(a.Email, /^EMAIL_[0-9a-f]{16}$/);
   assert.equal(a.Email, b.Email);
   assert.equal(a.MobilePhone, b.MobilePhone);
   assert.equal(a.FirstName, b.FirstName);
@@ -45,9 +45,9 @@ test('free text loses emails, phones and Luhn-valid card numbers, nothing else',
   ])]);
   const row = rows[0];
   assert.doesNotMatch(row.Notes, /\d{3} \d{3}|jane@|4111/);
-  assert.equal(row.Notes.match(/PHONE_[0-9a-f]{10}/g).length, 2);
+  assert.equal(row.Notes.match(/PHONE_[0-9a-f]{16}/g).length, 2);
   assert.ok(row.Notes.includes(masker.token('email', 'JANE@x.com.au')));
-  assert.match(row.Notes, /card CARD_[0-9a-f]{10}$/);
+  assert.match(row.Notes, /card CARD_[0-9a-f]{16}$/);
   assert.equal(report.valueHits, 4);
   assert.equal(row.Reference, 'INV 4111111111111112 / 2026-12-16');
   assert.equal(row.CustomerID, '0412345678');
@@ -63,7 +63,7 @@ test('secrets are redacted whatever their type; array cells are masked per eleme
 
 test('values quoted in SQL error text are masked', () => {
   const out = masker.maskText("Violation of UNIQUE KEY constraint 'UQ_Email'. The duplicate key value is (jane@x.com).");
-  assert.match(out, /^Violation of UNIQUE KEY constraint 'UQ_Email'\. The duplicate key value is \(EMAIL_[0-9a-f]{10}\)\.$/);
+  assert.match(out, /^Violation of UNIQUE KEY constraint 'UQ_Email'\. The duplicate key value is \(EMAIL_[0-9a-f]{16}\)\.$/);
 });
 
 test('configured words: columns become PII, keep wins over every rule, patterns run last', () => {
@@ -102,6 +102,67 @@ test('masking twice changes nothing: tokens and [REDACTED] stay', () => {
 test('validateMask accepts the config shape and rejects bad rules', () => {
   validateMask({ enabled: true, columns: ['sdt'], keep: [], patterns: [{ name: 'x', regex: 'a+', replace: '*' }] });
   validateMask({ enabled: false, patterns: [] });
+  validateMask({ enabled: true, strict: true, patterns: [] });
+  assert.throws(() => validateMask({ enabled: true, strict: 'yes', patterns: [] }), /mask.strict/);
   assert.throws(() => validateMask({ enabled: true, patterns: [{ name: 'bad', regex: '(', replace: '' }] }), /Invalid regular expression/);
   assert.throws(() => validateMask({ enabled: true, keep: [''], patterns: [] }), /mask.keep/);
+});
+
+test('unsafe regex patterns are rejected before they can stall a proxy', () => {
+  const bad = ['(a+)+$', '(?:a*)*b', '((ab)+)+', '(a)\\1', '(?<x>a)\\k<x>', 'a'.repeat(201)];
+  for (const regex of bad) assert.throws(() => validateMask({ enabled: true, patterns: [{ name: 'x', regex, replace: '' }] }), /mask pattern|unsafe mask pattern/, regex);
+  assert.throws(() => new Masker({ key: KEY, patterns: [{ regex: '(a+)+$', replace: '' }] }), /unsafe mask pattern/);
+  // Ordinary bounded patterns still compile.
+  validateMask({ enabled: true, patterns: [{ regex: '[A-Z]{2,4}-\\d+?', replace: '#' }] });
+  new Masker({ key: KEY, patterns: [{ regex: 'WC-(\\d+)', replace: 'WC-#' }] });
+});
+
+test('nested objects and arrays inherit the parent key kind', () => {
+  const out = masker.maskData({
+    customer_name: { first: 'Jane', last: 'Doe' },
+    Email: ['jane@x.com', { backup: 'other@x.com' }],
+    CustomerId: { value: 7 },
+  });
+  assert.equal(out.customer_name.first, masker.token('name', 'Jane'));
+  assert.equal(out.customer_name.last, masker.token('name', 'Doe'));
+  assert.equal(out.Email[0], masker.token('email', 'jane@x.com'));
+  assert.equal(out.Email[1].backup, masker.token('email', 'other@x.com'));
+  assert.equal(out.CustomerId.value, 7, 'ID columns are still excluded');
+});
+
+test('rows with sparse or alias columns: union of keys and strict PII mode', () => {
+  const sparse = masker.maskRows([
+    { Email: 'a@x.com' },
+    { Phone: '0412345678', Email: 'b@x.com' },
+  ]);
+  assert.equal(sparse.rows[0].Email, masker.token('email', 'a@x.com'));
+  assert.equal(sparse.rows[1].Phone, masker.token('phone', '0412345678'));
+  assert.deepEqual(sparse.report.columns, { Email: 'email', Phone: 'phone' });
+  assert.equal('Phone' in sparse.rows[0], false);
+
+  const strict = new Masker({ key: KEY, strict: true });
+  const r = strict.maskRows([{ x: 'Jane Doe', Notes: 'call me', Status: 'ok', CustomerId: 5, IsEmailOptIn: true }]);
+  assert.match(r.rows[0].x, /^PII_[0-9a-f]{16}$/);
+  assert.match(r.rows[0].Notes, /^PII_[0-9a-f]{16}$/);
+  assert.equal(r.rows[0].Status, 'ok');
+  assert.equal(r.rows[0].CustomerId, 5);
+  assert.equal(r.rows[0].IsEmailOptIn, true);
+  assert.deepEqual(r.report.unknown, ['x', 'Notes']);
+  assert.match(describeReport(r.report), /Notes=PII/);
+});
+
+test('new tokens are 64-bit and old 10-hex tokens still pass through', () => {
+  const old = 'EMAIL_1a2b3c4d5e';
+  const fresh = 'EMAIL_' + 'abcdef0123456789';
+  const { rows } = masker.maskRows([{ Email: old }, { Email: fresh }, { Email: 'jane@x.com' }]);
+  assert.equal(rows[0].Email, old);
+  assert.equal(rows[1].Email, fresh);
+  assert.match(rows[2].Email, /^EMAIL_[0-9a-f]{16}$/);
+  assert.notEqual(rows[2].Email, fresh);
+});
+
+test('SECRET_RE covers URLs, DSNs, cookies, sessions and certificates without catching TLS toggles', async () => {
+  const { SECRET_RE } = await import('../lib.mjs');
+  for (const k of ['API_URL', 'SERVICE_URI', 'ODBC_DSN', 'HTTP_COOKIE', 'SESSION', 'DB_CERT_PEM', 'CLIENT_CERTIFICATE', 'DATABASE_URL']) assert.ok(SECRET_RE.test(k), k);
+  for (const k of ['DB_TRUST_SERVER_CERTIFICATE', 'MSSQL_TRUST_SERVER_CERTIFICATE', 'DB_ENCRYPT', 'CONNECT_TIMEOUT', 'SESSION_TIMEOUT', 'SESSION_TTL', 'JIRA_PROJECT_KEYS', 'REGION', 'CONCERT_ID']) assert.equal(SECRET_RE.test(k), false, k);
 });

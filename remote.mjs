@@ -33,7 +33,7 @@ const brief = (msg) => {
 };
 const Transport = s.transport === 'sse' ? SSEClientTransport : StreamableHTTPClientTransport;
 const transport = new Transport(checkRemoteUrl(s.url), {
-  requestInit: { headers: resolveEnv(s.headers || {}) },
+  requestInit: { headers: resolveEnv(s.headers || {}, `servers/${NAME}/headers`) },
   authProvider: s.oauth ? new VaultOAuthProvider(NAME, s, { port: cfg.dashboardPort }) : undefined,
 });
 const initIds = new Set();

@@ -52,7 +52,7 @@ export class VaultOAuthProvider {
     const o = this.s.oauth || {};
     if (o.clientId) {
       const info = { client_id: o.clientId };
-      const resolved = resolveEnv({ v: o.clientSecret || '' }).v;
+      const resolved = resolveEnv({ v: o.clientSecret || '' }, `servers/${this.name}/oauth`).v;
       if (resolved) info['client_' + 'secret'] = resolved; // RFC 7591 client_secret
       return info;
     }

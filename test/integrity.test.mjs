@@ -2,12 +2,13 @@
 // proxy, blocks dashboard saves until reviewed, and can be accepted or reverted. Throwaway data dir; its
 // master key in the OS credential store is deleted afterwards.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { pathToFileURL } from 'node:url';
 import { after, test } from 'node:test';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -117,4 +118,52 @@ test('proxy: a running session and a cold start both ignore the outside edit', a
   await init(s);
   assert.match(await s.call('read'), /^ERR.*changed outside PeterGuard/, 'nothing signed to run: refuses');
   await s.close();
+});
+
+test('locked vault never falls back to raw config; unlock restores signed settings; deleted config uses the signed copy', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-integrity-lock-'));
+  const cfg = path.join(home, 'config.json');
+  const env = { ...process.env, MCP_MANAGER_HOME: home };
+  const mod = (f) => JSON.stringify(pathToFileURL(path.join(ROOT, f)).href);
+  try {
+    const setup = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import fs from 'node:fs';
+      import { adoptUnsigned } from ${mod('integrity.mjs')};
+      import { protectVault } from ${mod('vault.mjs')};
+      fs.writeFileSync(${JSON.stringify(cfg)}, JSON.stringify(${JSON.stringify(signedCfg)}));
+      adoptUnsigned();
+      protectVault('locked test passphrase');
+    `], { env, encoding: 'utf8' });
+    assert.equal(setup.status, 0, setup.stderr);
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import fs from 'node:fs';
+      import * as I from ${mod('integrity.mjs')};
+      import { unlockVault } from ${mod('vault.mjs')};
+      const before = I.trustedConfig();
+      const verify = I.verifyConfig().state;
+      unlockVault('locked test passphrase');
+      const after = I.trustedConfig();
+      fs.rmSync(${JSON.stringify(cfg)});
+      const deleted = I.verifyConfig().state;
+      const fallback = I.trustedConfig();
+      process.stdout.write(JSON.stringify({
+        before, verify, afterState: after.state, afterPolicy: after.config?.policy.writes,
+        deleted, fallbackState: fallback.state, fallbackPolicy: fallback.config?.policy.writes,
+      }));
+    `], { env, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    const out = JSON.parse(r.stdout);
+    assert.deepEqual(out.before, { state: 'locked', config: null }, 'locked vault exposes no config');
+    assert.equal(out.verify, 'locked');
+    assert.equal(out.afterState, 'ok');
+    assert.equal(out.afterPolicy, 'deny', 'signed settings are used again after unlock');
+    assert.equal(out.deleted, 'tampered', 'deleted config with a signed copy is not treated as fresh');
+    assert.equal(out.fallbackState, 'tampered');
+    assert.equal(out.fallbackPolicy, 'deny', 'signed copy is the fallback');
+  } finally {
+    for (const kind of ['master-key', 'session-key']) {
+      try { new Entry('mcp-manager', `${kind}:${path.resolve(home)}`).deletePassword(); } catch {}
+    }
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });

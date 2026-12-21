@@ -4,7 +4,7 @@ import mssql from 'mssql';
 
 let pool = null;
 
-function connectionConfig() {
+export function connectionConfig() {
   const { DB_SERVER, DB_USER, DB_DATABASE_NAME, DB_ENCRYPT, DB_TRUST_SERVER_CERTIFICATE } = process.env;
   if (!DB_SERVER) throw new Error('DB_SERVER is not set: start this server through PeterGuard (proxy.mjs sql-server, or `run sql-server`)');
   return {
@@ -14,7 +14,7 @@ function connectionConfig() {
     database: DB_DATABASE_NAME || 'master',
     options: {
       encrypt: DB_ENCRYPT ? DB_ENCRYPT !== 'false' : true,
-      trustServerCertificate: DB_TRUST_SERVER_CERTIFICATE !== 'false',
+      trustServerCertificate: DB_TRUST_SERVER_CERTIFICATE === 'true',
       enableArithAbort: true,
     },
     pool: { max: 5, min: 0, idleTimeoutMillis: 30000 },

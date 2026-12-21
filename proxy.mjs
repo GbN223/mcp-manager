@@ -6,12 +6,12 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import readline from 'node:readline';
-import { loadConfig, serverSpec, writeLog, spawnCommand, CONFIG_PATH } from './lib.mjs';
+import { normalizeConfig, serverSpec, writeLog, spawnCommand, CONFIG_PATH } from './lib.mjs';
 import { trustedConfig, TAMPERED_MESSAGE } from './integrity.mjs';
 import { maskData } from './mask.mjs';
-import { DATABASES_SQL, hideAllLines, hideNames, realNamesIn, revealNames, saveProfileNames, schemaNamesSql } from './rename.mjs';
+import { DATABASES_SQL, hideAllLines, hideNames, pruneProfileNames, realNamesIn, redactSqlLiterals, removeProfileNames, revealArgs, revealNames, saveProfileNames, schemaNamesSql } from './rename.mjs';
 import { argsError, callKind, checkApproval, decide, decideApproval, sessionGrants } from './guard.mjs';
-import { refId, resolveEnv, setVaultActor, vaultLocked, LOCKED_MESSAGE, SECRETS_PATH } from './vault.mjs';
+import { refId, serverEnv, setVaultActor, vaultLocked, LOCKED_MESSAGE, SECRETS_PATH } from './vault.mjs';
 import { maybeBridge } from './boundary-client.mjs';
 
 const NAME = process.argv[2];
@@ -28,9 +28,13 @@ try {
   process.exit(1);
 }
 setVaultActor(`proxy:${NAME}`);
-let cfg = loadConfig(); // replaced below by the verified config; only the logger may see this one
+// Until the signed config is verified, run with safe defaults (masking enabled), never raw config.json.
+let cfg = normalizeConfig();
+let configVerified = false;
 let isSql = false;
 let active = ''; // session-local SQL profile
+const schemaLines = new Map(); // profile -> Promise<string[]> (with .done and .sig)
+let renameCache = { mask: null, lines: null, out: null };
 const session = `${NAME}-${process.pid}`;
 
 const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\n');
@@ -38,7 +42,8 @@ const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\n');
 const log = (rec) => {
   try {
     const safe = { ts: new Date().toISOString(), server: NAME, session, profile: isSql ? active : undefined, ...rec };
-    for (const k of ['args', 'raw', 'result', 'error']) if (safe[k] !== undefined) safe[k] = maskData(safe[k], cfg.mask);
+    for (const k of ['args', 'aiArgs', 'raw', 'result', 'error']) if (safe[k] !== undefined) safe[k] = maskData(safe[k], cfg.mask);
+    for (const k of ['args', 'aiArgs']) if (safe[k] !== undefined) safe[k] = redactSqlLiterals(safe[k]);
     writeLog(safe, cfg.logMaxChars);
   } catch (e) { process.stderr.write(`[proxy] log failed: ${e.message}\n`); }
 };
@@ -47,21 +52,33 @@ const log = (rec) => {
 // config.json changed outside PeterGuard (bad signature) is never used: the proxy keeps the settings it
 // runs with, or on a cold start the last signed copy. Each new outside change is logged once.
 let tamperSeen = null;
-/** Verified config, or null when config.json was tampered with and no signed copy exists. */
+/** Verified config, or null when config.json was tampered with / locked and no signed copy exists. */
 function loadTrusted() {
   const r = trustedConfig();
-  if (r.state !== 'tampered') { tamperSeen = null; return r.config; }
+  if (r.state === 'locked') { tamperSeen = null; configVerified = false; return null; }
+  if (r.state !== 'tampered') { tamperSeen = null; configVerified = true; return r.config; }
   const stamp = fs.existsSync(CONFIG_PATH) ? fs.statSync(CONFIG_PATH).mtimeMs : 0;
   if (stamp !== tamperSeen) {
     tamperSeen = stamp;
     log({ dir: 'event', event: 'config-tampered', fallback: !!r.config });
     process.stderr.write(`[proxy] ${NAME}: ${TAMPERED_MESSAGE}; ${r.config ? 'using the last signed settings' : 'not starting'}\n`);
   }
+  configVerified = !!r.config;
   return r.config;
 }
-cfg = loadTrusted() ?? cfg;
-isSql = NAME === cfg.sql.server;
-active = cfg.sql.active;
+/** Switch to a verified config, preserving a session-selected SQL profile unless the default changed. */
+function adoptConfig(next) {
+  const prevDefault = cfg.sql.active;
+  const wasSql = isSql;
+  cfg = next;
+  isSql = NAME === cfg.sql.server;
+  if (!active || (isSql && (cfg.sql.active !== prevDefault || !wasSql))) active = cfg.sql.active;
+  else if (isSql && cfg.sql.profiles && active && !Object.hasOwn(cfg.sql.profiles, active)) active = cfg.sql.active;
+  reconcileSchemas();
+}
+const initialCfg = loadTrusted();
+if (initialCfg) adoptConfig(initialCfg);
+else { isSql = NAME === cfg.sql.server; active = cfg.sql.active; }
 
 // ---------- child management ----------
 let child = null;
@@ -82,17 +99,18 @@ let seenKey = null; // key the running child (or the last config seen) correspon
 
 /** Throws when a referenced secret cannot be read; the caller answers the pending request with that error. */
 function startChild() {
+  // A passphrase-protected vault gates every server, not only those with secrets: PeterGuard must be open and unlocked.
+  if (vaultLocked()) throw new Error(LOCKED_MESSAGE);
   // Re-checked here too: a config edited while the vault was locked could not be verified then.
   const fresh = loadTrusted();
   if (!fresh) throw new Error(TAMPERED_MESSAGE);
-  cfg = fresh;
+  adoptConfig(fresh);
   seenKey = keyOf(cfg);
-  // A passphrase-protected vault gates every server, not only those with secrets: PeterGuard must be open and unlocked.
-  if (vaultLocked()) throw new Error(LOCKED_MESSAGE);
+  if (seenKey === null) throw new Error(`MCP server "${NAME}" is disabled or removed in PeterGuard`);
   const spec = serverSpec(cfg, NAME, active);
   const c = spawnCommand(spec.command, spec.args || [], {
     cwd: spec.cwd || undefined,
-    env: { ...process.env, ...resolveEnv(spec.env) },
+    env: { ...process.env, ...serverEnv(cfg, NAME, active) },
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
@@ -120,10 +138,19 @@ function startChild() {
 
 function toChild(msg) {
   if (!child) {
-    let reason = keyOf(cfg) === null ? `MCP server "${NAME}" is disabled or removed in PeterGuard` : null;
-    if (!reason) {
-      try { startChild(); } catch (e) { reason = `MCP server "${NAME}" cannot start: ${e.message}`; log({ dir: 'event', event: 'start-failed', error: e.message }); }
-    }
+    let reason = null;
+    try {
+      if (vaultLocked()) reason = `MCP server "${NAME}" cannot start: ${LOCKED_MESSAGE}`;
+      else {
+        if (!configVerified) {
+          const next = loadTrusted();
+          if (next) adoptConfig(next);
+        }
+        if (!configVerified) reason = `MCP server "${NAME}" cannot start: ${TAMPERED_MESSAGE}`;
+        else if (keyOf(cfg) === null) reason = `MCP server "${NAME}" is disabled or removed in PeterGuard`;
+        else startChild();
+      }
+    } catch (e) { reason = `MCP server "${NAME}" cannot start: ${e.message}`; log({ dir: 'event', event: 'start-failed', error: e.message }); }
     if (reason) {
       if (msg.id !== undefined) {
         pending.delete(msg.id);
@@ -177,12 +204,19 @@ async function handleSqlTool(msg) {
   let result;
   if (name === 'mgr_list_sql_servers') result = textResult(profileList());
   else {
-    cfg = loadTrusted() ?? cfg;
-    if (!cfg.sql.profiles[args.profile]) result = { isError: true, content: [{ type: 'text', text: `Unknown profile "${args.profile}". Available: ${Object.keys(cfg.sql.profiles).join(', ')}` }] };
+    if (vaultLocked()) result = { isError: true, content: [{ type: 'text', text: LOCKED_MESSAGE }] };
     else {
-      active = args.profile;
-      restartChild();
-      result = textResult({ switched: true, active: profileList().find((p) => p.active) });
+      const next = loadTrusted();
+      if (!next) result = { isError: true, content: [{ type: 'text', text: TAMPERED_MESSAGE }] };
+      else {
+        adoptConfig(next);
+        if (!cfg.sql.profiles[args.profile]) result = { isError: true, content: [{ type: 'text', text: `Unknown profile "${args.profile}". Available: ${Object.keys(cfg.sql.profiles).join(', ')}` }] };
+        else {
+          active = args.profile;
+          restartChild();
+          result = textResult({ switched: true, active: profileList().find((p) => p.active) });
+        }
+      }
     }
   }
   log({ dir: 'call', id: msg.id, method: 'tools/call', tool: name, args, result, ms: Date.now() - t0 });
@@ -346,23 +380,62 @@ if ($window.ShowDialog() -eq $true) {
 
 // ---------- hidden schema names ----------
 // A "hide all" SQL profile hides every table and column name of its database, read once per session and profile.
-const schemaLines = new Map(); // profile -> Promise<string[]>
-let renameCache = { mask: null, lines: null, out: null };
 const hidingAll = () => isSql && (cfg.sql.hideAll ?? []).includes(active);
+/** Which database/config a cached name list belongs to: a changed profile re-reads the names. */
+const schemaSig = (profile) => JSON.stringify([cfg.servers?.[cfg.sql.server]?.env ?? null, cfg.sql.profiles?.[profile] ?? null]);
 
-function internalCall(name, args) {
+/** Drop cached names when hide-all is off, a profile is removed or its connection changed; clean stale decode files too. */
+function reconcileSchemas() {
+  const hide = new Set((cfg.sql?.hideAll ?? []).filter((p) => Object.hasOwn(cfg.sql.profiles ?? {}, p)));
+  for (const [profile, p] of schemaLines) {
+    if (!hide.has(profile) || p.sig !== schemaSig(profile)) {
+      schemaLines.delete(profile);
+      if (p.done) removeProfileNames(profile);
+    }
+  }
+  pruneProfileNames(hide);
+  renameCache = { mask: null, lines: null, out: null };
+}
+
+function internalCall(method, params) {
   if (!child) startChild();
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const id = `__mgr_${++internalId}`;
-    pending.set(id, { method: 'tools/call', internal: true, resolve });
-    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }) + '\n');
+    pending.set(id, { method, internal: true, resolve });
+    try { child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); }
+    catch (e) { pending.delete(id); reject(e); }
   });
 }
 
+let toolsListRequest = null;
+/** Discover the server's tools ourselves when the client calls with a cached list and never sent tools/list. */
+async function discoverSqlTool() {
+  if (!toolsListRequest) {
+    toolsListRequest = internalCall('tools/list', {}).then((r) => {
+      if (r.error) throw new Error(r.error.message ?? 'tools/list failed');
+      return r.result?.tools ?? [];
+    }).finally(() => { toolsListRequest = null; });
+  }
+  const tools = await toolsListRequest;
+  for (const t of tools) if (t?.name) toolDefs.set(t.name, t);
+  return tools;
+}
+
 async function loadSchemaLines() {
-  const tool = toolDefs.has('execute_sql_query') && !toolDefs.has('mssql_query') ? 'execute_sql_query' : 'mssql_query';
+  const known = () => (toolDefs.has('execute_sql_query') ? 'execute_sql_query' : toolDefs.has('mssql_query') ? 'mssql_query' : null);
+  const tool = known() ?? ((await discoverSqlTool()), known());
+  if (!tool) throw new Error('the server exposes neither execute_sql_query nor mssql_query');
+  // Each SQL server tool has its own schema: the built-in execute_sql_query takes `limit`/`format`,
+  // the mssql plugin takes `maxRows`/`response_format`. Send only the fields the tool actually declares.
+  const props = toolDefs.get(tool)?.inputSchema?.properties ?? {};
+  const schemaArgs = (query) => {
+    const args = { query };
+    if (Object.hasOwn(props, 'limit')) args.limit = 1000; else args.maxRows = 1000;
+    if (Object.hasOwn(props, 'format')) args.format = 'json'; else args.response_format = 'json';
+    return args;
+  };
   const rows = async (query) => {
-    const r = await internalCall(tool, { query, maxRows: 1000, response_format: 'json' });
+    const r = await internalCall('tools/call', { name: tool, arguments: schemaArgs(query) });
     if (r.error || r.result?.isError) throw new Error(r.error?.message ?? r.result?.content?.[0]?.text ?? 'query failed');
     const data = JSON.parse(r.result.content.find((x) => x.type === 'text').text);
     return data.rows ?? data.recordset ?? data;
@@ -381,19 +454,59 @@ async function loadSchemaLines() {
 /** Make sure the active profile's names are known before anything reaches the server or the AI. */
 async function prepareNames() {
   if (!hidingAll()) return;
-  if (!schemaLines.has(active)) {
+  const sig = schemaSig(active);
+  const old = schemaLines.get(active);
+  if (!old || old.sig !== sig) {
+    if (old) schemaLines.delete(active);
     const profile = active, p = loadSchemaLines();
+    p.sig = sig;
     schemaLines.set(profile, p);
-    p.then((lines) => { p.done = lines; }, () => schemaLines.delete(profile));
+    p.then((lines) => { p.done = lines; }, () => { if (schemaLines.get(profile) === p) schemaLines.delete(profile); });
   }
   await schemaLines.get(active);
 }
 
-/** Rename inside what a tool returned (text, structured content, error text), never the MCP envelope itself. */
-function hideForAi(msg, mask) {
+const HIDE_RESULT_METHODS = new Set(['tools/call', 'tools/list', 'prompts/list', 'prompts/get', 'resources/list', 'resources/templates/list', 'resources/read']);
+/** Rename hidden schema names in results, definitions, errors and resource/prompt content; keep protocol names callable. */
+function hideForAi(msg, mask, method) {
   const r = msg.result;
-  if (Array.isArray(r?.content)) r.content = r.content.map((c) => (c?.type === 'text' && typeof c.text === 'string' ? { ...c, text: hideNames(c.text, mask) } : c));
-  if (r?.structuredContent !== undefined) r.structuredContent = hideNames(r.structuredContent, mask);
+  if (r !== undefined && HIDE_RESULT_METHODS.has(method)) {
+    if (method === 'tools/list' && r && typeof r === 'object' && Array.isArray(r.tools)) {
+      const { tools, nextCursor, ...rest } = r;
+      msg.result = {
+        ...hideNames(rest, mask),
+        tools: tools.map((t) => {
+          if (!t || typeof t !== 'object') return hideNames(t, mask);
+          const { name, ...other } = t;
+          return { ...(Object.hasOwn(t, 'name') ? { name } : {}), ...hideNames(other, mask) };
+        }),
+        ...(nextCursor !== undefined ? { nextCursor: hideNames(nextCursor, mask) } : {}),
+      };
+    } else if (method === 'prompts/list' && r && typeof r === 'object' && Array.isArray(r.prompts)) {
+      const { prompts, nextCursor, ...rest } = r;
+      msg.result = {
+        ...hideNames(rest, mask),
+        prompts: prompts.map((p) => {
+          if (!p || typeof p !== 'object') return hideNames(p, mask);
+          const { name, ...other } = p;
+          return { ...(Object.hasOwn(p, 'name') ? { name } : {}), ...hideNames(other, mask) };
+        }),
+        ...(nextCursor !== undefined ? { nextCursor: hideNames(nextCursor, mask) } : {}),
+      };
+    } else if (method === 'resources/read' && r && typeof r === 'object' && Array.isArray(r.contents)) {
+      const { contents, ...rest } = r;
+      msg.result = {
+        ...hideNames(rest, mask),
+        contents: contents.map((c) => {
+          if (!c || typeof c !== 'object' || typeof c.blob !== 'string') return hideNames(c, mask);
+          const { blob, ...other } = c;
+          return { ...hideNames(other, mask), blob };
+        }),
+      };
+    } else {
+      msg.result = hideNames(r, mask);
+    }
+  }
   if (typeof msg.error?.message === 'string') msg.error = { ...msg.error, message: hideNames(msg.error.message, mask) };
 }
 
@@ -412,20 +525,40 @@ function onClientLine(line) {
   try { msg = JSON.parse(line); } catch { return log({ dir: 'event', event: 'bad-client-json', raw: line }); }
   if (!msg.method && elicits.has(msg.id)) { elicits.delete(msg.id); return log({ dir: 'event', event: 'elicitation-blocked', id: msg.id }); }
   if (isSql && msg.method === 'tools/call' && SQL_TOOLS.some((t) => t.name === msg.params?.name)) return void handleSqlTool(msg);
+  if (msg.method && msg.params && msg.method !== 'tools/call') {
+    const hideActive = (cfg.mask?.hide?.length ?? 0) > 0 || hidingAll();
+    if (hideActive) {
+      const mask = renameMask();
+      if (msg.method === 'prompts/get' || ['resources/read', 'resources/subscribe', 'resources/unsubscribe'].includes(msg.method)) {
+        msg.params = revealArgs(msg.params, mask);
+      } else if (['tools/list', 'prompts/list', 'resources/list', 'resources/templates/list'].includes(msg.method) && typeof msg.params.cursor === 'string') {
+        msg.params = { ...msg.params, cursor: revealNames(msg.params.cursor, mask) };
+      }
+    }
+  }
   if (msg.method === 'tools/call' && msg.id !== undefined) {
-    return void prepareNames()
+    return void Promise.resolve()
       .then(() => {
-        // Hidden schema names: the AI writes aliases; the guard, the log and the server see the real names.
-        const sent = msg.params?.arguments;
-        if (sent) {
-          const mask = renameMask(), leaked = realNamesIn(sent, mask);
-          msg.params.arguments = revealNames(sent, mask);
-          const changed = JSON.stringify(msg.params.arguments) !== JSON.stringify(sent);
-          if (changed || leaked.length) aiSent.set(msg.id, { aiArgs: changed ? sent : undefined, leaked: leaked.length ? leaked : undefined });
+        if (vaultLocked()) return refuse(msg, 'error', LOCKED_MESSAGE);
+        if (!configVerified) {
+          const next = loadTrusted();
+          if (!next) return refuse(msg, 'error', TAMPERED_MESSAGE);
+          adoptConfig(next);
         }
-        return guardCall(msg).catch((e) => refuse(msg, 'error', `PeterGuard could not check this call (${e.message}); it was not run.`));
-      }, (e) => refuse(msg, 'error', `PeterGuard hides every table and column name of SQL profile "${active}" and could not read them (${e.message}); the call was not run.`))
-      .then((ok) => ok && forward(msg));
+        return prepareNames().then(() => {
+          // Hidden schema names: the AI writes aliases; the guard, the log and the server see the real names.
+          const sent = msg.params?.arguments;
+          if (sent) {
+            const mask = renameMask(), leaked = realNamesIn(sent, mask);
+            msg.params.arguments = revealArgs(sent, mask);
+            const changed = JSON.stringify(msg.params.arguments) !== JSON.stringify(sent);
+            if (changed || leaked.length) aiSent.set(msg.id, { aiArgs: changed ? sent : undefined, leaked: leaked.length ? leaked : undefined });
+          }
+          return guardCall(msg);
+        }, (e) => refuse(msg, 'error', `PeterGuard hides every table and column name of SQL profile "${active}" and could not read them (${e.message}); the call was not run.`));
+      })
+      .then((ok) => ok && forward(msg))
+      .catch((e) => refuse(msg, 'error', `PeterGuard could not check this call (${e.message}); it was not run.`));
   }
   forward(msg);
 }
@@ -462,7 +595,7 @@ function onChildLine(c, line) {
     if (isSql) msg.result.tools = [...SQL_TOOLS, ...msg.result.tools];
   }
   // The log keeps what the AI got (masked, aliased); the arguments stay in real names.
-  if (p?.method === 'tools/call') hideForAi(msg, renameMask());
+  if ((p?.method && HIDE_RESULT_METHODS.has(p.method)) || typeof msg.error?.message === 'string') hideForAi(msg, renameMask(), p?.method);
   if (p?.method === 'tools/call') log({ dir: 'call', id: msg.id, method: p.method, tool: p.tool, args: p.args, aiArgs: p.aiArgs, leaked: p.leaked, result: msg.result, error: msg.error, masked: JSON.stringify(msg) !== before, ms: Date.now() - p.t0 });
   send(msg);
 }
@@ -471,11 +604,9 @@ function onChildLine(c, line) {
 // A changed server restarts its child; the client gets list_changed and re-lists tools without an agent restart.
 function onConfigChange() {
   try {
-    const prevDefault = cfg.sql.active;
     const next = loadTrusted();
-    if (!next) return; // outside change and nothing signed to fall back to: keep what is running
-    cfg = next;
-    if (isSql && cfg.sql.active !== prevDefault) active = cfg.sql.active;
+    if (!next) return; // locked, or outside change and nothing signed to fall back to: keep what is running
+    adoptConfig(next);
     const key = keyOf(cfg);
     if (key === seenKey) return;
     log({ dir: 'event', event: 'config-changed', enabled: key !== null });
@@ -488,9 +619,11 @@ function onConfigChange() {
 fs.watchFile(CONFIG_PATH, { interval: 1000 }, onConfigChange);
 // Locking the vault (or closing the dashboard that unlocked it) stops the running server too.
 setInterval(() => {
-  if (!child) return;
-  try { if (vaultLocked()) { log({ dir: 'event', event: 'vault-locked' }); stopChild(`MCP server "${NAME}" stopped: ${LOCKED_MESSAGE}`); } }
-  catch (e) { process.stderr.write(`[proxy] vault check failed: ${e.message}\n`); }
+  try {
+    if (!vaultLocked()) return;
+    configVerified = false;
+    if (child) { log({ dir: 'event', event: 'vault-locked' }); stopChild(`MCP server "${NAME}" stopped: ${LOCKED_MESSAGE}`); }
+  } catch (e) { process.stderr.write(`[proxy] vault check failed: ${e.message}\n`); }
 }, 5000).unref();
 fs.watchFile(SECRETS_PATH, { interval: 1000 }, onConfigChange);
 

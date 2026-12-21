@@ -91,6 +91,22 @@ test('doctor passes for healthy servers: tool count, SQL probe, vault, project c
   assert.ok(!JSON.stringify(r).includes('k-1'));
 });
 
+test('doctor flags vault refs outside their scope and plaintext/stale schema-name caches', () => {
+  const home = newHome();
+  const fake = fakeServer(home);
+  writeConfig(home, { servers: { db: srv(fake, 'ok', { env: { SVC_VALUE: ref('servers/other/SVC_VALUE') } }) }, sql: { server: 'db', active: '', profiles: {} } });
+  storeValue(home, 'servers/other/SVC_VALUE', 'k-1');
+  fs.mkdirSync(path.join(home, 'schema-names'));
+  fs.writeFileSync(path.join(home, 'schema-names', 'old-profile.json'), JSON.stringify(['HiddenName']));
+  const one = runDoctor(home, ['db']);
+  assert.equal(one.by.vault.status, 'fail');
+  assert.match(one.by.vault.detail, /vault reference outside its scope: servers\/db\/SVC_VALUE -> servers\/other\/SVC_VALUE/);
+  assert.equal(one.ok, false);
+  const full = runDoctor(home);
+  assert.equal(full.by['schema names'].status, 'warn');
+  assert.match(full.by['schema names'].detail, /plaintext.*old-profile\.json/);
+});
+
 test('doctor fails: missing secret, server that exits, server that never answers, SQL error, unproxied project', () => {
   const home = newHome();
   const fake = fakeServer(home);
@@ -98,7 +114,7 @@ test('doctor fails: missing secret, server that exits, server that never answers
   fs.mkdirSync(proj);
   writeConfig(home, {
     servers: {
-      unresolved: srv(fake, 'ok', { env: { SVC_VALUE: ref('missing/X') } }),
+      unresolved: srv(fake, 'ok', { env: { SVC_VALUE: ref('servers/unresolved/SVC_VALUE') } }),
       dies: srv(fake, 'exit'),
       hangs: srv(fake, 'hang', { timeout: 1500 }),
       db: srv(fake, 'sql'),
@@ -110,9 +126,9 @@ test('doctor fails: missing secret, server that exits, server that never answers
   const r = runDoctor(home);
   assert.ok(Date.now() - t0 < 20_000);
   assert.equal(r.ok, false);
-  assert.match(r.by.vault.detail, /missing: missing\/X \(servers\/unresolved\/SVC_VALUE\)/);
+  assert.match(r.by.vault.detail, /missing: servers\/unresolved\/SVC_VALUE \(servers\/unresolved\/SVC_VALUE\)/);
   assert.equal(r.by['server unresolved'].status, 'fail');
-  assert.match(r.by['server unresolved'].detail, /secret "missing\/X" is not in the vault/);
+  assert.match(r.by['server unresolved'].detail, /secret "servers\/unresolved\/SVC_VALUE" is not in the vault/);
   assert.equal(r.by['server dies'].status, 'fail');
   assert.match(r.by['server dies'].detail, /exited \(3\): fake: boom/);
   assert.deepEqual(r.by['server hangs'], { check: 'server hangs', status: 'fail', detail: 'no answer within 1500 ms' });

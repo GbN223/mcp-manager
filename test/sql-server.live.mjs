@@ -39,16 +39,16 @@ try {
   });
   assert.doesNotMatch(masked, /jane\.doe|0412 345 678|hunter2/i);
   const [row] = JSON.parse(masked).rows;
-  assert.match(row.Email, /^EMAIL_[0-9a-f]{10}$/);
+  assert.match(row.Email, /^EMAIL_[0-9a-f]{16}$/);
   assert.ok(row.Notes.includes(row.Email), 'same address gives the same token in a column and in free text');
-  assert.match(row.Notes, /PHONE_[0-9a-f]{10}/);
+  assert.match(row.Notes, /PHONE_[0-9a-f]{16}/);
   assert.equal(row.PasswordHash, '[REDACTED]');
   assert.equal(row.CustomerId, 42);
   assert.equal(row.EmailVerified, true);
   console.log('PASS result rows are masked');
 
   const err = await call({ query: "SELECT CAST('jane.doe@example.com' AS int)" });
-  assert.match(err, /^Error executing query: .*EMAIL_[0-9a-f]{10}/);
+  assert.match(err, /^Error executing query: .*EMAIL_[0-9a-f]{16}/);
   assert.doesNotMatch(err, /jane\.doe/i);
   console.log('PASS error text is masked');
 } finally {

@@ -38,19 +38,22 @@ export function backupFiles() {
   return out;
 }
 
-// One `key = "value"` (TOML) or `"key": "value"` (JSON) pair; the value is a double-quoted string.
-const PAIR = /(["']?)([A-Za-z0-9_.-]+)\1(\s*[:=]\s*)"((?:[^"\\\n]|\\.)*)"/g;
+// One `key = "value"` (TOML) or `"key": "value"` (JSON) pair; the value is a double- or single-quoted string.
+const PAIR = /(["']?)([A-Za-z0-9_.-]+)\1(\s*[:=]\s*)(?:"((?:[^"\\\n]|\\.)*)"|'([^'\n]*)')/g;
 
 /**
  * Replace every plaintext value of a secret-named key in JSON or TOML text with "vault:<idFor(key, value)>".
+ * Double-quoted escaping follows JSON; TOML literal single-quoted strings are taken verbatim.
  * Values that already are references, "***" or empty stay. Returns { text, count }.
  */
 export function scrubText(text, idFor) {
   let count = 0;
-  const out = text.replace(PAIR, (m, q, key, sep, raw) => {
+  const out = text.replace(PAIR, (m, q, key, sep, quoted, literal) => {
     if (!SECRET_RE.test(key)) return m;
     let v;
-    try { v = JSON.parse(`"${raw}"`); } catch { return m; }
+    if (quoted !== undefined) {
+      try { v = JSON.parse(`"${quoted}"`); } catch { return m; }
+    } else v = literal;
     if (!v || v === '***' || refId(v) !== null) return m;
     count++;
     return `${q}${key}${q}${sep}${JSON.stringify(REF_PREFIX + idFor(key, v))}`;

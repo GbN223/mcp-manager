@@ -10,13 +10,13 @@ import { loadConfig, serverSpec, redactEnv, spawnCommand, readHidden, SECRET_RE,
 import { acceptConfig, adoptUnsigned, configChanges, revertConfig, saveConfig, trustedConfig, verifyConfig, CONFIG_KEY_ID, TAMPERED_MESSAGE } from './integrity.mjs';
 import { AGENTS, agentById, isProxied } from './agents.mjs';
 import { detectProjectHosts, installProject, projectKey, projectStatus, uninstallProject, PROJECT_HOST_IDS } from './projects.mjs';
-import { changePassphrase, deleteSecret, exportSecrets, importSecrets, lockVault, protectVault, readAudit, readSecrets, refId, serverEnv, setSecret, setVaultActor, unlockVault, vaultStatus, REF_PREFIX, SECRETS_PATH } from './vault.mjs';
+import { changePassphrase, deleteSecret, exportSecrets, importSecrets, lockVault, protectVault, readAudit, readSecrets, refId, serverEnv, setSecret, setVaultActor, unlockVault, vaultStatus, REF_PREFIX, SECRETS_PATH, LOCKED_MESSAGE } from './vault.mjs';
 import { auth as oauthFlow } from '@modelcontextprotocol/sdk/client/auth.js';
 import { checkRemoteUrl, oauthIds, VaultOAuthProvider } from './oauth.mjs';
 import { checkFolder, doctor, listActions, runAction } from './actions.mjs';
 import { migrateAll, plainSecrets } from './secrets-migrate.mjs';
 import { maskData, validateMask, MASK_KEY_ID } from './mask.mjs';
-import { decodeMask, renamerFor, revealNames } from './rename.mjs';
+import { decodeMask, removeProfileNames, renamerFor, revealNames } from './rename.mjs';
 import { approveTool, decideApproval, listApprovals, listQuarantine, listSessionGrants, revokeSessionGrant, validatePolicy } from './guard.mjs';
 import { pruneLogs, statsCsv, usageStats } from './stats.mjs';
 import { guardInstalled, guardTargets, installGuard, uninstallGuard } from './dbguard.mjs';
@@ -41,14 +41,26 @@ const PROXY = path.join(ROOT, 'proxy.mjs').replaceAll('\\', '/');
  * Secret values never land in config.json: a new value for a secret-named key goes to the vault as
  * "<scope>/<KEY>" and the config keeps "vault:<scope>/<KEY>"; "***" keeps what is stored.
  */
+const scopePrefix = (scope) => String(scope).replace(/\/+$/, '');
+/** A value already holding a "vault:<id>" reference must stay inside this config scope. */
+function checkVaultRef(value, scope) {
+  const id = refId(value);
+  if (id === null) return;
+  const prefix = scopePrefix(scope);
+  if (!id.startsWith(`${prefix}/`)) throw httpError(400, `vault reference "${value}" is not allowed in ${scope}: references must point inside "${prefix}/..."`);
+}
+
 function mergeSecrets(next = {}, prev = {}, scope) {
   const o = {};
   for (const [k, v] of Object.entries(next)) {
-    if (!SECRET_RE.test(k) || !v || refId(v) !== null) o[k] = v;
-    else if (v === '***') { if (prev[k] !== undefined) o[k] = prev[k]; }
+    if (refId(v) !== null) { checkVaultRef(v, scope); o[k] = v; }
+    else if (!SECRET_RE.test(k) || !v) o[k] = v;
+    else if (v === '***') {
+      if (prev[k] !== undefined) { checkVaultRef(prev[k], scope); o[k] = prev[k]; }
+    }
     else {
-      setSecret(`${scope}/${k}`, v);
-      o[k] = REF_PREFIX + `${scope}/${k}`;
+      setSecret(`${scopePrefix(scope)}/${k}`, v);
+      o[k] = REF_PREFIX + `${scopePrefix(scope)}/${k}`;
     }
   }
   return o;
@@ -66,7 +78,11 @@ function secretUsers(c) {
 /** Delete the vault entries `prevEnv` referenced that the saved config no longer uses. */
 function dropUnused(prevEnv, c) {
   const used = secretUsers(c);
-  for (const v of Object.values(prevEnv || {})) { const id = refId(v); if (id && !used.has(id)) deleteSecret(id); }
+  for (const v of Object.values(prevEnv || {})) {
+    const id = refId(v);
+    // Only drop entries in user-configurable server/profile scopes; never internal keys or OAuth state.
+    if (id && !used.has(id) && /^(?:servers|profiles)\/[^/]+\/.+/.test(id)) deleteSecret(id);
+  }
 }
 
 function agentStatus(c) {
@@ -404,7 +420,11 @@ async function route(req, res) {
   }
   if (m === 'GET' && a === 'log-dates') return json(res, 200, fs.existsSync(LOG_DIR) ? fs.readdirSync(LOG_DIR).filter((f) => f.endsWith('.jsonl')).map((f) => f.slice(0, -6)).sort().reverse() : []);
   // Doctor and actions start programs: only from verified settings, never from an outside edit.
-  const runnable = () => { const t = trustedConfig().config; if (!t) throw httpError(409, TAMPERED_MESSAGE); return t; };
+  const runnable = () => {
+    const t = trustedConfig();
+    if (!t.config) throw httpError(409, t.state === 'locked' ? LOCKED_MESSAGE : TAMPERED_MESSAGE);
+    return t.config;
+  };
   if (m === 'GET' && a === 'doctor') return json(res, 200, maskData(await doctor(runnable()), c.mask));
   if (m === 'GET' && a === 'actions' && !b) return json(res, 200, listActions(runnable()));
   if (m === 'POST' && a === 'integrity' && (b === 'accept' || b === 'revert')) {
@@ -574,11 +594,12 @@ async function route(req, res) {
     if (b === 'profiles' && n) {
       checkName(n);
       const prev = Object.hasOwn(c.sql.profiles, n) ? c.sql.profiles[n] : undefined;
-      if (m === 'DELETE') { delete c.sql.profiles[n]; c.sql.hideAll = (c.sql.hideAll ?? []).filter((p) => p !== n); if (c.sql.active === n) c.sql.active = Object.keys(c.sql.profiles)[0] || ''; }
+      if (m === 'DELETE') { delete c.sql.profiles[n]; c.sql.hideAll = (c.sql.hideAll ?? []).filter((p) => p !== n); if (c.sql.active === n) c.sql.active = Object.keys(c.sql.profiles)[0] || ''; removeProfileNames(n); }
       else if (m === 'PUT') {
         const pr = await body(req);
         if (!strMap(pr)) throw httpError(400, 'profile values must be strings');
         c.sql.profiles[n] = mergeSecrets(pr, prev, `profiles/${n}`);
+        if (prev && JSON.stringify(pr) !== JSON.stringify(prev)) removeProfileNames(n);
       } else return json(res, 405, {});
       saveConfig(c);
       dropUnused(prev, c);
@@ -591,6 +612,7 @@ async function route(req, res) {
       const { profile, on } = await body(req);
       if (typeof profile !== 'string' || !Object.hasOwn(c.sql.profiles, profile)) return json(res, 400, { error: 'unknown profile' });
       c.sql.hideAll = (c.sql.hideAll ?? []).filter((p) => p !== profile).concat(on ? [profile] : []);
+      if (!on) removeProfileNames(profile);
     } else if (b === 'settings' && m === 'PUT') {
       const { server } = await body(req);
       if (typeof server !== 'string') throw httpError(400, 'server must be a name');
@@ -889,7 +911,7 @@ async function secretCli(cmd, args) {
     if (sep < 1 || sep === args.length - 1) throw new Error('usage: run <server> [--profile P] -- <command...>');
     const { positionals: [name], values } = parseArgs({ args: args.slice(0, sep), allowPositionals: true, options: { profile: { type: 'string' } } });
     const c = trustedConfig().config;
-    if (!c) throw new Error(TAMPERED_MESSAGE);
+    if (!c) throw new Error(trustedConfig().state === 'locked' ? LOCKED_MESSAGE : TAMPERED_MESSAGE);
     if (!Object.hasOwn(c.servers, name)) throw new Error(`unknown server "${name}"`);
     if (values.profile && !Object.hasOwn(c.sql.profiles, values.profile)) throw new Error(`unknown profile "${values.profile}"`);
     const env = serverEnv(c, name, values.profile ?? c.sql.active);
@@ -983,8 +1005,9 @@ async function secretCli(cmd, args) {
 
 /** `doctor`, `actions`, `action`: returns the exit code. */
 async function toolCli(cmd, args) {
-  const c = trustedConfig().config;
-  if (!c) throw new Error(TAMPERED_MESSAGE);
+  const t = trustedConfig();
+  const c = t.config;
+  if (!c) throw new Error(t.state === 'locked' ? LOCKED_MESSAGE : TAMPERED_MESSAGE);
   if (cmd === 'decode') {
     const text = args[0] ? fs.readFileSync(args[0], 'utf8') : fs.readFileSync(0, 'utf8');
     process.stdout.write(revealNames(text, decodeMask(c.mask)));
@@ -1066,10 +1089,15 @@ if (self && cmd === 'boundary') {
       process.exit(0);
     } catch (e) { console.error(e.message); process.exit(1); }
   } else { console.error('usage: node dashboard.mjs boundary enable|disable|status|broker'); process.exit(2); }
-} else if (self && ['run', 'import-env', 'secrets', 'doctor', 'actions', 'action', 'decode'].includes(cmd)) {
+} else if (self && ['run', 'import-env', 'secrets', 'doctor', 'actions', 'action', 'decode', 'enforce'].includes(cmd)) {
   const needsKey = !(cmd === 'secrets' && ['protect', 'passphrase', 'lock', 'audit'].includes(ids[0])) && cmd !== 'actions';
   (needsKey ? cliUnlock() : Promise.resolve())
-    .then(() => (['run', 'import-env', 'secrets'].includes(cmd) ? secretCli : toolCli)(cmd, ids))
+    .then(() => {
+      if (cmd !== 'enforce') return (['run', 'import-env', 'secrets'].includes(cmd) ? secretCli : toolCli)(cmd, ids);
+      const found = enforceExclusive();
+      console.log(found.length ? found.map((b) => `${b.agent}/${b.name}: now through MCP Manager`).join('\n') : 'already goes through MCP Manager');
+      return 0;
+    })
     .then((code) => process.exit(code), (e) => { console.error(e.message); process.exit(1); });
 } else if (self) {
   const each = (fn) => { for (const id of ids) console.log(id, '→', fn(id)); process.exit(0); };
@@ -1091,10 +1119,13 @@ if (self && cmd === 'boundary') {
     process.exit(0);
   }
   if (cmd === 'setup') {
-    const added = importFrom(ids.length ? ids : undefined);
-    const targets = ids.length ? ids : AGENTS.filter((a) => a.detected()).map((a) => a.id);
-    for (const id of targets) { install(id); installSkill(id); if (guardTargets()[id]) installGuard(id); }
-    console.log('imported:', added, '\ninstalled into:', targets.join(', '), '(backups *.bak-<ts>) — restart those agents');
+    const exclusive = ids.includes('--exclusive');
+    const args = ids.filter((id) => id !== '--exclusive');
+    const added = importFrom(args.length ? args : undefined);
+    const targets = args.length ? args : AGENTS.filter((a) => a.detected()).map((a) => a.id);
+    for (const id of targets) { install(id, { exclusive }); installSkill(id); if (guardTargets()[id]) installGuard(id); }
+    if (exclusive) { const c = loadConfig(); c.exclusive = 'enforce'; saveConfig(c); }
+    console.log('imported:', added, '\ninstalled into:', targets.join(', '), '(backups *.bak-<ts>) - restart those agents');
     // Imported servers bring their passwords along in plaintext: move them (and old backups) to the vault once.
     try { printMigration(migrateAll()); } catch (e) { console.error(`secrets not migrated: ${e.message}`); }
     process.exit(0);

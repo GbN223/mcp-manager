@@ -13,7 +13,13 @@ export const DATA_DIR = resolveDataDir();
 export const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 export const LOG_DIR = path.join(DATA_DIR, 'logs');
 // Env names whose values are secrets: kept in the vault, shown as *** (not KEYS lists or CONNECT_TIMEOUT).
-export const SECRET_RE = /(PASS|PWD|SECRET|TOKEN|KEY(?!S)|AUTH|CREDENTIAL|CONN_?STR|CONNECTION_?STRING|DATABASE_UR[IL])/i;
+// URLs/URIs/DSNs can embed credentials; cookies/sessions/certs are credentials too. TLS toggle flags such
+// as DB_TRUST_SERVER_CERTIFICATE are not certificates and stay plain config.
+export const SECRET_RE = new RegExp(
+  '(PASS|PWD|SECRET|TOKEN|KEY(?!S)|AUTH|CREDENTIAL|CONN_?STR|CONNECTION_?STRING|DATABASE_UR[IL]' +
+  '|(?:^|_)URL(?:$|_)|(?:^|_)URI(?:$|_)|(?:^|_)DSN(?:$|_)' +
+  '|(?:^|_)COOKIE|(?:^|_)SESSION(?!_(?:TIMEOUT|TTL|SECONDS?|MINUTES?|HOURS?|DAYS?|COUNT|LENGTH|MAX|LIMIT))' +
+  '|(?<!SERVER_)(?<![A-Za-z])CERT(?:IFICATE)?(?:$|_))', 'i');
 // Owner-only permissions on POSIX for config (passwords), logs and the dashboard token; Windows uses the profile ACL.
 export const DIR_MODE = 0o700;
 export const FILE_MODE = 0o600;
@@ -27,8 +33,9 @@ export const DEFAULT_CONFIG = {
   servers: {},
   sql: { server: 'sql-server', active: '', profiles: {}, hideAll: [] },
   // Built-in rules (mask.mjs) cover emails, phones, names, addresses, IDs, cards, VINs, secrets;
-  // columns: extra words masked as PII; keep: words never masked; patterns: regex -> replacement.
-  mask: { enabled: true, columns: ['sdt', 'cmnd', 'cccd'], keep: [], patterns: [] },
+  // columns: extra words masked as PII; keep: words never masked; patterns: regex -> replacement;
+  // strict: also turn unclassified SQL columns (aliases/expressions) into PII tokens.
+  mask: { enabled: true, columns: ['sdt', 'cmnd', 'cccd'], keep: [], patterns: [], strict: false },
   // Tool calls: writes = what non-read-only tools get without a rule (allow | ask | deny); rules = { server, tool, action }
   // ("*" = any); quarantine = hide new/changed tool definitions until approved; validate = check arguments against inputSchema.
   // yolo is intentionally available only in local mode; it bypasses approval for development servers.

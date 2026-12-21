@@ -27,6 +27,10 @@ export const KEY_ACCOUNT = `master-key:${path.resolve(DATA_DIR)}`;
 export const SESSION_ACCOUNT = `session-key:${path.resolve(DATA_DIR)}`;
 const AAD = Buffer.from('mcp-manager/secrets/v1');
 const ITERATIONS = 600_000; // OWASP 2023 recommendation for PBKDF2-HMAC-SHA256
+const MIN_BACKUP_ITERATIONS = 100_000;
+const MAX_ITERATIONS = 5_000_000;
+const MAX_PAYLOAD_BYTES = 8 * 1024 * 1024; // secrets vault/backup ciphertext limit
+const MAX_PAYLOAD_B64 = Math.ceil(MAX_PAYLOAD_BYTES / 3) * 4;
 const TAG = 16;
 export const LOCKED_MESSAGE = 'the PeterGuard vault is locked: open PeterGuard (node dashboard.mjs open) and enter the passphrase';
 
@@ -55,6 +59,18 @@ export function readAudit({ date, limit = 500 } = {}) {
   return out;
 }
 
+// ---------- lifecycle hooks ----------
+// Keys cached by other modules (mask HMAC, config signature) must not outlive a locked or
+// re-keyed vault. Listeners only clear memory; they never read the vault.
+const changeListeners = new Set();
+export function onVaultChange(fn) {
+  changeListeners.add(fn);
+  return () => changeListeners.delete(fn);
+}
+function notifyVaultChange() {
+  for (const fn of changeListeners) { try { fn(); } catch {} }
+}
+
 // ---------- keys ----------
 const entries = {};
 /** Credential-store entries; loaded on first use so servers without secrets run without the native module. */
@@ -78,7 +94,16 @@ function masterKey({ create = false } = {}) {
   return key;
 }
 
-const kdfKey = (phrase, kdf) => crypto.pbkdf2Sync(phrase, Buffer.from(kdf.salt, 'base64'), kdf.iterations, 32, 'sha256');
+function checkKdf(kdf, minIterations = 1) {
+  if (!kdf || typeof kdf !== 'object' || kdf.name !== 'PBKDF2' || kdf.hash !== 'SHA-256') throw new Error('unsupported vault KDF');
+  if (!(Number.isInteger(kdf.iterations) && kdf.iterations >= minIterations && kdf.iterations <= MAX_ITERATIONS)) throw new Error(`vault KDF iterations must be an integer from ${minIterations} to ${MAX_ITERATIONS}`);
+  if (typeof kdf.salt !== 'string' || kdf.salt.length > 64) throw new Error('unsupported vault KDF salt');
+  const salt = Buffer.from(kdf.salt, 'base64');
+  if (salt.length < 16 || salt.length > 64) throw new Error('unsupported vault KDF salt');
+  return kdf;
+}
+
+const kdfKey = (phrase, kdf) => crypto.pbkdf2Sync(String(phrase ?? ''), Buffer.from(kdf.salt, 'base64'), kdf.iterations, 32, 'sha256');
 const newKdf = () => ({ name: 'PBKDF2', hash: 'SHA-256', iterations: ITERATIONS, salt: crypto.randomBytes(16).toString('base64') });
 
 const alive = (pid) => {
@@ -92,14 +117,17 @@ function session() {
   let s;
   try { s = JSON.parse(credential(SESSION_ACCOUNT).getPassword() || 'null'); } catch { s = null; }
   if (!s) return null;
-  if (!(Date.now() < s.until) || !alive(s.pid)) { credential(SESSION_ACCOUNT).deletePassword(); return null; }
+  if (!(Date.now() < s.until) || !alive(s.pid)) { credential(SESSION_ACCOUNT).deletePassword(); notifyVaultChange(); return null; }
   return s;
 }
 
 const readBlob = () => {
   const blob = JSON.parse(fs.readFileSync(SECRETS_PATH, 'utf8'));
   if (blob?.v === 1 && blob.key === 'os-credential-store') return blob;
-  if (blob?.v === 2 && blob.key === 'passphrase' && blob.kdf?.name === 'PBKDF2') return blob;
+  if (blob?.v === 2 && blob.key === 'passphrase') {
+    checkKdf(blob.kdf);
+    if (blob.kdf.name === 'PBKDF2') return blob;
+  }
   throw new Error(`${SECRETS_PATH}: unsupported format`);
 };
 
@@ -132,17 +160,20 @@ function seal(key, data, header) {
 
 /** Throws `failure` when the key is wrong or the blob was altered (GCM authentication). */
 function unseal(key, blob, failure) {
+  if (!blob || typeof blob.iv !== 'string' || typeof blob.ct !== 'string') throw new Error(failure);
+  if (blob.iv.length > 64 || blob.ct.length > MAX_PAYLOAD_B64) throw new Error(failure);
   const iv = Buffer.from(blob.iv, 'base64');
   const ct = Buffer.from(blob.ct, 'base64');
-  const d = crypto.createDecipheriv('aes-256-gcm', key, iv).setAAD(AAD);
-  d.setAuthTag(ct.subarray(ct.length - TAG));
+  if (iv.length !== 12 || ct.length <= TAG) throw new Error(failure);
   let plain;
   try {
+    const d = crypto.createDecipheriv('aes-256-gcm', key, iv).setAAD(AAD);
+    d.setAuthTag(ct.subarray(ct.length - TAG));
     plain = Buffer.concat([d.update(ct.subarray(0, ct.length - TAG)), d.final()]);
   } catch {
     throw new Error(failure);
   }
-  return JSON.parse(plain.toString('utf8'));
+  try { return JSON.parse(plain.toString('utf8')); } catch { throw new Error(failure); }
 }
 
 function checkMap(m) {
@@ -164,12 +195,15 @@ function decrypt(blob) {
  */
 export function readSecrets(ids = '*') {
   if (!vaultExists()) return {};
+  const all = ids === '*' || ids === undefined || ids === null;
+  const requested = all ? [] : (Array.isArray(ids) ? ids : [ids]);
   try {
     const map = decrypt(readBlob());
-    audit('read', { ids });
-    return map;
+    const out = all ? map : Object.fromEntries(requested.filter((id) => Object.hasOwn(map, id)).map((id) => [id, map[id]]));
+    audit('read', { ids: all ? '*' : requested });
+    return out;
   } catch (e) {
-    audit('read', { ids, ok: false, error: e.message });
+    audit('read', { ids: all ? '*' : requested, ok: false, error: e.message });
     throw e;
   }
 }
@@ -184,22 +218,47 @@ function writeSecrets(map, key, header) {
   fs.renameSync(tmp, SECRETS_PATH);
 }
 
+const LOCK_WAIT_MS = 5_000;
+/** Serialize read-modify-write vault updates across processes with an exclusive lock file. */
+function withVaultLock(fn) {
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: DIR_MODE });
+  const lock = `${SECRETS_PATH}.lock`;
+  const start = Date.now();
+  let fd;
+  for (;;) {
+    try { fd = fs.openSync(lock, 'wx', FILE_MODE); break; } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      if (Date.now() - start > LOCK_WAIT_MS) {
+        try { if (Date.now() - fs.statSync(lock).mtimeMs > 60_000) fs.unlinkSync(lock); } catch {}
+        throw new Error(`vault is busy: timed out waiting for ${lock}`);
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+  }
+  try { return fn(); } finally {
+    try { fs.closeSync(fd); } catch {}
+    try { fs.unlinkSync(lock); } catch {}
+  }
+}
+
 /** Apply `fn` to the stored map and save in the same mode; creates the master key only for a brand-new vault. */
 function update(fn, ids) {
-  if (!vaultExists()) {
-    const map = {};
+  return withVaultLock(() => {
+    if (!vaultExists()) {
+      const map = {};
+      const result = fn(map);
+      writeSecrets(map, masterKey({ create: true }), { key: 'os-credential-store' });
+      audit('write', { ids });
+      return result;
+    }
+    const blob = readBlob();
+    const key = keyFor(blob);
+    const map = checkMap(unseal(key, blob, `${SECRETS_PATH} cannot be decrypted`));
     const result = fn(map);
-    writeSecrets(map, masterKey({ create: true }), { key: 'os-credential-store' });
+    writeSecrets(map, key, blob.v === 2 ? { key: 'passphrase', kdf: blob.kdf } : { key: 'os-credential-store' });
     audit('write', { ids });
     return result;
-  }
-  const blob = readBlob();
-  const key = keyFor(blob);
-  const map = checkMap(unseal(key, blob, `${SECRETS_PATH} cannot be decrypted`));
-  const result = fn(map);
-  writeSecrets(map, key, blob.v === 2 ? { key: 'passphrase', kdf: blob.kdf } : { key: 'os-credential-store' });
-  audit('write', { ids });
-  return result;
+  });
 }
 
 export function setSecret(id, value) {
@@ -227,6 +286,7 @@ export function protectVault(phrase) {
   writeSecrets(map, key, { key: 'passphrase', kdf });
   credential(KEY_ACCOUNT).deletePassword();
   memKey = key;
+  notifyVaultChange();
   audit('protect');
 }
 
@@ -243,6 +303,7 @@ export function changePassphrase(oldPhrase, phrase) {
   if (memKey) memKey = key;
   if (s?.pid === process.pid) credential(SESSION_ACCOUNT).setPassword(JSON.stringify({ ...s, key: key.toString('base64') }));
   else if (s) credential(SESSION_ACCOUNT).deletePassword();
+  notifyVaultChange();
   audit('change-passphrase');
 }
 
@@ -264,6 +325,7 @@ export function unlockVault(phrase, { share = false, hours = 12 } = {}) {
   // A shared unlock lives only in the session, so its expiry locks this process too.
   if (share) { memKey = null; credential(SESSION_ACCOUNT).setPassword(JSON.stringify({ key: key.toString('base64'), pid: process.pid, until: Date.now() + hours * 3600_000 })); }
   else memKey = key;
+  notifyVaultChange();
   audit('unlock', { share, hours: share ? hours : undefined });
 }
 
@@ -274,17 +336,31 @@ export function lockVault({ ownOnly = false } = {}) {
   let s = null;
   try { s = JSON.parse(credential(SESSION_ACCOUNT).getPassword() || 'null'); } catch {}
   if (s && (!ownOnly || s.pid === process.pid)) credential(SESSION_ACCOUNT).deletePassword();
+  notifyVaultChange();
   if (had || s) audit('lock');
 }
 
 // ---------- env ----------
 export const refId = (v) => (typeof v === 'string' && v.startsWith(REF_PREFIX) ? v.slice(REF_PREFIX.length) : null);
 
+/** True when vault id `id` lives under one of the allowed scopes. */
+export function refInScope(id, scopes) {
+  if (scopes === undefined || scopes === null) return true;
+  const list = Array.isArray(scopes) ? scopes : [scopes];
+  return list.some((scope) => {
+    const prefix = String(scope).replace(/\/+$/, '');
+    return prefix && id.startsWith(`${prefix}/`);
+  });
+}
+
 /** Env with every "vault:<id>" value replaced; the vault is read only when a reference exists. */
-export function resolveEnv(env = {}) {
-  const ids = Object.values(env).map(refId).filter(Boolean);
-  if (!ids.length) return env;
-  const secrets = readSecrets(ids);
+export function resolveEnv(env = {}, scope) {
+  const refs = Object.entries(env).map(([k, v]) => [k, refId(v)]).filter(([, id]) => id !== null);
+  if (!refs.length) return env;
+  for (const [k, id] of refs) {
+    if (!refInScope(id, scope)) throw new Error(`${k}: secret "${id}" is not in the vault for this scope (vault reference is not allowed in ${scope}; use ${String(scope).replace(/\/+$/, '')}/...)`);
+  }
+  const secrets = readSecrets([...new Set(refs.map(([, id]) => id))]);
   const out = {};
   for (const [k, v] of Object.entries(env)) {
     const id = refId(v);
@@ -296,11 +372,25 @@ export function resolveEnv(env = {}) {
 }
 
 /** A server's env with secrets decrypted, the active (or the given) SQL profile applied. */
-export const serverEnv = (c, name, profile = c.sql.active) => resolveEnv(serverSpec(c, name, profile).env);
+export function serverEnv(c, name, profile = c.sql.active) {
+  serverSpec(c, name, profile); // validates the server (and profile) exists
+  const s = c.servers[name];
+  const base = resolveEnv(s.env || {}, `servers/${name}`);
+  if (name === c.sql.server && profile && c.sql.profiles?.[profile]) {
+    const prof = resolveEnv(c.sql.profiles[profile], `profiles/${profile}`);
+    return { ...base, ...prof };
+  }
+  return base;
+}
+
+const MIN_BACKUP_PASSPHRASE = 8;
+function checkBackupPhrase(phrase) {
+  if (typeof phrase !== 'string' || phrase.length < MIN_BACKUP_PASSPHRASE) throw new Error(`the backup passphrase needs at least ${MIN_BACKUP_PASSPHRASE} characters`);
+}
 
 /** Passphrase-encrypted backup of every secret (the master key is not part of it). */
 export function exportSecrets(phrase) {
-  if (!phrase) throw new Error('a passphrase is required');
+  checkBackupPhrase(phrase);
   const kdf = newKdf();
   const blob = seal(kdfKey(phrase, kdf), readSecrets(), { kdf });
   audit('export');
@@ -313,11 +403,12 @@ export function exportSecrets(phrase) {
  * A passphrase vault must be unlocked first. Returns the number of imported secrets.
  */
 export function importSecrets(blob, phrase) {
-  const { kdf } = blob ?? {};
-  if (blob?.v !== 1 || kdf?.name !== 'PBKDF2' || kdf.hash !== 'SHA-256' || !(kdf.iterations >= 100_000)) throw new Error('not an mcp-manager secrets backup');
-  const data = checkMap(unseal(kdfKey(phrase, kdf), blob, 'wrong passphrase or damaged backup'));
+  if (!blob || typeof blob !== 'object' || blob.v !== 1) throw new Error('not an mcp-manager secrets backup');
+  try { checkKdf(blob.kdf, MIN_BACKUP_ITERATIONS); } catch (e) { throw new Error(`not an mcp-manager secrets backup (${e.message})`); }
+  const data = checkMap(unseal(kdfKey(phrase, blob.kdf), blob, 'wrong passphrase or damaged backup'));
   if (vaultMode() === 'os' && !credential(KEY_ACCOUNT).getPassword()) fs.renameSync(SECRETS_PATH, `${SECRETS_PATH}.orphan-${Date.now()}`);
   update((m) => Object.assign(m, data), Object.keys(data));
+  notifyVaultChange();
   audit('import', { ids: Object.keys(data) });
   return Object.keys(data).length;
 }

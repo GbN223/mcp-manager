@@ -9,7 +9,7 @@ Proxy + dashboard for MCP servers, shared by **omp, Claude Code, Codex and Antig
 > environment variable keep the old identifier for compatibility with existing installs.
 
 - See every tool call: the SQL a database MCP ran and the rows it returned, **before** the data reaches the AI provider.
-- Mask sensitive data before it leaves the machine: one engine, keyed tokens that keep equality (`EMAIL_1a2b3c4d5e`).
+- Mask sensitive data before it leaves the machine: one engine, keyed tokens that keep equality (`EMAIL_1a2b3c4d5e6f7a8b`).
 - Built-in SQL Server MCP server (`execute_sql_query`, `list_tables`, `describe_table`); switch SQL profiles inside a running session (`mgr_switch_sql_server`).
 - Add/edit/enable MCP servers once; install them into any agent, user-level or per repo (`.mcp.json`, `.opencode`, `.codex`, `.grok`, `.zcode`).
 - Keep server secrets (passwords, tokens) in an encrypted vault instead of `.env` files or agent configs; run any other command with the same env (`run`, configured `actions`).
@@ -42,8 +42,9 @@ Windows: double-click **Setup.cmd** instead (also creates a Desktop shortcut).
 It then runs `secrets migrate` once: passwords, tokens and keys the import brought into `config.json` move to the
 vault, and so do the ones left in backups (`<agent config>.bak-*`, `~/.mcp-manager/config.json.bak*`): each value
 goes to the vault (reusing an entry with the same value, else `backups/<file>/<KEY>`) and the backup keeps
-`vault:<id>`. Live agent configs of servers that PeterGuard does not run are only listed, since an agent cannot
-read vault references. Running it again finds nothing; the report shows names, never values.
+`vault:<id>`. Double-quoted (JSON/TOML) and TOML literal single-quoted secret values are scrubbed. Live agent
+configs of servers that PeterGuard does not run are only listed, since an agent cannot read vault references.
+Running it again finds nothing; the report shows names, never values.
 
 Update: `git pull && npm install --omit=dev` — your data in `~/.mcp-manager/` is untouched.
 
@@ -82,32 +83,49 @@ For SQL Server, **Databases** on a profile chooses what that one profile reaches
 `sql.server` (default `sql-server`) with `command: node`, `args: ["{{MCP_MANAGER_ROOT}}/servers/sql-server/main.mjs"]`
 (the placeholder expands to this folder). Connection settings come only from env: `DB_SERVER`, `DB_USER`,
 `DB_PASSWORD` (a vault secret), `DB_DATABASE_NAME`, `DB_ENCRYPT`, `DB_TRUST_SERVER_CERTIFICATE`; keep them in a SQL
-profile to switch servers per session. `execute_sql_query` runs the batch as given; the login's grants are the only
-limit. Live check: `node dashboard.mjs run sql-server -- node test/sql-server.live.mjs`.
+profile to switch servers per session. Encryption is on and server certificates are verified unless
+`DB_TRUST_SERVER_CERTIFICATE=true` (insecure; `doctor` warns when a profile sets that or `DB_ENCRYPT=false`).
+`execute_sql_query` runs the batch as given; the login's grants are the only limit. Live check:
+`node dashboard.mjs run sql-server -- node test/sql-server.live.mjs`.
 
 ## Masking
 `mask.mjs` is the only engine: the proxy applies it to everything a server sends towards the AI (and to the call
 log); the SQL server applies it to result rows before formatting, so column names are exact. A column, JSON key or
 table header named like an email, phone, name, address, birth date, ID/card number or VIN turns its values into
-keyed tokens (equal input, equal token; join and group on them, filter on raw values in SQL); passwords, tokens and
-keys become `[REDACTED]`; emails, AU/VN phones and Luhn-valid card numbers inside any other text become tokens.
-`…Id`, `Is…`/`Has…` and metadata columns (`…Type`, `…Status`, `…Date`, `…Code`, …) stay. Settings (Data masking
-tab): extra column words (masked as `PII_…`), keep words (never masked), regex patterns (applied last). The HMAC key
-is the vault entry `mask/hmac-key`, created on first use; tokens already masked are never masked again.
+keyed tokens (equal input, equal token; join and group on them, filter on raw values in SQL). A sensitive key
+passes its kind into nested objects and arrays (e.g. `customer_name: { first, last }` is masked leaf by leaf);
+passwords, tokens and keys become `[REDACTED]`; emails, AU/VN phones and Luhn-valid card numbers inside any other
+text become tokens. `…Id`, `Is…`/`Has…` and metadata columns (`…Type`, `…Status`, `…Date`, `…Code`, …) stay.
+Settings (Data masking tab): extra column words (masked as `PII_…`), keep words (never masked), strict mode
+(unknown SQL columns, aliases and expressions become `PII_…` tokens instead of only being scanned), regex patterns
+(applied last; patterns are validated against catastrophic nesting/backreferences and capped in length). The HMAC
+key is the vault entry `mask/hmac-key`, created on first use; tokens already masked are never masked again. Tokens
+are 64-bit deterministic pseudonyms, not encryption: they are stable while the key is unchanged, can be guessed
+for low-entropy values, and a value that already looks like a token is passed through. Old 10-hex tokens are still
+recognised and left untouched.
 
 **Hidden schema names** (Data masking tab, `mask.hide`): listed tables and columns reach the AI as keyed aliases
-— `Customer.Salary` → `t_3fa1c2.c_money_91bc07` — in results, keys, errors and definitions; the AI's tool calls
-are mapped back to the real names before the server, the guard and the call log see them. Lines: `Table`,
-`Table.Column`, `.Column` (any table), optional `:hint` (`date`, `money`, `id`, `flag`, `text`; guessed from the
-name otherwise). The agent's own reply to you still carries aliases (PeterGuard never sees it): paste it into
-*Decode* on that tab or run `node dashboard.mjs decode [file]`. Only whole names are replaced; names built inside
-dynamic SQL strings are not caught. Opaque names cost the AI accuracy, so hide only what is sensitive.
+— `Customer.Salary` → `t_3fa1c2d4e5.c_money_91bc07a1b2` — in results, keys, errors and definitions (tools,
+prompts, resources); the AI's tool calls are mapped back to the real names before the server, the guard and the
+call log see them. Lines: `Table`, `Table.Column`, `.Column` (any table), optional `:hint` (`date`, `money`, `id`,
+`flag`, `text`; guessed from the name otherwise). Aliases are 40-bit HMAC-derived (collisions extend the digest);
+SQL literals, comments and parameter values are not rewritten. Schema metadata (column names in tool output,
+types, PK/defaults, table count) is not hidden unless those names are in the hide list; `describe_table` shows
+structure. The agent's own reply to you still carries aliases (PeterGuard never sees it): paste it into *Decode* on
+that tab or run `node dashboard.mjs decode [file]`. Only whole names are replaced; names built inside dynamic SQL
+strings are not caught. Opaque names cost the AI accuracy, so hide only what is sensitive.
 
 **Hide all** (SQL profiles tab, per profile, `sql.hideAll`): every table and column name of that profile's
 database is hidden, without listing them. On the session's first call with that profile the proxy reads the names
 from `INFORMATION_SCHEMA` (not shown to the AI) and keeps them for the session; SQL keywords and names under 3
 characters stay readable. If the names cannot be read the call is refused. Names of other databases referenced by
-three-part names are not covered. Decode knows these names too (`~/.mcp-manager/schema-names/`).
+three-part names are not covered. Decode knows these names too: they are cached in plaintext files under
+`~/.mcp-manager/schema-names/` (not encrypted; removed when the profile is deleted or hide-all is turned off).
+`doctor` reports cached/stale files.
+
+**Call logs** (`~/.mcp-manager/logs/`): local JSONL files, plaintext (owner-only on POSIX) and not part of the
+encrypted vault. They store results and arguments after masking, with SQL string-literal values in logged SQL
+replaced by `'?'` (tokens and query structure stay for auditing).
 
 ## Call guard
 Settings in the Approvals tab (`policy` in config.json); running proxies apply changes within ~1 s.
@@ -227,10 +245,17 @@ Agents and files:
 Every write leaves `<file>.bak-<timestamp>`.
 
 ## Secrets
-Env values whose name contains `PASS`, `PWD`, `SECRET`, `TOKEN`, `KEY` (not `KEYS`), `AUTH`, `CREDENTIAL` or `CONN_STR`
-never stay in `config.json`: typed in the dashboard (or brought in by `import-env` / `secrets migrate`) they go to
-`~/.mcp-manager/secrets.enc`, and the config keeps a reference `vault:<scope>/<KEY>`. The proxy and `run` decrypt the
-references when they start a process; nothing else sees the values (the dashboard shows `***`).
+Env values whose name contains `PASS`, `PWD`, `SECRET`, `TOKEN`, `KEY` (not `KEYS`), `AUTH`, `CREDENTIAL`, `CONN_STR`,
+`DATABASE_URL`/`DATABASE_URI`, `URL`/`URI`/`DSN` (as a word), `COOKIE`, `SESSION` (not timeout/count flags) or `CERT`
+(not `SERVER_CERTIFICATE` TLS toggles) never stay in `config.json`: typed in the dashboard (or brought in by
+`import-env` / `secrets migrate`) they go to `~/.mcp-manager/secrets.enc`, and the config keeps a reference
+`vault:<scope>/<KEY>`. References are scoped to where they live (`servers/<name>` and its `/headers`, `/oauth`,
+`profiles/<profile>`); a reference to another scope or to an internal key (`config/*`, `mask/*`, `oauth/*`,
+`backups/*`) is rejected when saving, importing and resolving (`doctor` flags old bad references). The proxy and
+`run` decrypt the references when they start a process; nothing else sees the values (the dashboard shows `***`).
+Only the vault and passphrase backups are encrypted: `config.json`, call logs, cached schema names and the
+database itself are not. The OS credential store (local mode) is readable by any program running as your user;
+use passphrase-protected vault protection or Boundary Mode for a stronger boundary.
 
 - `secrets.enc`: AES-256-GCM over the `{ id: value }` map, a fresh 12-byte IV per save.
 - Master key: 32 random bytes in the OS credential store (Windows Credential Manager, macOS Keychain, Secret Service),
@@ -270,7 +295,12 @@ client live in the vault (`oauth/<server>/tokens`, `oauth/<server>/client`) and 
 
 ## Data
 `~/.mcp-manager/config.json` (servers, SQL profiles, masking rules; secret values only as `vault:` references),
-`secrets.enc` (the vault) and `logs/` (masked tool output) stay local and are git-ignored. On macOS/Linux they are created owner-only (`0700`/`0600`). Set `MCP_MANAGER_HOME` to move them (each data dir gets its own master key). Remote servers found in agent configs are not imported; add them in the MCP servers tab with a url.
+`secrets.enc` (the encrypted vault), `schema-names/` (plaintext cache for Decode) and `logs/` (masked tool output,
+SQL literals redacted) stay local and are git-ignored. On macOS/Linux they are created owner-only (`0700`/`0600`).
+Config edits outside PeterGuard are rejected (signed config); in local mode any program running as your user can
+still read files and the OS credential store, so the real barrier is OS accounts/Boundary Mode and read-only
+database logins. Set `MCP_MANAGER_HOME` to move the data dir (each data dir gets its own master key). Remote
+servers found in agent configs are not imported; add them in the MCP servers tab with a url.
 
 ## License
 MIT

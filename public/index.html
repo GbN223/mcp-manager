@@ -529,7 +529,7 @@ function sql() {
       <div class="toolbar"><b>${esc(n)}</b> ${n === cfg.sql.active ? '<span class="tag ok">default</span>' : `<button class="ghost" data-act>Set default</button>`}
         <span style="flex:1"></span><button class="primary" data-save>Save</button><button class="danger" data-del>Delete</button></div>
       ${cfg.sql.access[n] ? `<div class="kv"><span>Access</span>${accessSelect(cfg.sql.access[n])}</div>${scopeRow(p)}` : ''}
-      <div class="kv"><span>Schema names</span><label title="Every table and column name of this profile's database reaches the AI as an alias (t_3fa1c2, c_date_91bc07); its queries are mapped back before they run. Decode answers on the Data masking tab."><input type="checkbox" data-hideall ${(cfg.sql.hideAll || []).includes(n) ? 'checked' : ''}> Hide all table/column names from the AI</label></div>
+      <div class="kv"><span>Schema names</span><label title="Every table and column name of this profile's database reaches the AI as an alias (t_3fa1c2d4e5, c_date_91bc07a1b2); its queries are mapped back before they run. Decode answers on the Data masking tab."><input type="checkbox" data-hideall ${(cfg.sql.hideAll || []).includes(n) ? 'checked' : ''}> Hide all table/column names from the AI</label></div>
       <div data-env>${envRows(Object.fromEntries([...sqlKeys().map((k) => [k, p[k] ?? '']), ...Object.entries(p).filter(([k]) => !(cfg.sql.access[n] && ACCESS_KEYS.includes(k)))]))}</div>
       <button data-addenv>+ variable</button></div>`).join('')}</div>`;
   $('#sqlsrv').onchange = async (e) => { await api('sql/settings', { method: 'PUT', body: { server: e.target.value } }); render(); };
@@ -579,25 +579,26 @@ function mask() {
   const m = cfg.mask;
   $('#main').innerHTML = `<div class="card">
     <label><input type="checkbox" id="men" ${m.enabled ? 'checked' : ''}> Mask data before sending it to the AI</label>
-    <p class="muted">Built in: columns / JSON keys / table headers named like emails, phones, names, addresses, birth dates, ID and card numbers, VINs become keyed tokens (<code>EMAIL_1a2b3c4d5e</code>: equal input, equal token); passwords, tokens and keys become <code>[REDACTED]</code>; emails, phones and card numbers inside any other text become tokens. ID, flag and metadata columns (<code>…Id</code>, <code>Is…</code>, <code>…Type</code>, <code>…Date</code>, <code>…Code</code>) stay.</p>
+    <label><input type="checkbox" id="mstrict" ${m.strict ? 'checked' : ''}> Strict: unknown SQL columns (aliases, expressions) become PII tokens too</label>
+    <p class="muted">Built in: columns / JSON keys / table headers named like emails, phones, names, addresses, birth dates, ID and card numbers, VINs become keyed tokens (<code>EMAIL_1a2b3c4d5e6f7a8b</code>: equal input, equal token, nested objects under a sensitive key inherit its kind); passwords, tokens and keys become <code>[REDACTED]</code>; emails, phones and card numbers inside any other text become tokens. ID, flag and metadata columns (<code>…Id</code>, <code>Is…</code>, <code>…Type</code>, <code>…Date</code>, <code>…Code</code>) stay.</p>
     <p class="muted">Extra columns: a name that <i>contains</i> one of these words is also masked (as <code>PII_…</code>). One word per line.</p>
     <textarea id="mcols">${esc((m.columns || []).join('\n'))}</textarea>
     <p class="muted">Keep: a name that <i>contains</i> one of these words is never masked. One word per line.</p>
     <textarea id="mkeep">${esc((m.keep || []).join('\n'))}</textarea>
     <p class="muted">Regex patterns: applied last to every string. One per line: <code>name | regex | replacement</code></p>
     <textarea id="mpats" style="min-height:140px">${esc(m.patterns.map((p) => `${p.name} | ${p.regex} | ${p.replace}`).join('\n'))}</textarea>
-    <p class="muted"><b>Hidden schema names</b>: these tables/columns reach the AI as aliases (<code>t_3fa1c2</code>, <code>c_date_91bc07</code>); the AI's queries are mapped back to the real names before they run. One per line: <code>Table</code>, <code>Table.Column</code>, <code>.Column</code> (any table), optional <code>:hint</code> (<code>date</code>, <code>money</code>, <code>id</code>, <code>flag</code>, <code>text</code>; guessed from the name when omitted).</p>
+    <p class="muted"><b>Hidden schema names</b>: these tables/columns reach the AI as aliases (<code>t_3fa1c2d4e5</code>, <code>c_date_91bc07a1b2</code>); the AI's queries are mapped back to the real names before they run. One per line: <code>Table</code>, <code>Table.Column</code>, <code>.Column</code> (any table), optional <code>:hint</code> (<code>date</code>, <code>money</code>, <code>id</code>, <code>flag</code>, <code>text</code>; guessed from the name when omitted).</p>
     <textarea id="mhide">${esc((m.hide || []).join('\n'))}</textarea>
     <p><button id="msave" class="primary">Save</button> <span class="muted">Running proxies pick this up within ~1 second.</span></p></div>
     <div class="card"><b>Decode</b> <span class="muted">Paste what the AI answered; aliases become the real names (only on this machine).</span>
-    <textarea id="dtext" placeholder="SELECT c_money_91bc07 FROM t_3fa1c2 …"></textarea>
+    <textarea id="dtext" placeholder="SELECT c_money_91bc07a1b2 FROM t_3fa1c2d4e5 …"></textarea>
     <p><button id="dgo" class="primary">Decode</button> <button id="dmap">Show alias map</button></p><pre id="dout"></pre></div>`;
   $('#dgo').onclick = async () => { try { $('#dout').textContent = (await api('decode', { method: 'POST', body: { text: $('#dtext').value } })).text; } catch (e) { toast('Error: ' + e.message); } };
   $('#dmap').onclick = async () => { try { const { names } = await api('hidden-names'); $('#dout').textContent = names.map(([r, a]) => `${a}  =  ${r}`).join('\n') || 'No hidden names.'; } catch (e) { toast('Error: ' + e.message); } };
   $('#msave').onclick = async () => {
     const patterns = $('#mpats').value.split('\n').filter((l) => l.trim()).map((l) => { const [name, regex, replace] = l.split(' | '); return { name: name.trim(), regex, replace: replace ?? '***' }; });
     const lines = (id) => $(id).value.split('\n').map((s) => s.trim()).filter(Boolean);
-    try { await api('mask', { method: 'PUT', body: { enabled: $('#men').checked, columns: lines('#mcols'), keep: lines('#mkeep'), patterns, hide: lines('#mhide') } }); toast('Saved'); render(); }
+    try { await api('mask', { method: 'PUT', body: { enabled: $('#men').checked, strict: $('#mstrict').checked, columns: lines('#mcols'), keep: lines('#mkeep'), patterns, hide: lines('#mhide') } }); toast('Saved'); render(); }
     catch (e) { toast('Error: ' + e.message); }
   };
 }

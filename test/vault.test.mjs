@@ -68,6 +68,67 @@ test('env without references never creates a vault or a key', () => {
   assert.equal(keyEntry(home).getPassword(), null);
 });
 
+test('secret reads are scoped; resolveEnv and serverEnv reject cross-scope refs', () => {
+  const home = newHome();
+  const out = vaultDo(home, `
+    v.setSecret('servers/a/A', 'a-val');
+    v.setSecret('servers/a/B', 'b-val');
+    v.setSecret('servers/b/Z', 'z-val');
+    t('subset', () => v.readSecrets(['servers/a/A']));
+    t('all', () => Object.keys(v.readSecrets()).sort());
+    t('ok', () => v.resolveEnv({ X: ${JSON.stringify(ref('servers/a/A'))} }, 'servers/a'));
+    t('cross', () => v.resolveEnv({ X: ${JSON.stringify(ref('servers/b/Z'))} }, 'servers/a'));
+    t('internal', () => v.resolveEnv({ X: ${JSON.stringify(ref('config/hmac-key'))} }, 'servers/a'));
+    t('missing', () => v.resolveEnv({ X: ${JSON.stringify(ref('servers/a/NOPE'))} }, 'servers/a'));
+    const c = { servers: {
+      a: { command: 'node', args: [], env: { X: ${JSON.stringify(ref('servers/a/A'))} } },
+      b: { command: 'node', args: [], env: { X: ${JSON.stringify(ref('servers/a/A'))} } },
+    }, sql: { server: 'sql', active: '', profiles: {} } };
+    t('srvOk', () => v.serverEnv(c, 'a'));
+    t('srvCross', () => v.serverEnv(c, 'b'));
+  `);
+  assert.deepEqual(out.subset, { 'servers/a/A': 'a-val' });
+  assert.deepEqual(out.all, ['servers/a/A', 'servers/a/B', 'servers/b/Z']);
+  assert.deepEqual(out.ok, { X: 'a-val' });
+  assert.match(out.cross, /not in the vault for this scope/);
+  assert.match(out.internal, /not allowed in servers\/a/);
+  assert.match(out.missing, /secret "servers\/a\/NOPE" is not in the vault/);
+  assert.deepEqual(out.srvOk, { X: 'a-val' });
+  assert.match(out.srvCross, /not in the vault for this scope/);
+});
+
+test('vault backup import validates KDF bounds and blob shape; export needs an 8-char passphrase', () => {
+  const home = newHome();
+  const out = vaultDo(home, `
+    v.setSecret('a', '1');
+    t('short', () => v.exportSecrets('short'));
+    const good = v.exportSecrets('long enough');
+    t('hugeIter', () => v.importSecrets({ ...good, kdf: { ...good.kdf, iterations: 1e9 } }, 'long enough'));
+    t('tinyCt', () => v.importSecrets({ ...good, ct: 'AAAA' }, 'long enough'));
+    t('badIv', () => v.importSecrets({ ...good, iv: 'AAAA' }, 'long enough'));
+    t('wrongPhrase', () => v.importSecrets(good, 'wrong passphrase'));
+  `);
+  assert.match(out.short, /at least 8/);
+  assert.match(out.hugeIter, /not an mcp-manager secrets backup/);
+  assert.match(out.tinyCt, /wrong passphrase or damaged backup/);
+  assert.match(out.badIv, /wrong passphrase or damaged backup/);
+  assert.match(out.wrongPhrase, /wrong passphrase or damaged backup/);
+});
+
+test('concurrent vault updates serialize without losing secrets', async () => {
+  const home = newHome();
+  const url = JSON.stringify(pathToFileURL(path.join(ROOT, 'vault.mjs')).href);
+  const code = `import * as v from ${url}; const id = process.argv[1]; for (let i = 0; i < 5; i++) v.setSecret('concurrent/' + id + '/' + i, 'v');`;
+  await Promise.all(Array.from({ length: 6 }, (_, i) => new Promise((ok, fail) => {
+    const p = spawn(process.execPath, ['--input-type=module', '-e', code, String(i)], { env: isolated(home), stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = '';
+    p.stderr.on('data', (d) => { err += d; });
+    p.on('exit', (c) => (c === 0 ? ok() : fail(new Error(`child ${i} exit ${c}: ${err}`))));
+  })));
+  const all = vaultDo(home, `t('all', () => v.readSecrets())`).all;
+  assert.equal(Object.keys(all).filter((k) => k.startsWith('concurrent/')).length, 30);
+});
+
 test('a tampered vault and a missing master key are refused', () => {
   const home = newHome();
   vaultDo(home, `v.setSecret('k', 'value')`);
@@ -112,17 +173,18 @@ test('CLI: import-env and migrate keep secrets out of config.json; run injects t
   fs.writeFileSync(claudeBak, JSON.stringify({ mcpServers: { x: { command: 'npx', env: { DB_PASSWORD: 'pw with spaces', API_TOKEN: 'tok-new', HOST: 'h' } } } }, null, 2));
   const codexBak = path.join(home, '.codex', 'config.toml.bak-1');
   fs.mkdirSync(path.dirname(codexBak));
-  fs.writeFileSync(codexBak, '[mcp_servers.y]\ncommand = "npx"\n\n[mcp_servers.y.env]\nSECRET_KEY = "s3\\"cr"\nREGION = "ap"\n');
+  fs.writeFileSync(codexBak, '[mcp_servers.y]\ncommand = "npx"\n\n[mcp_servers.y.env]\nSECRET_KEY = "s3\\"cr"\nLEGACY_PASSWORD = \'plain\\literal\'\nREGION = "ap"\n');
   const mig = cli(home, ['secrets', 'migrate']);
   assert.equal(mig.status, 0, mig.stderr);
   assert.ok(!/pw with spaces|tok-new|s3/.test(mig.stdout), 'the report never shows values');
   const text = fs.readFileSync(path.join(home, 'config.json'), 'utf8');
   assert.ok(!text.includes('pw with spaces') && !text.includes('tok-1'));
   assert.deepEqual(JSON.parse(fs.readFileSync(claudeBak, 'utf8')).mcpServers.x.env, { DB_PASSWORD: 'vault:servers/s/DB_PASSWORD', API_TOKEN: 'vault:backups/.claude.json.bak-1/API_TOKEN', HOST: 'h' });
-  assert.equal(fs.readFileSync(codexBak, 'utf8'), '[mcp_servers.y]\ncommand = "npx"\n\n[mcp_servers.y.env]\nSECRET_KEY = "vault:backups/config.toml.bak-1/SECRET_KEY"\nREGION = "ap"\n');
+  assert.equal(fs.readFileSync(codexBak, 'utf8'), '[mcp_servers.y]\ncommand = "npx"\n\n[mcp_servers.y.env]\nSECRET_KEY = "vault:backups/config.toml.bak-1/SECRET_KEY"\nLEGACY_PASSWORD = "vault:backups/config.toml.bak-1/LEGACY_PASSWORD"\nREGION = "ap"\n');
   const stored = vaultDo(home, `t('all', () => v.readSecrets())`).all;
   assert.equal(stored['backups/.claude.json.bak-1/API_TOKEN'], 'tok-new');
   assert.equal(stored['backups/config.toml.bak-1/SECRET_KEY'], 's3"cr');
+  assert.equal(stored['backups/config.toml.bak-1/LEGACY_PASSWORD'], 'plain\\literal');
   assert.match(cli(home, ['secrets', 'migrate']).stdout, /^no plaintext secrets in config.json\s*$/, 'a second run finds nothing');
   assert.deepEqual(readConfig(home).servers.s.env, {
     LEGACY_TOKEN: 'vault:servers/s/LEGACY_TOKEN', PLAIN: 'p', DB_SERVER: 'db.example',
@@ -202,6 +264,12 @@ test('dashboard: a typed secret goes to the vault, *** keeps it, removing the ke
     assert.ok(!fs.readFileSync(path.join(home, 'config.json'), 'utf8').includes('typed-1'));
     await put({ [KEY]: '***', HOST: 'h2' });
     assert.equal(vaultDo(home, `t('all', () => v.readSecrets())`).all[`servers/s/${KEY}`], 'typed-1');
+    const badRef = await fetch(`http://127.0.0.1:${port}/api/servers/s`, {
+      method: 'PUT', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ command: 'node', args: [], env: { [KEY]: ref('config/hmac-key') } }),
+    });
+    assert.equal(badRef.status, 400);
+    assert.match((await badRef.json()).error, /not allowed in servers\/s/);
     await put({ HOST: 'h2' });
     // Only the config signing key (integrity.mjs) stays: it is not referenced by any env.
     assert.deepEqual(Object.keys(vaultDo(home, `t('all', () => v.readSecrets())`).all), ['config/hmac-key']);

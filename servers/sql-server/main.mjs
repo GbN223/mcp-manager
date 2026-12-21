@@ -24,6 +24,16 @@ const ExecuteQuerySchema = z.object({
 const ListTablesSchema = z.object({ schema: z.string().optional() });
 const DescribeTableSchema = z.object({ tableName: z.string(), schema: z.string().optional() });
 
+/** Fail-closed error result: mask the error text, or withhold it when the masker itself cannot run. */
+function failSafe(prefix, error) {
+  try {
+    const m = masker();
+    return fail(`${prefix}: ${m ? m.maskText(message(error)) : message(error)}`);
+  } catch (maskError) {
+    return fail(`${prefix} (unmasked text withheld): ${message(maskError)}`);
+  }
+}
+
 /** Read per call: dashboard edits to the mask settings apply without a restart; an outside edit cannot turn masking off. */
 const masker = () => maskerFor((trustedConfig().config ?? DEFAULT_CONFIG).mask);
 const message = (e) => (e instanceof Error ? e.message : String(e));
@@ -50,7 +60,7 @@ server.registerTool('execute_sql_query', {
     'Returns the first result set; statements without one report rows affected. ' +
     'Pass literals through `params` (named @parameters). ' +
     'Sensitive values (emails, phones, names, addresses, IDs, card numbers, secrets) come back as tokens such as ' +
-    '`EMAIL_1a2b3c4d5e`: equal input gives an equal token, so compare and group on them, and filter on raw values in SQL.',
+    '`EMAIL_1a2b3c4d5e6f7a8b`: equal input gives an equal token, so compare and group on them, and filter on raw values in SQL.',
   inputSchema: ExecuteQuerySchema,
 }, async (args) => {
   let m = null;
@@ -76,13 +86,11 @@ server.registerTool('execute_sql_query', {
       ],
     };
   } catch (error) {
-    console.error('[DB] Query error:', message(error));
-    // SQL errors quote values (duplicate keys, failed conversions); a broken mask config reports itself, never the raw error.
-    try {
-      return fail(`Error executing query: ${(m ?? masker())?.maskText(message(error)) ?? message(error)}`);
-    } catch (maskError) {
-      return fail(`Error executing query (unmasked text withheld): ${message(maskError)}`);
-    }
+    // SQL errors quote values (duplicate keys, failed conversions); stderr and the reply both go through
+    // the masker, and a broken mask config reports itself, never the raw error.
+    const reply = failSafe('Error executing query', error);
+    console.error('[DB]', reply.content[0].text);
+    return reply;
   }
 });
 
@@ -96,7 +104,7 @@ server.registerTool('list_tables', {
     const tables = (await listTables()).filter((t) => !schema || t.schema === schema);
     return { content: [{ type: 'text', text: `## Tables (${tables.length})\n\n${tables.map((t) => `- ${t.schema}.${t.name}`).join('\n') || 'No tables found.'}` }] };
   } catch (error) {
-    return fail(`Error listing tables: ${message(error)}`);
+    return failSafe('Error listing tables', error);
   }
 });
 
@@ -113,7 +121,7 @@ server.registerTool('describe_table', {
       `| ${c.columnName} | ${c.dataType}${c.characterMaximumLength ? `(${c.characterMaximumLength})` : ''} | ${c.isNullable ? 'YES' : 'NO'} | ${c.columnDefault || '-'} | ${c.isPrimaryKey ? '✓' : '-'} |`);
     return { content: [{ type: 'text', text: `## ${schema}.${tableName} Schema\n\n| Column | Type | Nullable | Default | PK |\n|---|---|---|---|---|\n${rows.join('\n')}\n\n**Total columns:** ${columns.length}` }] };
   } catch (error) {
-    return fail(`Error describing table: ${message(error)}`);
+    return failSafe('Error describing table', error);
   }
 });
 

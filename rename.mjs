@@ -1,5 +1,5 @@
 // Hidden schema names: tables and columns listed in mask.hide reach the AI as keyed aliases
-// (t_3fa1c2, c_date_91bc07) and the AI's calls are mapped back to the real names before the server runs them.
+// (t_3fa1c2d4e5, c_date_91bc07a1b2) and the AI's calls are mapped back to the real names before the server runs them.
 // Aliases are HMAC-derived (mask key), so they stay stable across sessions and servers.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -18,6 +18,7 @@ const HINTS = [
 const hintOf = (name) => HINTS.find(([, re]) => re.test(name))?.[0];
 const WORD = '[\\p{L}\\p{N}_]';
 const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const ALIAS_HEX = 10; // 40 bits of HMAC per alias; collisions extend the digest instead of overwriting
 
 /**
  * Parse mask.hide lines: `Table`, `Table.Column` (hides both), `.Column` (a column of any table),
@@ -35,41 +36,133 @@ export function hiddenNames(hide = []) {
   return [...out.values()];
 }
 
+// SQL text: identifiers are rewritten, but string literals and comments are data and stay untouched.
+const SQL_START = /^\s*(?:(?:--[^\r\n]*(?:\r?\n|$))|(?:\/\*[\s\S]*?\*\/)|\s)*(?:SELECT|WITH|INSERT|UPDATE|DELETE|MERGE|EXEC(?:UTE)?|CREATE|ALTER|DROP|TRUNCATE|DECLARE|SET|USE|BEGIN|COMMIT|ROLLBACK|GRANT|REVOKE|DENY)\b/i;
+const SQL_PRESERVE = /('(?:''|[^'])*'|--[^\r\n]*|\/\*[\s\S]*?\*\/)/g;
+const SQL_STRING = /(N?)'(?:''|[^'])*'/gi;
+const looksSql = (s) => SQL_START.test(s);
+/** Hide SQL string-literal values in logged arguments while keeping query structure and identifiers. */
+export function redactSqlLiterals(value) {
+  if (typeof value === 'string') return looksSql(value) ? value.replace(SQL_STRING, "$1'?'") : value;
+  if (Array.isArray(value)) return value.map(redactSqlLiterals);
+  if (value && typeof value === 'object' && !(value instanceof Date) && !Buffer.isBuffer(value)) return Object.fromEntries(Object.entries(value).map(([k, x]) => [k, redactSqlLiterals(x)]));
+  return value;
+}
+function sqlSwap(s, swap) {
+  if (!looksSql(s)) return swap(s);
+  let out = '', last = 0, m;
+  SQL_PRESERVE.lastIndex = 0;
+  while ((m = SQL_PRESERVE.exec(s))) {
+    if (m.index > last) out += swap(s.slice(last, m.index));
+    out += m[0];
+    last = m.index + m[0].length;
+  }
+  if (last < s.length) out += swap(s.slice(last));
+  return out;
+}
+
+const isJsonish = (s) => {
+  const t = s.trim();
+  return (t.startsWith('{') || t.startsWith('[')) && t.length > 1;
+};
+function transformString(s, swap) {
+  if (looksSql(s)) return sqlSwap(s, swap);
+  if (isJsonish(s)) {
+    try {
+      const parsed = JSON.parse(s);
+      if (parsed && typeof parsed === 'object') return JSON.stringify(walkValue(parsed, swap));
+    } catch {}
+  }
+  return swap(s);
+}
+function walkValue(v, swap) {
+  if (typeof v === 'string') return transformString(v, swap);
+  if (Array.isArray(v)) return v.map((x) => walkValue(x, swap));
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [swap(k), walkValue(x, swap)]));
+  return v;
+}
+
 const cache = new WeakMap(); // hide list (by reference) -> renamer
-/** { hide, reveal, names } for a mask config (cached per hide list), or null when no names are hidden. */
+/** { hide, reveal, names, revealArgs } for a mask config (cached per hide list), or null when no names are hidden. */
 export function renamerFor(mask) {
   if (!mask?.hide?.length) return null;
   if (cache.has(mask.hide)) return cache.get(mask.hide);
   const key = maskKey();
-  const toAlias = new Map(), toReal = new Map();
+  const toAlias = new Map(), toReal = new Map(), used = new Set();
   for (const n of hiddenNames(mask.hide)) {
-    const h = crypto.createHmac('sha256', key).update(n.real.toLowerCase()).digest('hex').slice(0, 6);
-    const alias = n.kind === 'table' ? `t_${h}` : `c_${n.hint ? n.hint + '_' : ''}${h}`;
-    toAlias.set(n.real.toLowerCase(), alias);
+    const lower = n.real.toLowerCase();
+    if (toAlias.has(lower)) continue;
+    let alias;
+    for (let attempt = 0; !alias; attempt++) {
+      const digest = crypto.createHmac('sha256', key).update(attempt ? `${lower}\0${attempt}` : lower).digest('hex');
+      const suffix = digest.slice(0, ALIAS_HEX);
+      const cand = n.kind === 'table' ? `t_${suffix}` : `c_${n.hint ? `${n.hint}_` : ''}${suffix}`;
+      if (!used.has(cand.toLowerCase())) alias = cand;
+    }
+    used.add(alias.toLowerCase());
+    toAlias.set(lower, alias);
     toReal.set(alias.toLowerCase(), n.real);
   }
   const rx = (words) => new RegExp(`(?<!${WORD})(${[...words].sort((x, y) => y.length - x.length).map(escape).join('|')})(?!${WORD})`, 'giu');
-  const swap = (re, map) => {
-    const str = (s) => s.replace(re, (m) => map.get(m.toLowerCase()) ?? m);
-    const walk = (v) => {
-      if (typeof v === 'string') return str(v);
-      if (Array.isArray(v)) return v.map(walk);
-      if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [str(k), walk(x)]));
+  const makeSwap = (map) => {
+    const re = rx(map.keys());
+    return (s) => (typeof s === 'string' ? s.replace(re, (m) => map.get(m.toLowerCase()) ?? m) : s);
+  };
+  const hideWord = makeSwap(toAlias);
+  const revealWord = makeSwap(toReal);
+  // Walk objects/arrays, transforming every string (SQL-aware for SQL, JSON-aware for JSON text).
+  const swapValue = (swap) => {
+    const got = (v) => {
+      if (typeof v === 'string') return transformString(v, swap);
+      if (Array.isArray(v)) return v.map(got);
+      if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [swap(k), got(x)]));
       return v;
     };
-    return walk;
+    return got;
   };
-  const realRe = rx(toAlias.keys());
-  const find = (v) => { const out = new Set(); JSON.stringify(v ?? '').replace(realRe, (m) => { out.add(toReal.get(toAlias.get(m.toLowerCase()).toLowerCase())); return m; }); return [...out]; };
-  const r = { find, hide: swap(rx(toAlias.keys()), toAlias), reveal: swap(rx(toReal.keys()), toReal), names: [...toAlias].map(([, a]) => [toReal.get(a.toLowerCase()), a]) };
+  const hideAll = swapValue(hideWord);
+  const revealAll = swapValue(revealWord);
+  const find = (v) => {
+    const out = new Set();
+    JSON.stringify(v ?? '').replace(rx(toAlias.keys()), (m) => {
+      const a = toAlias.get(m.toLowerCase());
+      if (a) out.add(toReal.get(a.toLowerCase()));
+      return m;
+    });
+    return [...out];
+  };
+  // AI's tool arguments: object keys and identifier/SQL values change, literal containers (params/arguments) keep values.
+  const LITERAL = /^(params|parameters|values|binds|bindings|variables|arguments)$/i;
+  const revealArgs = (v, inLiteral = false) => {
+    if (typeof v === 'string') return inLiteral ? v : transformString(v, revealWord);
+    if (Array.isArray(v)) return v.map((x) => revealArgs(x, inLiteral));
+    if (v && typeof v === 'object') {
+      const out = {};
+      for (const [k, x] of Object.entries(v)) {
+        const rk = revealWord(k);
+        out[rk] = revealArgs(x, inLiteral || LITERAL.test(k) || LITERAL.test(rk));
+      }
+      return out;
+    }
+    return v;
+  };
+  const r = {
+    find,
+    hide: hideAll,
+    reveal: revealAll,
+    revealArgs: (v) => revealArgs(v, false),
+    names: [...toAlias].map(([, a]) => [toReal.get(a.toLowerCase()), a]),
+  };
   cache.set(mask.hide, r);
   return r;
 }
 
 /** Real names into aliases (data heading to the AI); the value itself when nothing is hidden. */
 export const hideNames = (value, mask) => renamerFor(mask)?.hide(value) ?? value;
-/** Aliases back into real names (the AI's calls, text the AI wrote). */
+/** Aliases back into real names (text the AI wrote, results shown to the owner). */
 export const revealNames = (value, mask) => renamerFor(mask)?.reveal(value) ?? value;
+/** Aliases in tool arguments back into real names, leaving SQL literals and params values alone. */
+export const revealArgs = (value, mask) => renamerFor(mask)?.revealArgs(value) ?? value;
 /** Real hidden names written in `value` (by the AI, which should only know their aliases). */
 export const realNamesIn = (value, mask) => renamerFor(mask)?.find(value) ?? [];
 
@@ -81,15 +174,37 @@ export function hideAllLines(tables, columns) {
   const ok = (n) => typeof n === 'string' && n.length >= 3 && !/[.:\s]/.test(n) && !KEEP.has(n.toLowerCase());
   return [...new Set(tables.filter(ok))].concat([...new Set(columns.filter(ok))].map((c) => '.' + c));
 }
+const namesFile = (profile) => path.join(NAMES_DIR, `${encodeURIComponent(profile)}.json`);
 /** Keep a "hide all" profile's lines so the dashboard can decode its aliases. */
 export function saveProfileNames(profile, lines) {
   fs.mkdirSync(NAMES_DIR, { recursive: true, mode: DIR_MODE });
-  fs.writeFileSync(path.join(NAMES_DIR, `${encodeURIComponent(profile)}.json`), JSON.stringify(lines), { mode: FILE_MODE });
+  fs.writeFileSync(namesFile(profile), JSON.stringify(lines), { mode: FILE_MODE });
+}
+/** Remove one profile's persisted hidden names (profile deleted, hide-all off, connection changed). */
+export function removeProfileNames(profile) {
+  try { fs.unlinkSync(namesFile(profile)); } catch {}
+}
+/** Remove persisted names for profiles no longer in `keep` (iterable of profile names with hide-all on). */
+export function pruneProfileNames(keep) {
+  const allowed = keep instanceof Set ? keep : new Set(keep);
+  let files;
+  try { files = fs.readdirSync(NAMES_DIR); } catch { return; }
+  for (const f of files) {
+    if (!f.endsWith('.json')) continue;
+    let name;
+    try { name = decodeURIComponent(f.slice(0, -5)); } catch { continue; }
+    if (!allowed.has(name)) try { fs.unlinkSync(path.join(NAMES_DIR, f)); } catch {}
+  }
 }
 /** `mask` plus the names of every "hide all" profile seen so far (for decoding on the dashboard). */
 export function decodeMask(mask) {
   let extra = [];
-  try { for (const f of fs.readdirSync(NAMES_DIR)) extra = extra.concat(JSON.parse(fs.readFileSync(path.join(NAMES_DIR, f), 'utf8'))); } catch {}
+  try {
+    for (const f of fs.readdirSync(NAMES_DIR)) {
+      if (!f.endsWith('.json')) continue;
+      try { extra = extra.concat(JSON.parse(fs.readFileSync(path.join(NAMES_DIR, f), 'utf8'))); } catch {}
+    }
+  } catch {}
   return extra.length ? { ...mask, hide: [...(mask.hide ?? []), ...extra] } : mask;
 }
 /** SQL listing the databases the login can open (one row each, column `name`). */

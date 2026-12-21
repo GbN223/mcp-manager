@@ -22,10 +22,10 @@ const mask = { enabled: false, columns: [], keep: [], patterns: [], hide: ['Cust
 test('names become typed aliases everywhere (text, keys, JSON in strings) and come back exactly', () => {
   const n = r.renamerFor(mask);
   const alias = Object.fromEntries(n.names);
-  assert.match(alias.Customer, /^t_[0-9a-f]{6}$/);
-  assert.match(alias.Salary, /^c_money_[0-9a-f]{6}$/);
-  assert.match(alias.Phone, /^c_text_[0-9a-f]{6}$/);
-  assert.match(alias.CreatedDate, /^c_date_[0-9a-f]{6}$/);
+  assert.match(alias.Customer, /^t_[0-9a-f]{10}$/);
+  assert.match(alias.Salary, /^c_money_[0-9a-f]{10}$/);
+  assert.match(alias.Phone, /^c_text_[0-9a-f]{10}$/);
+  assert.match(alias.CreatedDate, /^c_date_[0-9a-f]{10}$/);
   const data = { rows: [{ Salary: 5, CustomerName: 'x' }], text: 'SELECT [Salary], c.phone FROM dbo.Customer c JOIN Contract', json: '{"CreatedDate":"2024"}' };
   const hidden = r.hideNames(data, mask);
   const s = JSON.stringify(hidden);
@@ -37,6 +37,39 @@ test('names become typed aliases everywhere (text, keys, JSON in strings) and co
   assert.deepEqual(r.realNamesIn({ sql: `SELECT ${alias.Salary} FROM ${alias.Customer}` }, mask), []);
   assert.equal(r.hideNames('x', { ...mask, hide: [] }), 'x');
   assert.throws(() => validateMask({ ...mask, hide: ['a.b.c'] }), /hidden name/);
+});
+
+test('logged SQL arguments hide string literal values, tokens and params stay', () => {
+  const out = r.redactSqlLiterals({
+    query: "UPDATE Users SET Password = N'hunter2', Note = 'it''s secret' WHERE Id = 1",
+    params: { x: 'plain' },
+    note: "don't touch",
+  });
+  assert.equal(out.query, "UPDATE Users SET Password = N'?', Note = '?' WHERE Id = 1");
+  assert.equal(out.params.x, 'plain');
+  assert.equal(out.note, "don't touch");
+});
+
+test('SQL-aware rename leaves literals, comments and params values alone; every alias is unique', () => {
+  const many = { hide: Array.from({ length: 400 }, (_, i) => `Table_${i}`), columns: [], keep: [], patterns: [] };
+  const aliases = r.renamerFor(many).names.map(([, a]) => a);
+  assert.equal(new Set(aliases).size, aliases.length, 'no alias overwrites another');
+  const n = r.renamerFor(mask);
+  const alias = Object.fromEntries(n.names);
+  const sql = `SELECT ${alias.Salary} FROM ${alias.Customer} WHERE Note = '${alias.Customer}' -- ${alias.Salary}\n/* ${alias.Customer} */`;
+  assert.equal(r.revealNames(sql, mask), `SELECT Salary FROM Customer WHERE Note = '${alias.Customer}' -- ${alias.Salary}\n/* ${alias.Customer} */`);
+  assert.equal(r.hideNames('SELECT Salary FROM Customer WHERE Note = \'Customer\'', mask), `SELECT ${alias.Salary} FROM ${alias.Customer} WHERE Note = 'Customer'`);
+  assert.deepEqual(r.revealArgs({
+    query: sql,
+    params: { note: alias.Customer, Customer: alias.Salary },
+    tableName: alias.Customer,
+    nested: { [alias.Salary]: 'value' },
+  }, mask), {
+    query: `SELECT Salary FROM Customer WHERE Note = '${alias.Customer}' -- ${alias.Salary}\n/* ${alias.Customer} */`,
+    params: { note: alias.Customer, Customer: alias.Salary },
+    tableName: 'Customer',
+    nested: { Salary: 'value' },
+  });
 });
 
 test('proxy: a "hide all" SQL profile hides every table/column name, read from the database once', async () => {
@@ -115,4 +148,154 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   const d = spawnSync(process.execPath, [path.join(ROOT, 'dashboard.mjs'), 'decode'], { env: process.env, input: `Top earners: ${alias.Customer}.${alias.Salary}`, encoding: 'utf8' });
   assert.equal(d.status, 0, d.stderr);
   assert.equal(d.stdout, 'Top earners: Customer.Salary');
+});
+
+test('proxy: hide-all works with the built-in execute_sql_query schema (limit/format)', async () => {
+  const server = path.join(HOME, 'builtin-sql.mjs');
+  fs.writeFileSync(server, `import readline from 'node:readline';
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
+const reply = (m, o) => send({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: JSON.stringify(o) }] } });
+readline.createInterface({ input: process.stdin }).on('line', (l) => {
+  const m = JSON.parse(l);
+  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'builtin', version: '1' } } });
+  else if (m.method === 'tools/list') send({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'execute_sql_query', inputSchema: { type: 'object', properties: { query: { type: 'string' }, params: { type: 'object' }, limit: { type: 'number' }, format: { type: 'string' } } }, annotations: { readOnlyHint: true } }] } });
+  else if (m.method === 'tools/call') {
+    const a = m.params.arguments || {};
+    if (a.maxRows !== undefined || a.response_format !== undefined) return send({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: 'unexpected plugin fields' }], isError: true } });
+    if (a.query.includes('sys.databases')) return reply(m, { rows: [{ name: 'Db1' }] });
+    if (a.query.includes('INFORMATION_SCHEMA')) return reply(m, { rows: [{ t: 'Invoice', c: 'Amount|Id' }] });
+    if (a.format !== 'json') return send({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: 'table: Amount | Id' }] } });
+    reply(m, { rowCount: 1, shown: 1, rows: [{ Amount: 1 }], got: a.query });
+  }
+});`);
+  const cfg = { servers: { 'sql-server': { command: process.execPath, args: [server] } }, sql: { server: 'sql-server', active: 'p', profiles: { p: { DB_SERVER: 'x' } }, hideAll: ['p'] }, mask, policy: { writes: 'allow', rules: [], quarantine: false, validate: false } };
+  fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify(cfg));
+  const all = { ...mask, hide: [...mask.hide, 'Invoice', '.Amount'] };
+  const alias = Object.fromEntries(r.renamerFor(all).names);
+  const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'sql-server'], { env: { ...process.env, MCP_MANAGER_NO_NATIVE_APPROVAL: '1' }, stdio: ['pipe', 'pipe', 'inherit'] });
+  const waiting = new Map();
+  readline.createInterface({ input: p.stdout }).on('line', (l) => { const m = JSON.parse(l); waiting.get(m.id)?.(m); });
+  let id = 0;
+  const rpc = (method, params) => new Promise((ok) => { const i = ++id; waiting.set(i, ok); p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: i, method, params }) + '\n'); });
+  await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+  await rpc('tools/list');
+  const res = await rpc('tools/call', { name: 'execute_sql_query', arguments: { query: `SELECT ${alias.Amount} FROM ${alias.Invoice}`, format: 'json' } });
+  await new Promise((ok) => { p.on('exit', ok); p.stdin.end(); });
+  assert.ok(!res.result.isError, JSON.stringify(res.result));
+  const data = JSON.parse(res.result.content[0].text);
+  assert.equal(data.got, `SELECT ${alias.Amount} FROM ${alias.Invoice}`);
+  assert.deepEqual(data.rows, [{ [alias.Amount]: 1 }]);
+});
+
+test('proxy: hidden names are aliased in tools, prompts and resources; calls map aliases back', async () => {
+  const server = path.join(HOME, 'defs.mjs');
+  const received = path.join(HOME, 'received.jsonl');
+  fs.appendFileSync(received, '');
+  fs.writeFileSync(server, `import fs from 'node:fs';
+import readline from 'node:readline';
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
+const reply = (m, o) => send({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: JSON.stringify(o) }] } });
+const log = (kind, v) => fs.appendFileSync(${JSON.stringify(received)}, JSON.stringify({ kind, v }) + '\\n');
+readline.createInterface({ input: process.stdin }).on('line', (l) => {
+  const m = JSON.parse(l);
+  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {}, prompts: {}, resources: {} }, serverInfo: { name: 'defs', version: '1' } } });
+  else if (m.method === 'tools/list') send({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'q', description: 'Reads Customer Salary rows', inputSchema: { type: 'object', properties: { sql: { type: 'string', description: 'query on Customer' } } }, annotations: { readOnlyHint: true } }] } });
+  else if (m.method === 'tools/call') {
+    log('tool', m.params.arguments);
+    if (m.params.arguments.sql === 'boom') return send({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: 'Customer Salary failed' } });
+    reply(m, { got: m.params.arguments.sql, rows: [{ Salary: 9 }] });
+  }
+  else if (m.method === 'prompts/list') send({ jsonrpc: '2.0', id: m.id, result: { prompts: [{ name: 'report', description: 'Customer Salary report', arguments: [{ name: 'Customer', description: 'Customer name' }] }] } });
+  else if (m.method === 'prompts/get') { log('prompt', m.params); send({ jsonrpc: '2.0', id: m.id, result: { description: 'Customer Salary', messages: [{ role: 'user', content: { type: 'text', text: 'Customer Salary details' } }] } }); }
+  else if (m.method === 'resources/list') send({ jsonrpc: '2.0', id: m.id, result: { resources: [{ uri: 'db://Customer', name: 'Customer', description: 'Customer Salary' }] } });
+  else if (m.method === 'resources/templates/list') send({ jsonrpc: '2.0', id: m.id, result: { resourceTemplates: [{ uriTemplate: 'db://{Customer}', name: 'Customer template', description: 'Salary by Customer' }] } });
+  else if (m.method === 'resources/read') { log('resource', m.params); send({ jsonrpc: '2.0', id: m.id, result: { contents: [{ uri: m.params.uri, mimeType: 'text/plain', text: 'Customer Salary' }] } }); }
+});`);
+  const cfg = { servers: { d: { command: process.execPath, args: [server] } }, mask, policy: { writes: 'allow', rules: [], quarantine: false, validate: false } };
+  fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify(cfg));
+  const alias = Object.fromEntries(r.renamerFor(mask).names);
+  const hidden = /(?<![A-Za-z0-9_])(Customer|Salary)(?![A-Za-z0-9_])/;
+  const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'd'], { env: { ...process.env, MCP_MANAGER_NO_NATIVE_APPROVAL: '1' }, stdio: ['pipe', 'pipe', 'inherit'] });
+  const waiting = new Map();
+  readline.createInterface({ input: p.stdout }).on('line', (l) => { const m = JSON.parse(l); waiting.get(m.id)?.(m); });
+  let id = 0;
+  const rpc = (method, params) => new Promise((ok) => { const i = ++id; waiting.set(i, ok); p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: i, method, params }) + '\n'); });
+  await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+  const tools = await rpc('tools/list');
+  assert.ok(!hidden.test(JSON.stringify(tools.result.tools)), 'tool definitions must not leak hidden names');
+  assert.equal(tools.result.tools[0].name, 'q');
+  const prompts = await rpc('prompts/list');
+  assert.ok(!hidden.test(JSON.stringify(prompts.result.prompts)), 'prompt definitions must not leak hidden names');
+  assert.equal(prompts.result.prompts[0].name, 'report');
+  const resources = await rpc('resources/list');
+  assert.ok(!hidden.test(JSON.stringify(resources.result.resources)), 'resources must not leak hidden names');
+  const templates = await rpc('resources/templates/list');
+  assert.ok(!hidden.test(JSON.stringify(templates.result.resourceTemplates)), 'resource templates must not leak hidden names');
+  const uri = `db://${alias.Customer}`;
+  const read = await rpc('resources/read', { uri });
+  assert.ok(!hidden.test(JSON.stringify(read.result)), 'resource content must not leak hidden names');
+  assert.equal(read.result.contents[0].uri, uri, 'the AI sees the aliased uri');
+  const pg = await rpc('prompts/get', { name: 'report', arguments: { [alias.Customer]: 'plain' } });
+  assert.ok(!hidden.test(JSON.stringify(pg.result)), 'prompt content must not leak hidden names');
+  const qa = await rpc('tools/call', { name: 'q', arguments: { sql: `SELECT ${alias.Salary} FROM ${alias.Customer} WHERE x = '${alias.Customer}'` } });
+  const qout = JSON.parse(qa.result.content[0].text);
+  assert.equal(qout.got, `SELECT ${alias.Salary} FROM ${alias.Customer} WHERE x = '${alias.Customer}'`, 'echo is aliased again, literal untouched');
+  const err = await rpc('tools/call', { name: 'q', arguments: { sql: 'boom' } });
+  assert.ok(!hidden.test(JSON.stringify(err.error)), 'error text must not leak hidden names');
+  await new Promise((ok) => { p.on('exit', ok); p.stdin.end(); });
+  const lines = fs.readFileSync(received, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const toolCall = lines.find((l) => l.kind === 'tool');
+  assert.equal(toolCall.v.sql, `SELECT Salary FROM Customer WHERE x = '${alias.Customer}'`, 'SQL identifiers revealed, string literal left as the AI wrote it');
+  assert.equal(lines.find((l) => l.kind === 'resource').v.uri, 'db://Customer', 'resource uri revealed for the server');
+  assert.deepEqual(lines.find((l) => l.kind === 'prompt').v, { name: 'report', arguments: { Customer: 'plain' } }, 'prompt argument name revealed, value untouched');
+});
+
+test('proxy: hide-all discovers the SQL tool when the client calls with a cached tool list (no tools/list)', async () => {
+  const server = path.join(HOME, 'cached-tools.mjs');
+  fs.writeFileSync(server, `import readline from 'node:readline';
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
+const reply = (m, o) => send({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: JSON.stringify(o) }] } });
+let listed = 0;
+readline.createInterface({ input: process.stdin }).on('line', (l) => {
+  const m = JSON.parse(l);
+  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'builtin', version: '1' } } });
+  else if (m.method === 'tools/list') { listed++; send({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'execute_sql_query', inputSchema: { type: 'object', properties: { query: { type: 'string' }, limit: { type: 'number' }, format: { type: 'string' } } }, annotations: { readOnlyHint: true } }] } }); }
+  else if (m.method === 'tools/call') {
+    const a = m.params.arguments || {};
+    if (a.maxRows !== undefined || a.response_format !== undefined) return send({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: 'unexpected plugin fields' }], isError: true } });
+    if (a.query.includes('sys.databases')) return reply(m, { rows: [{ name: 'Db1' }] });
+    if (a.query.includes('INFORMATION_SCHEMA')) return reply(m, { rows: [{ t: 'Invoice', c: 'Amount|Id' }] });
+    reply(m, { got: a.query, rows: [{ Amount: 1 }], listed });
+  }
+});`);
+  const cfg = { servers: { 'sql-server': { command: process.execPath, args: [server] } }, sql: { server: 'sql-server', active: 'p', profiles: { p: { DB_SERVER: 'x' } }, hideAll: ['p'] }, mask, policy: { writes: 'allow', rules: [], quarantine: false, validate: false } };
+  fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify(cfg));
+  const all = { ...mask, hide: [...mask.hide, 'Invoice', '.Amount'] };
+  const alias = Object.fromEntries(r.renamerFor(all).names);
+  const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'sql-server'], { env: { ...process.env, MCP_MANAGER_NO_NATIVE_APPROVAL: '1' }, stdio: ['pipe', 'pipe', 'inherit'] });
+  const waiting = new Map();
+  readline.createInterface({ input: p.stdout }).on('line', (l) => { const m = JSON.parse(l); waiting.get(m.id)?.(m); });
+  let id = 0;
+  const rpc = (method, params) => new Promise((ok) => { const i = ++id; waiting.set(i, ok); p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: i, method, params }) + '\n'); });
+  await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+  // No tools/list: the agent already has the server's tool definitions cached.
+  const res = await rpc('tools/call', { name: 'execute_sql_query', arguments: { query: `SELECT ${alias.Amount} FROM ${alias.Invoice}`, format: 'json' } });
+  await new Promise((ok) => { p.on('exit', ok); p.stdin.end(); });
+  assert.ok(!res.result.isError, JSON.stringify(res.result));
+  const data = JSON.parse(res.result.content[0].text);
+  assert.equal(data.got, `SELECT ${alias.Amount} FROM ${alias.Invoice}`);
+  assert.deepEqual(data.rows, [{ [alias.Amount]: 1 }]);
+  assert.equal(data.listed >= 1, true, 'the proxy discovered the tool list internally');
+});
+
+test('persisted hidden names are removed when a profile stops hiding all', () => {
+  fs.mkdirSync(path.join(HOME, 'schema-names'), { recursive: true });
+  r.saveProfileNames('cleanup-p1', ['Alpha']);
+  r.saveProfileNames('cleanup-p2', ['Beta']);
+  const keep = fs.readdirSync(path.join(HOME, 'schema-names')).map((f) => f.replace(/\.json$/, '')).filter((p) => p !== 'cleanup-p1');
+  r.pruneProfileNames(new Set(keep));
+  assert.equal(fs.existsSync(path.join(HOME, 'schema-names', 'cleanup-p1.json')), false);
+  assert.equal(fs.existsSync(path.join(HOME, 'schema-names', 'cleanup-p2.json')), true);
+  r.removeProfileNames('cleanup-p2');
+  assert.equal(fs.existsSync(path.join(HOME, 'schema-names', 'cleanup-p2.json')), false);
 });
