@@ -72,14 +72,22 @@ table header named like an email, phone, name, address, birth date, ID/card numb
 keyed tokens (equal input, equal token; join and group on them, filter on raw values in SQL). A sensitive key
 passes its kind into nested objects and arrays (e.g. `customer_name: { first, last }` is masked leaf by leaf);
 passwords, tokens and keys become `[REDACTED]`; emails, AU/VN phones and Luhn-valid card numbers inside any other
-text become tokens. `…Id`, `Is…`/`Has…` and metadata columns (`…Type`, `…Status`, `…Date`, `…Code`, …) stay.
-Settings (Data masking tab): extra column words (masked as `PII_…`), keep words (never masked), strict mode
-(unknown SQL columns, aliases and expressions become `PII_…` tokens instead of only being scanned), regex patterns
+text become tokens. `…Id`, `Is…`/`Has…` and metadata columns (`…Type`, `…Status`, `…Date`, `…Code`, …) get only that
+scan, because the query chooses the name (`SELECT Email AS xId`).
+Settings (Data masking tab): extra column words (masked as `PII_…`), keep words (never masked nor scanned), strict mode,
+regex patterns
 (applied last; patterns are validated against catastrophic nesting/backreferences and capped in length). The HMAC
 key is the vault entry `mask/hmac-key`, created on first use; tokens already masked are never masked again. Tokens
 are 64-bit deterministic pseudonyms, not encryption: they are stable while the key is unchanged, can be guessed
 for low-entropy values, and a value that already looks like a token is passed through. Old 10-hex tokens are still
 recognised and left untouched.
+
+*Strict mode* covers result columns of the built-in SQL server and markdown/CSV tables of any server: unknown columns,
+aliases and expressions become `PII_…` tokens, and a column named like an ID or metadata shows only values that say
+nothing by themselves (booleans, dates, GUIDs, integers up to 8 digits, common status words); the rest become tokens.
+Not covered: JSON of other servers (value scan only), a birth date under an alias like `xDate`, and an alias that
+contains a keep word, so keep those words specific. An agent can also probe with `WHERE` conditions; only the
+database login's permissions stop that.
 
 **Hidden schema names** (Data masking tab, `mask.hide`): listed tables and columns reach the AI as keyed aliases
 — `Customer.Salary` → `t_3fa1c2d4e5.c_money_91bc07a1b2` — in results, keys, errors and definitions (tools,
@@ -123,16 +131,20 @@ State: `~/.mcp-manager/guard/` (`approvals/`, `sessions/`, `catalog/<server>.jso
 ## Config integrity (an agent editing the settings)
 An agent with a shell runs as you and can edit `~/.mcp-manager/config.json` directly, e.g. to switch Access to
 write or turn masking off. Every save PeterGuard makes signs the file (HMAC-SHA256, key `config/hmac-key` in the
-vault) and keeps the signed copy in `config.trusted.json`. A change made anywhere else:
+vault), keeps the signed copy in `config.trusted.json` and records the signature in force in the vault
+(`config/current-signature`), so an older signed config put back counts as a change too. A change made anywhere else:
 - is **not applied**: running proxies keep their settings, a new session starts with the last signed copy (and
   refuses to start when there is none); doctor and actions also run only signed settings;
 - is logged (`config-tampered`) and shown at the top of the dashboard with a diff (secret values as `***`);
 - blocks saving until you **Revert** (restore the signed copy) or **Accept** it (only if you made it).
 
-A config written before this check existed is signed when the dashboard starts. In local mode the limits, which
+A config written before this check existed is signed when the dashboard starts; one that was signed before
+(`config.trusted.json`, a signature or a signing key is there) never counts as such. In local mode the limits, which
 `doctor` reports, are:
 - the signature is as safe as the vault: in OS-credential-store mode any program of your user can read the key
   (and every secret). With a passphrase the key is out of reach while the vault is locked;
+- a program of your user can put back `config.json` together with the `secrets.enc` of the same moment, or wipe the
+  whole data folder; neither is detectable from inside it;
 - the dashboard API works for whoever can read `dashboard.token`;
 - an agent can still start a database client itself or edit its own MCP config. Doctor lists agent configs that run
   a managed server without the proxy, plaintext secrets in config.json, and SQL Server logins that can write while

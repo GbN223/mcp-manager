@@ -582,7 +582,7 @@ function mask() {
   const m = cfg.mask;
   $('#main').innerHTML = `<div class="card">
     <label><input type="checkbox" id="men" ${m.enabled ? 'checked' : ''}> Mask data before sending it to the AI</label>
-    <label><input type="checkbox" id="mstrict" ${m.strict ? 'checked' : ''}> Strict: unknown SQL columns (aliases, expressions) become PII tokens too</label>
+    <label><input type="checkbox" id="mstrict" ${m.strict ? 'checked' : ''}> Strict: unknown SQL columns (aliases, expressions) become PII tokens too; columns named like an ID, type, status or date show only plain values</label>
     <p class="muted">Built in: columns / JSON keys / table headers named like emails, phones, names, addresses, birth dates, ID and card numbers, VINs become keyed tokens (<code>EMAIL_1a2b3c4d5e6f7a8b</code>: equal input, equal token, nested objects under a sensitive key inherit its kind); passwords, tokens and keys become <code>[REDACTED]</code>; emails, phones and card numbers inside any other text become tokens. ID, flag and metadata columns (<code>…Id</code>, <code>Is…</code>, <code>…Type</code>, <code>…Date</code>, <code>…Code</code>) stay.</p>
     <p class="muted">Extra columns: a name that <i>contains</i> one of these words is also masked (as <code>PII_…</code>). One word per line.</p>
     <textarea id="mcols">${esc((m.columns || []).join('\n'))}</textarea>

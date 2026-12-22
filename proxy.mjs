@@ -4,6 +4,7 @@
 // adds tools to list/switch connection profiles inside one session.
 // Env values "vault:<id>" are decrypted from the vault only when the server is spawned.
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import readline from 'node:readline';
 import { normalizeConfig, serverSpec, writeLog, spawnCommand, CONFIG_PATH } from './lib.mjs';
@@ -12,7 +13,7 @@ import { maskData } from './mask.mjs';
 import { DATABASES_SQL, hideAllLines, hideNames, pruneProfileNames, realNamesIn, redactSqlLiterals, removeProfileNames, revealArgs, revealNames, saveProfileNames, schemaNamesSql } from './rename.mjs';
 import { argsError, callKind, checkApproval, decide, decideApproval, fingerprint, sessionGrants } from './guard.mjs';
 import { askNative } from './approval-dialog.mjs';
-import { refId, serverEnv, setVaultActor, vaultLocked, LOCKED_MESSAGE, SECRETS_PATH } from './vault.mjs';
+import { readSecrets, refId, serverEnv, setVaultActor, vaultLocked, LOCKED_MESSAGE, SECRETS_PATH } from './vault.mjs';
 import { maybeBridge } from './boundary-client.mjs';
 
 const NAME = process.argv[2];
@@ -93,14 +94,19 @@ let initReq = null; // replayed after a restart
 let initializedNote = null;
 const pending = new Map(); // id -> { method, tool, t0, internal?, resolve? }
 let internalId = 0;
-// Identity of what the child runs with; a change in the config (or in the vault, when the env
-// references it) means the child must be restarted.
+/** Digest of the referenced secrets' values, so saving anything else to the vault restarts no server. */
+function secretStamp(values) {
+  const ids = values.map(refId).filter(Boolean);
+  if (!ids.length) return '';
+  try { return crypto.createHash('sha256').update(JSON.stringify(readSecrets(ids))).digest('hex'); } catch { return 'unreadable'; }
+}
+// Identity of what the child runs with; a change in the config or in a secret it references means the
+// child must be restarted.
 const keyOf = (c) => {
   const s = c.servers[NAME];
   if (!s || s.enabled === false) return null;
   const { command, args, cwd, env, url, headers, oauth } = serverSpec(c, NAME, active);
-  const vaultStamp = [...Object.values(env), ...Object.values(headers || {}), oauth?.clientSecret].some(refId) && fs.existsSync(SECRETS_PATH) ? fs.statSync(SECRETS_PATH).mtimeMs : 0;
-  return JSON.stringify([command, args, cwd, env, url, headers, oauth, vaultStamp]);
+  return JSON.stringify([command, args, cwd, env, url, headers, oauth, secretStamp([...Object.values(env), ...Object.values(headers || {}), oauth?.clientSecret])]);
 };
 let seenKey = null; // key the running child (or the last config seen) corresponds to
 

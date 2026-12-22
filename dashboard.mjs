@@ -10,7 +10,7 @@ import { loadConfig, serverSpec, redactEnv, spawnCommand, readHidden, SECRET_RE,
 import { acceptConfig, adoptUnsigned, configChanges, revertConfig, saveConfig, trustedConfig, verifyConfig, CONFIG_KEY_ID, TAMPERED_MESSAGE } from './integrity.mjs';
 import { AGENTS, agentById, isProxied } from './agents.mjs';
 import { detectProjectHosts, installProject, projectKey, projectStatus, uninstallProject, PROJECT_HOST_IDS } from './projects.mjs';
-import { changePassphrase, deleteSecret, exportSecrets, importSecrets, lockVault, protectVault, readAudit, readSecrets, refId, serverEnv, setSecret, setVaultActor, unlockVault, vaultStatus, REF_PREFIX, SECRETS_PATH, LOCKED_MESSAGE } from './vault.mjs';
+import { changePassphrase, deleteSecret, exportSecrets, importSecrets, lockVault, protectVault, readAudit, readSecrets, refId, serverEnv, setSecret, setVaultActor, unlockVault, vaultStatus, CONFIG_HEAD_ID, REF_PREFIX, SECRETS_PATH, LOCKED_MESSAGE } from './vault.mjs';
 import { auth as oauthFlow } from '@modelcontextprotocol/sdk/client/auth.js';
 import { checkRemoteUrl, oauthIds, VaultOAuthProvider } from './oauth.mjs';
 import { checkFolder, doctor, listActions, runAction } from './actions.mjs';
@@ -963,7 +963,7 @@ async function secretCli(cmd, args) {
     const c = loadConfig();
     const used = secretUsers(c);
     const ids = Object.keys(readSecrets()).sort();
-    for (const id of ids) console.log(`${id}  ${used.has(id) ? '← ' + used.get(id).join(', ') : id === MASK_KEY_ID ? '← data masking (internal)' : id === CONFIG_KEY_ID ? '← config signature (internal)' : '(unused)'}`);
+    for (const id of ids) console.log(`${id}  ${used.has(id) ? '← ' + used.get(id).join(', ') : id === MASK_KEY_ID ? '← data masking (internal)' : id === CONFIG_KEY_ID || id === CONFIG_HEAD_ID ? '← config signature (internal)' : '(unused)'}`);
     for (const [id, users] of used) if (!ids.includes(id)) console.log(`${id}  MISSING ← ${users.join(', ')}`);
     for (const [, k, scope] of plainSecrets(c)) console.log(`${scope}/${k}  PLAINTEXT in config.json (run: secrets migrate)`);
     if (!ids.length && !used.size) console.log(`vault empty (${SECRETS_PATH})`);
@@ -980,7 +980,7 @@ async function secretCli(cmd, args) {
     const users = secretUsers(loadConfig()).get(arg);
     if (users) throw new Error(`${arg} is still used by ${users.join(', ')}`);
     if (arg === MASK_KEY_ID) throw new Error(`${arg} keys the masking tokens; deleting it changes every token`);
-    if (arg === CONFIG_KEY_ID) throw new Error(`${arg} signs config.json; without it every proxy treats the config as changed from outside`);
+    if (arg === CONFIG_KEY_ID || arg === CONFIG_HEAD_ID) throw new Error(`${arg} signs config.json; without it every proxy treats the config as changed from outside`);
     console.log(deleteSecret(arg) ? `deleted ${arg}` : `${arg} not in the vault`);
     return 0;
   }

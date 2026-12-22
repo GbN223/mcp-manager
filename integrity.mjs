@@ -4,13 +4,16 @@
 // the last signed settings and log "config-tampered", a cold start falls back to config.trusted.json,
 // and the dashboard shows the change for the owner to accept or revert. The dashboard refuses to save
 // over an unreviewed change, so it never signs one by accident.
+// The vault also holds the signature in force ("config/current-signature"): an older config put back is
+// validly signed but not current, so it counts as changed too. Putting back config.json AND the secrets.enc
+// of the same moment is not detectable from inside the data dir.
 // The key is as safe as the vault: in OS-credential-store mode every program of this user can read it
 // (doctor warns); with a passphrase it is out of reach while the vault is locked.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { CONFIG_PATH, DATA_DIR, SECRET_RE, normalizeConfig, writeConfigFile } from './lib.mjs';
-import { onVaultChange, readSecrets, refId, setSecret } from './vault.mjs';
+import { CONFIG_HEAD_ID, SECRETS_PATH, onVaultChange, readSecrets, refId, update } from './vault.mjs';
 
 export const CONFIG_KEY_ID = 'config/hmac-key';
 export const TRUSTED_PATH = path.join(DATA_DIR, 'config.trusted.json');
@@ -24,46 +27,49 @@ const strip = ({ sig, ...rest }) => rest;
 const mac = (key, body) => crypto.createHmac('sha256', key).update(canon(body)).digest('base64url');
 const readRaw = (file) => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null);
 
-let cachedKey = null;
-onVaultChange(() => { cachedKey = null; });
-/** Signing key; null when none exists yet (and `create` is false). Throws when the vault is locked. */
-function configKey(create = false) {
-  if (cachedKey) return cachedKey;
-  const k = readSecrets([CONFIG_KEY_ID])[CONFIG_KEY_ID];
-  if (k) return (cachedKey = k);
-  if (!create) return null;
-  setSecret(CONFIG_KEY_ID, (cachedKey = crypto.randomBytes(32).toString('hex')));
-  return cachedKey;
+let cached = null; // { stamp, key, head }
+onVaultChange(() => { cached = null; });
+/**
+ * Signing key and the signature in force (each undefined when the vault has none); throws when the vault is
+ * locked. Read again whenever secrets.enc changed: another process may have saved the config since.
+ */
+function vaultState() {
+  const s = fs.statSync(SECRETS_PATH, { throwIfNoEntry: false });
+  const stamp = s ? `${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}` : '';
+  if (cached?.stamp !== stamp) {
+    const m = readSecrets([CONFIG_KEY_ID, CONFIG_HEAD_ID]);
+    cached = { stamp, key: m[CONFIG_KEY_ID], head: m[CONFIG_HEAD_ID] };
+  }
+  return cached;
 }
 
-function signedBy(key, raw) {
-  if (typeof raw?.sig !== 'string') return false;
+/** Signed with the vault's key and not superseded (configs signed by older versions have no `head`). */
+function current({ key, head }, raw) {
+  if (!key || typeof raw?.sig !== 'string' || (head && raw.sig !== head)) return false;
   const want = Buffer.from(mac(key, strip(raw)));
   const got = Buffer.from(raw.sig);
   return got.length === want.length && crypto.timingSafeEqual(got, want);
 }
 
 /**
- * State of config.json: "ok" (signed by PeterGuard), "unsigned" (no signing key yet: written before
- * this check existed), "locked" (the vault is locked, so it cannot be checked) or "tampered".
+ * State of config.json: "ok" (the config PeterGuard saved last), "unsigned" (nothing here was ever signed:
+ * written before this check existed), "locked" (the vault is locked, so it cannot be checked) or "tampered".
  */
 export function verifyConfig() {
   const raw = readRaw(CONFIG_PATH);
-  if (!raw) {
-    // Fresh install (neither file) is fine; a deleted config with a signed copy left is tampering.
-    return { state: fs.existsSync(TRUSTED_PATH) ? 'tampered' : 'ok', raw: null };
-  }
-  let key;
-  try { key = configKey(); } catch (e) { return { state: 'locked', raw: null, error: e.message }; }
-  // A signature without a key means the key was removed from the vault.
-  if (!key) return { state: raw.sig ? 'tampered' : 'unsigned', raw };
-  return { state: signedBy(key, raw) ? 'ok' : 'tampered', raw };
+  let v;
+  try { v = vaultState(); } catch (e) { return { state: 'locked', raw: null, error: e.message }; }
+  // Traces of an earlier signature: without them a missing config is a fresh install, an unsigned one is legacy.
+  // With them, the config was deleted, its signature stripped or the vault swapped.
+  const signedBefore = !!v.key && (!!raw || !!v.head) || !!raw?.sig || fs.existsSync(TRUSTED_PATH);
+  if (!raw) return { state: signedBefore ? 'tampered' : 'ok', raw: null };
+  if (current(v, raw)) return { state: 'ok', raw };
+  return { state: signedBefore ? 'tampered' : 'unsigned', raw };
 }
 
-/** Last signed copy (config.trusted.json), or null when it is missing or not validly signed. */
+/** Last signed copy (config.trusted.json), or null when it is missing, forged or superseded. */
 function trustedCopy() {
-  const t = readRaw(TRUSTED_PATH);
-  try { const key = configKey(); return key && signedBy(key, t) ? t : null; } catch { return null; }
+  try { const t = readRaw(TRUSTED_PATH); return current(vaultState(), t) ? t : null; } catch { return null; }
 }
 
 /**
@@ -82,15 +88,21 @@ export function trustedConfig() {
 export function saveConfig(c, { force = false } = {}) {
   if (!force && verifyConfig().state === 'tampered') throw Object.assign(new Error(TAMPERED_MESSAGE), { status: 409 });
   const body = JSON.parse(JSON.stringify(strip(c))); // exactly what reading the file back yields
-  const signed = { ...body, sig: mac(configKey(true), body) };
-  writeConfigFile(signed);
-  writeConfigFile(signed, TRUSTED_PATH);
+  let signed;
+  // One lock for all three writes, config.json last: an interrupted save leaves the new settings as the trusted copy.
+  update((m) => {
+    m[CONFIG_KEY_ID] ||= crypto.randomBytes(32).toString('hex');
+    signed = { ...body, sig: mac(m[CONFIG_KEY_ID], body) };
+    m[CONFIG_HEAD_ID] = signed.sig;
+    writeConfigFile(signed, TRUSTED_PATH);
+  }, [CONFIG_KEY_ID, CONFIG_HEAD_ID], () => writeConfigFile(signed));
+  cached = null;
 }
 
-/** Sign a config written before signing existed; no-op otherwise. Needs an unlocked vault. */
+/** Sign a config written before signing (or the signature in force) existed; no-op otherwise. Needs an unlocked vault. */
 export function adoptUnsigned() {
   const v = verifyConfig();
-  if (v.state === 'unsigned') saveConfig(v.raw, { force: true });
+  if (v.state === 'unsigned' || (v.state === 'ok' && v.raw && !vaultState().head)) saveConfig(v.raw, { force: true });
   return v.state;
 }
 

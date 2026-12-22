@@ -16,6 +16,7 @@ const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-integrity-'));
 process.env.MCP_MANAGER_HOME = HOME; // DATA_DIR is fixed when lib.mjs loads
 const { Entry } = createRequire(import.meta.url)('@napi-rs/keyring');
 const I = await import('../integrity.mjs');
+const V = await import('../vault.mjs');
 after(() => {
   new Entry('mcp-manager', `master-key:${path.resolve(HOME)}`).deletePassword();
   fs.rmSync(HOME, { recursive: true, force: true });
@@ -85,6 +86,61 @@ test('unsigned legacy config is adopted; an outside edit is detected, listed and
   assert.equal(I.trustedConfig().config.policy.writes, 'allow', 'accepted change is now the signed one');
 });
 
+test('an older signed config put back counts as changed; the current one still runs', () => {
+  I.saveConfig({ ...signedCfg, policy: { ...signedCfg.policy, writes: 'allow' } }, { force: true });
+  const old = fs.readFileSync(CONFIG, 'utf8');
+  I.saveConfig(signedCfg);
+  const now = fs.readFileSync(CONFIG, 'utf8');
+  fs.writeFileSync(CONFIG, old);
+  assert.equal(I.verifyConfig().state, 'tampered');
+  assert.equal(I.adoptUnsigned(), 'tampered', 'a dashboard start does not sign it');
+  assert.equal(I.trustedConfig().config.policy.writes, 'deny');
+  assert.throws(() => I.saveConfig(signedCfg), (e) => e.status === 409);
+  fs.writeFileSync(I.TRUSTED_PATH, old);
+  assert.equal(I.trustedConfig().config, null, 'nor as the trusted copy');
+  assert.throws(() => I.revertConfig(), (e) => e.status === 409);
+  fs.writeFileSync(CONFIG, now);
+  assert.equal(I.verifyConfig().state, 'ok');
+  for (const f of [CONFIG, I.TRUSTED_PATH]) fs.rmSync(f);
+  assert.equal(I.verifyConfig().state, 'tampered', 'deleting both files is not a fresh install');
+  I.saveConfig(signedCfg, { force: true });
+});
+
+test('a signature from before the vault recorded the current one is taken over once', () => {
+  I.saveConfig(signedCfg, { force: true });
+  V.deleteSecret(V.CONFIG_HEAD_ID);
+  assert.equal(I.verifyConfig().state, 'ok');
+  I.adoptUnsigned();
+  assert.equal(V.readSecrets()[V.CONFIG_HEAD_ID], JSON.parse(fs.readFileSync(CONFIG, 'utf8')).sig);
+});
+
+test('a save by another process is seen; backups leave the current signature out', () => {
+  I.saveConfig(signedCfg, { force: true });
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', `import { saveConfig } from ${JSON.stringify(new URL('../integrity.mjs', import.meta.url).href)};
+    saveConfig(${JSON.stringify({ ...signedCfg, policy: { ...signedCfg.policy, writes: 'ask' } })});`], { env: process.env, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(I.trustedConfig().state, 'ok');
+  assert.equal(I.trustedConfig().config.policy.writes, 'ask');
+  const backup = V.exportSecrets('backup passphrase');
+  I.saveConfig(signedCfg);
+  V.importSecrets(backup, 'backup passphrase');
+  assert.equal(I.verifyConfig().state, 'ok', 'an older backup does not make the current config look changed');
+});
+
+test('a swapped vault and a stripped signature do not pass as a config from before signing', () => {
+  I.saveConfig(signedCfg, { force: true });
+  const { sig, ...raw } = JSON.parse(fs.readFileSync(CONFIG, 'utf8'));
+  fs.writeFileSync(CONFIG, JSON.stringify({ ...raw, policy: { ...raw.policy, writes: 'allow' } }));
+  fs.renameSync(V.SECRETS_PATH, V.SECRETS_PATH + '.away');
+  try {
+    assert.equal(I.verifyConfig().state, 'tampered');
+    assert.equal(I.adoptUnsigned(), 'tampered');
+    assert.equal(I.trustedConfig().config, null);
+  } finally { fs.renameSync(V.SECRETS_PATH + '.away', V.SECRETS_PATH); }
+  assert.equal(I.trustedConfig().config.policy.writes, 'deny');
+  I.revertConfig();
+});
+
 test('a forged config.trusted.json (edited without the key) is not a fallback', () => {
   I.saveConfig(signedCfg, { force: true });
   const raw = JSON.parse(fs.readFileSync(CONFIG, 'utf8'));
@@ -100,6 +156,20 @@ test('proxy: a running session and a cold start both ignore the outside edit', a
   await init(s);
   assert.equal(await s.call('read'), 'ran read as signed');
   assert.match(await s.call('write'), /^ERR/, 'policy deny');
+  const starts = () => fs.readFileSync(path.join(HOME, 'logs', `${new Date().toISOString().slice(0, 10)}.jsonl`), 'utf8').split('"event":"child-start"').length;
+  const before = starts();
+  V.setSecret('servers/fake/REF', 'v1');
+  I.saveConfig({ ...signedCfg, servers: { fake: { ...signedCfg.servers.fake, env: { ...signedCfg.servers.fake.env, REF: 'vault:servers/fake/REF' } } } });
+  await new Promise((r) => setTimeout(r, 2500));
+  assert.equal(await s.call('read'), 'ran read as signed');
+  assert.equal(starts(), before + 1, 'a changed env restarts the server');
+  I.saveConfig({ ...JSON.parse(fs.readFileSync(CONFIG, 'utf8')), logRetentionDays: 9 });
+  await new Promise((r) => setTimeout(r, 2500));
+  assert.equal(starts(), before + 1, 'saving an unrelated setting does not');
+  V.setSecret('servers/fake/REF', 'v2');
+  await new Promise((r) => setTimeout(r, 2500));
+  await s.call('read');
+  assert.equal(starts(), before + 2, 'a changed secret does');
   tamper();
   await new Promise((r) => setTimeout(r, 2500)); // the proxy polls config.json every second
   assert.equal(await s.call('read'), 'ran read as signed', 'child not restarted with the edited env');

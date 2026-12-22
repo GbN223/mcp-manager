@@ -41,7 +41,7 @@ test('free text loses emails, phones and Luhn-valid card numbers, nothing else',
   const { rows, report } = masker.maskRows([rowOf([
     ['Notes', 'Call 0412 345 678 or +84 912 345 678, mail jane@x.com.au, card 4111 1111 1111 1111'],
     ['Reference', 'INV 4111111111111112 / 2026-12-16'],
-    ['CustomerID', '0412345678'],
+    ['CustomerID', '1234567812345670'],
   ])]);
   const row = rows[0];
   assert.doesNotMatch(row.Notes, /\d{3} \d{3}|jane@|4111/);
@@ -50,7 +50,7 @@ test('free text loses emails, phones and Luhn-valid card numbers, nothing else',
   assert.match(row.Notes, /card CARD_[0-9a-f]{16}$/);
   assert.equal(report.valueHits, 4);
   assert.equal(row.Reference, 'INV 4111111111111112 / 2026-12-16');
-  assert.equal(row.CustomerID, '0412345678');
+  assert.equal(row.CustomerID, '1234567812345670', 'a long key that only happens to be Luhn-valid');
 });
 
 test('secrets are redacted whatever their type; array cells are masked per element', () => {
@@ -82,14 +82,14 @@ test('generic data: JSON keys, JSON inside strings, markdown and CSV tables use 
       { type: 'text', text: '| Email | Status |\n|---|---|\n| jane@x.com | Active |' },
       { type: 'text', text: 'FirstName,Email\nJane,"jane@x.com"' },
     ],
-    meta: { customerName: 'Jane Doe', ownerId: '0412345678' },
+    meta: { customerName: 'Jane Doe', ownerId: '000123' },
   });
   assert.equal(JSON.parse(out.content[0].text).rows[0].Email, email);
   assert.equal(JSON.parse(out.content[0].text).rows[0].CustomerId, 7);
   assert.equal(out.content[1].text, `| Email | Status |\n|---|---|\n| ${email} | Active |`);
   assert.equal(out.content[2].text, `FirstName,Email\n${masker.token('name', 'Jane')},"${email}"`);
   assert.match(out.meta.customerName, /^NAME_/);
-  assert.equal(out.meta.ownerId, '0412345678'); // keys are never scanned
+  assert.equal(out.meta.ownerId, '000123');
 });
 
 test('masking twice changes nothing: tokens and [REDACTED] stay', () => {
@@ -149,6 +149,42 @@ test('rows with sparse or alias columns: union of keys and strict PII mode', () 
   assert.equal(r.rows[0].IsEmailOptIn, true);
   assert.deepEqual(r.report.unknown, ['x', 'Notes']);
   assert.match(describeReport(r.report), /Notes=PII/);
+});
+
+test('an alias that looks like a key or metadata does not carry PII past the value scan', () => {
+  const row = { xId: 'jane@x.com', phone_id: '0412 345 678', cardId: '4111111111111111', n: 4111111111111111, xCode: 'jane@x.com', PasswordResetCode: 'hunter2', PasswordFormat: 'SHA1' };
+  for (const out of [masker.maskRows([row]).rows[0], masker.maskData(row), JSON.parse(masker.maskData(JSON.stringify([row])))[0]]) {
+    assert.equal(out.xId, masker.token('email', 'jane@x.com'));
+    assert.equal(out.phone_id, masker.token('phone', '0412345678'));
+    assert.equal(out.cardId, masker.token('card', '4111111111111111'));
+    assert.equal(out.n, out.cardId);
+    assert.match(out.xCode, /^EMAIL_/);
+    assert.equal(out.PasswordResetCode, '[REDACTED]');
+    assert.equal(out.PasswordFormat, 'SHA1');
+  }
+  assert.equal(masker.maskData({ userId: { value: 'jane@x.com' }, memberIds: 1, ids_id: ['jane@x.com'] }).ids_id[0], masker.token('email', 'jane@x.com'));
+  const keys = { id: '1234567812345678903', guid_id: '3f2504e0-4f89-41d3-9a0c-0305e82c3301', orderId: 9007199254740991, bytes: 1799999999999999 };
+  assert.deepEqual(masker.maskData(keys), keys, 'real keys and big numbers stay usable');
+  const kept = new Masker({ key: KEY, keep: ['contactid'] });
+  assert.equal(kept.maskRows([{ ContactId: 'ops@x.com' }]).rows[0].ContactId, 'ops@x.com', 'the owner decides');
+});
+
+test('strict: a key or metadata name shows only values that say nothing by themselves', () => {
+  const strict = new Masker({ key: KEY, strict: true });
+  const fine = { AId: 7, BId: '12345678', CId: '3F2504E0-4F89-41D3-9A0C-0305E82C3301', AType: 'Mobile', AStatus: 'Active', ADate: new Date(0), BDate: '2026-12-16 10:00:00', IsA: true, ACount: 0, DType: null, EType: '-', FId: [1, 'ok'] };
+  const ok = strict.maskRows([fine]);
+  assert.deepEqual(ok.rows[0], fine);
+  assert.deepEqual(ok.report.columns, {});
+  const bad = { xType: 'Nguyễn Văn A', xId: 'Jane', yId: 412345678, zId: '412345678', wCount: 0.412345678, xStatus: 'active Jane', xCode: Buffer.from('Jane'), hasX: 'Jane', yDate: '1990-05-01 Jane', yType: ['ok', 'Jane'], '': 'Jane' };
+  const { rows, report } = strict.maskRows([bad]);
+  for (const [k, v] of Object.entries(rows[0])) if (k !== 'yType') assert.match(v, /^PII_[0-9a-f]{16}$/, k);
+  assert.doesNotMatch(JSON.stringify(rows), /Jane|Nguy/);
+  assert.equal(report.columns.xType, 'pii');
+  assert.match(describeReport(report), /\(unnamed\)=PII/);
+  assert.deepEqual(strict.maskRows(rows).rows, rows, 'tokens pass a second time');
+  const pii = (s) => strict.token('pii', s);
+  assert.equal(strict.maskData('| xType | AId |\n|---|---|\n| Jane | 5 |'), `| xType | AId |\n|---|---|\n| ${pii('Jane')} | 5 |`);
+  assert.equal(strict.maskData('xType,AId\nJane,5'), `xType,AId\n${pii('Jane')},5`);
 });
 
 test('new tokens are 64-bit and old 10-hex tokens still pass through', () => {

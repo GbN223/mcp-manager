@@ -19,6 +19,8 @@ import path from 'node:path';
 import { DATA_DIR, DIR_MODE, FILE_MODE, ROOT, serverSpec } from './lib.mjs';
 
 export const SECRETS_PATH = path.join(DATA_DIR, 'secrets.enc');
+/** Signature of the config in force (integrity.mjs). It describes this data dir now, so backups leave it out. */
+export const CONFIG_HEAD_ID = 'config/current-signature';
 export const AUDIT_DIR = path.join(DATA_DIR, 'audit');
 export const REF_PREFIX = 'vault:';
 const SERVICE = 'mcp-manager';
@@ -285,14 +287,18 @@ function withVaultLock(fn) {
   }
 }
 
-/** Apply `fn` to the stored map and save in the same mode; creates the master key only for a brand-new vault. */
-function update(fn, ids) {
+/**
+ * Apply `fn` to the stored map and save in the same mode; creates the master key only for a brand-new vault.
+ * `after` runs once the vault is written, still under the lock.
+ */
+export function update(fn, ids, after) {
   return withVaultLock(() => {
     if (!vaultExists()) {
       const map = {};
       const result = fn(map);
       writeSecrets(map, masterKey({ create: true }), { key: 'os-credential-store' });
       audit('write', { ids });
+      after?.();
       return result;
     }
     const blob = readBlob();
@@ -301,6 +307,7 @@ function update(fn, ids) {
     const result = fn(map);
     writeSecrets(map, key, blob.v === 2 ? { key: 'passphrase', kdf: blob.kdf } : { key: 'os-credential-store' });
     audit('write', { ids });
+    after?.();
     return result;
   });
 }
@@ -435,7 +442,8 @@ function checkBackupPhrase(phrase) {
 export function exportSecrets(phrase) {
   checkBackupPhrase(phrase);
   const kdf = newKdf();
-  const blob = seal(kdfKey(phrase, kdf), readSecrets(), { kdf });
+  const { [CONFIG_HEAD_ID]: _, ...secrets } = readSecrets();
+  const blob = seal(kdfKey(phrase, kdf), secrets, { kdf });
   audit('export');
   return blob;
 }
@@ -449,6 +457,7 @@ export function importSecrets(blob, phrase) {
   if (!blob || typeof blob !== 'object' || blob.v !== 1) throw new Error('not an mcp-manager secrets backup');
   try { checkKdf(blob.kdf, MIN_BACKUP_ITERATIONS); } catch (e) { throw new Error(`not an mcp-manager secrets backup (${e.message})`); }
   const data = checkMap(unseal(kdfKey(phrase, blob.kdf), blob, 'wrong passphrase or damaged backup'));
+  delete data[CONFIG_HEAD_ID];
   if (vaultMode() === 'os' && !readCredential(KEY_ACCOUNT, KEY_EXPECTED_WAIT_MS)) fs.renameSync(SECRETS_PATH, `${SECRETS_PATH}.orphan-${Date.now()}`);
   update((m) => Object.assign(m, data), Object.keys(data));
   notifyVaultChange();

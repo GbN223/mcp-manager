@@ -283,7 +283,7 @@ test('dashboard: a typed secret goes to the vault, *** keeps it, removing the ke
     assert.match((await badRef.json()).error, /not allowed in servers\/s/);
     await put({ HOST: 'h2' });
     // Only the config signing key (integrity.mjs) stays: it is not referenced by any env.
-    assert.deepEqual(Object.keys(vaultDo(home, `t('all', () => v.readSecrets())`).all), ['config/hmac-key']);
+    assert.deepEqual(Object.keys(vaultDo(home, `t('all', () => v.readSecrets())`).all).sort(), ['config/current-signature', 'config/hmac-key']);
   } finally {
     srv.kill();
   }
