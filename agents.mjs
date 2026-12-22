@@ -4,25 +4,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { UNSAFE_KEYS } from './lib.mjs';
+import { writeUserFile } from './user-files.mjs';
 
 const H = os.homedir();
 
-function backup(file) {
-  if (fs.existsSync(file)) fs.copyFileSync(file, `${file}.bak-${Date.now()}`);
-}
 function readJson(file) {
   const t = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim() : '';
   return t ? JSON.parse(t) : {};
 }
-/** tmp + rename, so an agent reading its config never sees a half-written file. */
-function writeAtomic(file, text) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  backup(file);
-  const tmp = `${file}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, text);
-  fs.renameSync(tmp, file);
-}
-const writeJson = (file, j) => writeAtomic(file, JSON.stringify(j, null, 2));
+const writeJson = (file, j) => writeUserFile(file, JSON.stringify(j, null, 2), { backup: true });
 
 const strMap = (x) => !!x && typeof x === 'object' && !Array.isArray(x) && Object.values(x).every((v) => typeof v === 'string');
 /**
@@ -149,7 +139,7 @@ const codex = {
       }
       text += `\n${lines.join('\n')}\n`;
     }
-    writeAtomic(CODEX_FILE, text);
+    writeUserFile(CODEX_FILE, text, { backup: true });
   },
 };
 

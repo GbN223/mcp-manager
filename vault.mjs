@@ -6,7 +6,8 @@
 //   PeterGuard and typing the passphrase unlocks it: the dashboard puts the key in the OS credential store
 //   (account "session-key:<data dir>") tagged with its own pid and an expiry, and removes it when it locks or
 //   exits. Proxies and CLI commands use that session; while it is absent the vault is locked and no server
-//   with secrets (and, in the proxy, no server at all) starts.
+//   with secrets (and, in the proxy, no server at all) starts. In Boundary Mode the session is encrypted with a key
+//   only administrators can read, so an agent finds nothing usable in the credential store.
 // File: { v, key: "os-credential-store" | "passphrase", kdf?, iv, ct }: AES-256-GCM over JSON { id: value },
 // fresh 12-byte IV per save, ct = ciphertext || 16-byte tag.
 // Backup: { v: 1, kdf, iv, ct } keyed by its own passphrase (PBKDF2-SHA256, 600 000 iterations, 16-byte salt).
@@ -16,17 +17,20 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { DATA_DIR, DIR_MODE, FILE_MODE, ROOT, serverSpec } from './lib.mjs';
+import { DEPLOYED } from './boundary-meta.mjs';
+import { DATA_DIR, DIR_MODE, FILE_MODE, ROOT, STATE_DIR, serverSpec } from './lib.mjs';
+import { mirrorSoon } from './mirror.mjs';
+import { appendUserFile } from './user-files.mjs';
 
-export const SECRETS_PATH = path.join(DATA_DIR, 'secrets.enc');
+export const SECRETS_PATH = path.join(STATE_DIR, 'secrets.enc');
 /** Signature of the config in force (integrity.mjs). It describes this data dir now, so backups leave it out. */
 export const CONFIG_HEAD_ID = 'config/current-signature';
-export const AUDIT_DIR = path.join(DATA_DIR, 'audit');
+export const AUDIT_DIR = path.join(STATE_DIR, 'audit');
 export const REF_PREFIX = 'vault:';
 const SERVICE = 'mcp-manager';
 // One key per data dir, so MCP_MANAGER_HOME instances (and tests) never share a vault key.
 export const KEY_ACCOUNT = `master-key:${path.resolve(DATA_DIR)}`;
-export const SESSION_ACCOUNT = `session-key:${path.resolve(DATA_DIR)}`;
+export const SESSION_ACCOUNT = `session-key:${path.resolve(STATE_DIR)}`;
 const AAD = Buffer.from('mcp-manager/secrets/v1');
 const ITERATIONS = 600_000; // OWASP 2023 recommendation for PBKDF2-HMAC-SHA256
 const MIN_BACKUP_ITERATIONS = 100_000;
@@ -45,8 +49,11 @@ export const setVaultActor = (name) => { actor = name; };
 export function audit(op, rec = {}) {
   try {
     fs.mkdirSync(AUDIT_DIR, { recursive: true, mode: DIR_MODE });
-    const line = JSON.stringify({ ts: new Date().toISOString(), op, actor, pid: process.pid, ...rec });
-    fs.appendFileSync(path.join(AUDIT_DIR, `vault-${new Date().toISOString().slice(0, 10)}.jsonl`), line + '\n', { mode: FILE_MODE });
+    const line = JSON.stringify({ ts: new Date().toISOString(), op, actor, pid: process.pid, ...rec }) + '\n';
+    const name = `vault-${new Date().toISOString().slice(0, 10)}.jsonl`;
+    fs.appendFileSync(path.join(AUDIT_DIR, name), line, { mode: FILE_MODE });
+    // Boundary Mode: the protected record is the one shown; the user's copy keeps the history once the mode is off.
+    if (DEPLOYED) appendUserFile(path.join(DATA_DIR, 'audit', name), line, { mode: FILE_MODE, dirMode: DIR_MODE });
   } catch (e) { process.stderr.write(`[vault] audit failed: ${e.message}\n`); }
 }
 
@@ -138,14 +145,22 @@ let memKey = null; // passphrase key held by this process (the dashboard, or a C
  * the hint only says how long an empty read is worth retrying, so a locked vault answers fast while a session
  * that another process just opened is not missed.
  */
-const SESSION_HINT = path.join(DATA_DIR, 'vault-session.json');
+const SESSION_HINT = path.join(STATE_DIR, 'vault-session.json');
+/** Boundary Mode: one half of the session key; the credential store, which the agent can read, holds the other as ciphertext. */
+const SESSION_WRAP = path.join(STATE_DIR, 'session.key');
 function writeSession(s) {
-  credential(SESSION_ACCOUNT).setPassword(JSON.stringify(s));
+  let stored = s;
+  if (DEPLOYED) {
+    const wrap = crypto.randomBytes(32);
+    fs.writeFileSync(SESSION_WRAP, wrap, { mode: FILE_MODE });
+    stored = seal(wrap, s);
+  }
+  credential(SESSION_ACCOUNT).setPassword(JSON.stringify(stored));
   try { fs.writeFileSync(SESSION_HINT, JSON.stringify({ pid: s.pid, until: s.until }), { mode: FILE_MODE }); } catch {}
 }
 function dropSession() {
   credential(SESSION_ACCOUNT).deletePassword();
-  try { fs.rmSync(SESSION_HINT, { force: true }); } catch {}
+  for (const f of [SESSION_HINT, ...(DEPLOYED ? [SESSION_WRAP] : [])]) try { fs.rmSync(f, { force: true }); } catch {}
 }
 function sessionExpected() {
   try {
@@ -154,7 +169,10 @@ function sessionExpected() {
   } catch { return false; }
 }
 const readSession = () => {
-  try { return JSON.parse(readCredential(SESSION_ACCOUNT, sessionExpected() ? KEY_EXPECTED_WAIT_MS : 80) || 'null'); } catch { return null; }
+  try {
+    const stored = JSON.parse(readCredential(SESSION_ACCOUNT, sessionExpected() ? KEY_EXPECTED_WAIT_MS : 80) || 'null');
+    return stored && DEPLOYED ? unseal(fs.readFileSync(SESSION_WRAP), stored, 'not a session of this mode') : stored;
+  } catch { return null; }
 };
 
 /** The unlocked session, or null; a session whose holder exited or that expired is removed. */
@@ -253,19 +271,20 @@ export function readSecrets(ids = '*') {
 }
 
 function writeSecrets(map, key, header) {
-  fs.mkdirSync(DATA_DIR, { recursive: true, mode: DIR_MODE });
+  fs.mkdirSync(STATE_DIR, { recursive: true, mode: DIR_MODE });
   const tmp = `${SECRETS_PATH}.tmp-${process.pid}`;
   const blob = seal(key, map, header);
   if (header.key === 'passphrase') blob.v = 2;
   fs.writeFileSync(tmp, JSON.stringify(blob), { mode: FILE_MODE });
   fs.chmodSync(tmp, FILE_MODE);
   fs.renameSync(tmp, SECRETS_PATH);
+  mirrorSoon();
 }
 
 const LOCK_WAIT_MS = 20_000;
 /** Serialize read-modify-write vault updates across processes with an exclusive lock file. */
 function withVaultLock(fn) {
-  fs.mkdirSync(DATA_DIR, { recursive: true, mode: DIR_MODE });
+  fs.mkdirSync(STATE_DIR, { recursive: true, mode: DIR_MODE });
   const lock = `${SECRETS_PATH}.lock`;
   const start = Date.now();
   let fd;
@@ -294,6 +313,8 @@ function withVaultLock(fn) {
 export function update(fn, ids, after) {
   return withVaultLock(() => {
     if (!vaultExists()) {
+      // A key in the OS credential store would be readable by the agent.
+      if (DEPLOYED) throw new Error(`Boundary Mode: ${SECRETS_PATH} is missing`);
       const map = {};
       const result = fn(map);
       writeSecrets(map, masterKey({ create: true }), { key: 'os-credential-store' });
@@ -358,6 +379,9 @@ export function changePassphrase(oldPhrase, phrase) {
   audit('change-passphrase');
 }
 
+/** Written when Boundary Mode is enabled: the next unlock changes the vault key. */
+export const REKEY_MARK = path.join(STATE_DIR, 'rekey');
+
 /**
  * Check `phrase` and hold the key in this process. With `share`, also open a session for other processes
  * (proxies, CLI) that lasts while this process runs, at most `hours`.
@@ -368,7 +392,14 @@ export function unlockVault(phrase, { share = false, hours = 12 } = {}) {
   let key;
   try {
     key = kdfKey(String(phrase ?? ''), blob.kdf);
-    unseal(key, blob, 'wrong passphrase');
+    const map = unseal(key, blob, 'wrong passphrase');
+    // Any program could read the key of an earlier unlock without Boundary Mode, so the first one here replaces it.
+    if (DEPLOYED && fs.existsSync(REKEY_MARK)) {
+      const kdf = newKdf();
+      key = kdfKey(String(phrase), kdf);
+      withVaultLock(() => writeSecrets(map, key, { key: 'passphrase', kdf }));
+      fs.rmSync(REKEY_MARK, { force: true });
+    }
   } catch (e) {
     audit('unlock', { ok: false, error: e.message });
     throw e;

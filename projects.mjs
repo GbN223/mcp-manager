@@ -1,11 +1,13 @@
 // Project-scoped host configs (opencode, Claude Code, Codex, Grok, Z Code) inside a repo folder.
-// Every managed entry launches `node <ROOT>/proxy.mjs <server>` and carries no env.
+// Every managed entry launches `node <AGENT_ROOT>/proxy.mjs <server>` and carries no env.
 // config.projects = { "<absolute dir>": { hosts: string[], servers: string[] } }
 import fs from 'node:fs';
 import path from 'node:path';
-import { ROOT, UNSAFE_KEYS } from './lib.mjs';
+import { AGENT_ROOT } from './boundary-meta.mjs';
+import { UNSAFE_KEYS } from './lib.mjs';
+import { writeUserFile } from './user-files.mjs';
 
-export const PROXY = path.join(ROOT, 'proxy.mjs').replaceAll('\\', '/');
+export const PROXY = path.join(AGENT_ROOT, 'proxy.mjs').replaceAll('\\', '/');
 const isProxyArgs = (args) => Array.isArray(args) && args.some((a) => /[\\/]proxy\.mjs$/.test(String(a)));
 
 const BLOCK_START = '# >>> mcp-manager (generated; re-run: mcp-manager project install)';
@@ -19,11 +21,7 @@ function readText(file) {
 /** Write only when the text changes; the previous file is kept as <file>.bak-<ts>. */
 function writeIfChanged(file, before, text) {
   if (before === text) return false;
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  if (before !== null) fs.copyFileSync(file, `${file}.bak-${Date.now()}`);
-  const tmp = `${file}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, text);
-  fs.renameSync(tmp, file);
+  writeUserFile(file, text, { backup: true });
   return true;
 }
 

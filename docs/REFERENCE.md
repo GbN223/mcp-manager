@@ -144,42 +144,74 @@ A config written before this check existed is signed when the dashboard starts; 
 - the signature is as safe as the vault: in OS-credential-store mode any program of your user can read the key
   (and every secret). With a passphrase the key is out of reach while the vault is locked;
 - a program of your user can put back `config.json` together with the `secrets.enc` of the same moment, or wipe the
-  whole data folder; neither is detectable from inside it;
+  whole data folder; neither is detectable from inside it (Boundary Mode keeps the ones in force elsewhere);
 - the dashboard API works for whoever can read `dashboard.token`;
 - an agent can still start a database client itself or edit its own MCP config. Doctor lists agent configs that run
   a managed server without the proxy, plaintext secrets in config.json, and SQL Server logins that can write while
   the connection is Read only. The real barrier is a database login with read permissions only.
 
-**Boundary Mode** (Windows) closes the same-user access to PeterGuard's state by putting the trusted side in an
-elevated process (High integrity) while agents stay at medium integrity:
-- data (config, vault, secrets, guard state, logs, dashboard token) moves from `~/.mcp-manager` to
-  `C:\ProgramData\MCP-Manager\<id>\data`, owned by Administrators/SYSTEM with only SYSTEM + Administrators ACEs;
-  `~/.mcp-manager-boundary.json` is a public pointer (no secrets) telling the agent's `proxy.mjs` to bridge to the broker;
-- an elevated broker listens on `\\.\pipe\mcp-manager-boundary-<id>` and spawns the real proxy/MCP servers/guard/popup
-  in its elevated token. Agent-facing `proxy.mjs` becomes a thin stdio→pipe bridge and fails closed when the broker is down;
-- the dashboard and management CLI commands self-relaunch elevated through UAC; the dashboard opens the browser at medium
-  integrity via the desktop shell;
-- a per-user logon scheduled task `PeterGuard Boundary <id>` (`RunLevel Highest`) starts the broker. YOLO is rejected and
-  forced off while Boundary Mode is on (`policy.securityMode: "boundary"`), so approval popups stay on the trusted side;
-  dashboard `PUT /api/policy` refuses `yolo: true` in Boundary Mode;
-- `doctor` adds a `boundary mode` check (protected dir active, process elevated, broker reachable), plus the two
-  checks in *Administrator accounts* below.
+**Boundary Mode** (Windows) puts the trusted side in elevated processes (High integrity) while agents stay at medium
+integrity. Your data stays in `~/.mcp-manager`; what is protected is the key, the settings in force and the code.
+`C:\ProgramData\MCP-Manager\<id>`, which only administrators can change, holds:
+- `app-<version>\`: a copy of PeterGuard with its own `node.exe` and `node_modules`. Everything elevated runs from the one
+  named in `current`, with an environment recorded when it was installed, so neither the checkout nor your user
+  environment (`NODE_OPTIONS`, `PATH`, …) can bring code into it;
+- `state\`, readable by administrators only: the config and vault in force, held calls, session approvals, tokens. Every
+  change of config and vault is copied to `~/.mcp-manager` right away; editing, deleting or replacing those copies has no
+  effect while the mode is on;
+- `enabled`: the switch. Turning the mode off removes this file and stops the broker; no data is moved.
 
-Setup from the dashboard: **Approvals tab → Policy → Security boundary → Enable Boundary Mode** (or **Disable
-Boundary Mode**). Windows shows the UAC prompt; PeterGuard moves the data, locks/unlocks the ACLs, starts/stops the
-broker and reopens the dashboard automatically. The same actions are available on the CLI (asks for UAC or run in an
-elevated terminal):
+How it works:
+- it needs a **vault passphrase**. The first unlock after enabling changes the vault key, since any program could have read
+  the earlier one. While unlocked, the key is in the OS credential store only as ciphertext, which `state\` opens. After
+  signing in to Windows, open PeterGuard and enter the passphrase; until then no MCP server starts;
+- **call logs** in `~/.mcp-manager/logs` are encrypted from then on, line by line, with a key in the vault. Older lines stay
+  as they are. The cache of table and column names is kept in `state\`;
+- a broker listens on `\\.\pipe\mcp-manager-boundary-<id>` and runs the real proxy, guard and approval dialogs. The
+  agent-facing `proxy.mjs` is only a bridge to it and fails closed when it is down. `~/.mcp-manager-boundary.json` holds
+  the pipe key, which keeps other Windows users out; a logon task `PeterGuard Boundary <id>` starts the broker;
+- MCP servers, actions and `run` commands get no administrator rights: they cannot read `state\`, and the agent cannot read
+  their memory or environment (integrity level "medium plus"). Only PeterGuard's own SQL server and remote bridge run
+  with its rights. Servers see your environment as it was at the first enable;
+- the dashboard opens in its own Edge or Chrome window, elevated, with a separate profile that can reach nothing but the
+  dashboard. OAuth sign-in pages open in your normal browser;
+- files in your own folders are written with your ordinary rights, not elevated. Log lines are the exception: PeterGuard
+  appends them itself, after checking that the file is not reached through a link;
+- YOLO is off.
+
+**Updates.** Changing the checkout (`git pull`, an edit, an agent) changes nothing that runs elevated; only the bridge
+`proxy.mjs`, with your ordinary rights, runs from there. **Approvals tab → Review new code** shows every changed line, every
+changed package and new `PATH` folders, with hidden characters written out. What is installed is exactly what was shown.
+Packages are downloaded from registry.npmjs.org by `package-lock.json` and checked against its sha512; the checkout's
+`node_modules` is not used and no install script runs. The new version has to pass a self-check before it is used, and the
+previous one comes back when the new broker or dashboard does not start. You enter the passphrase again afterwards.
+
+Setup: **Approvals tab → Policy → Security boundary**, or
 ```sh
-node dashboard.mjs boundary enable    # move data, lock ACLs, register logon task, start broker
-node dashboard.mjs boundary status    # state, broker ping, data dir, pipe, securityMode
-node dashboard.mjs boundary disable   # stop task/broker, move data back, restore ACLs/ownership/keyring
+node dashboard.mjs boundary enable    # the first time installs the protected copy (about a minute, needs the network)
+node dashboard.mjs boundary update    # open the window to review new code
+node dashboard.mjs boundary status
+node dashboard.mjs boundary disable   # the protected copy stays installed for the next enable
+node dashboard.mjs boundary remove    # disable, and delete the protected folder
 ```
-Restart running agent sessions after enabling or disabling so their MCP proxies reconnect. Boundary Mode still has
-limits: an agent can edit its own MCP config to call a database client directly (keep the DB login read-only and use the
-DB guard), it can use tools exposed through the proxy but cannot read the vault/config/guard files or approve its own
-held calls, and the named pipe accepts local connections from any process of the same user (the guard still decides
-each call in the elevated worker). Enabling requires a normal (non-`MCP_MANAGER_HOME`) Windows data dir; a locked
-passphrase vault must be unlocked when enabling/disabling so the config can be re-signed.
+Restart running agent sessions afterwards. To check it on your machine without touching your data, run
+`node test/boundary.live.mjs` in a terminal opened with "Run as administrator".
+
+Limits:
+- the **first `enable` trusts the checkout**, as does the first one after `boundary remove`: do it from a fresh clone, right
+  after `npm ci`. That is also how the protected `node.exe` is renewed;
+- you are the check on updates: code you approve runs with administrator rights;
+- an agent can read `config.json` (server names, database hosts; secrets are references), read the vault's audit copy, and
+  delete logs. Deleting the vault or config in `~/.mcp-manager` has no effect while the mode is on, but does once it is off:
+  keep a backup (`secrets export`);
+- secrets that were used before Boundary Mode may have been read then; change them if an agent you do not trust was running;
+- the UAC prompt names "Windows Command Processor"; approve it only when you started the command yourself;
+- an agent can still edit its own MCP config to call a database client directly (keep the DB login read-only and use the
+  DB guard), and any program of yours can make calls through the pipe; the guard decides each one;
+- MCP servers share one level: a malicious server could read another server's memory. A script that starts the built-in SQL
+  server itself through `run` or an action gets default masking there, because it cannot read the config in force;
+- a folder `C:\ProgramData\MCP-Manager` that PeterGuard did not create makes `enable` stop instead of using it. Data that an
+  earlier version had moved there is set aside as `<id>.old-<time>`, never deleted.
 
 **Administrator accounts.** Boundary Mode rests on UAC, and Microsoft does not treat UAC as a security boundary for
 an administrator account: the agent's medium token is filtered, but the account can raise itself to High integrity.
@@ -191,6 +223,8 @@ administrator" or UAC is off. At High integrity the agent can read the vault, ed
 | Check | Fail | Warn | Pass |
 |---|---|---|---|
 | `boundary: account and UAC` | UAC off (`EnableLUA=0`); admin elevates without a prompt (`ConsentPromptBehaviorAdmin=0`) | admin at the default level (`5`) or one-click consent (`2`/`4`); prompts off the secure desktop (`PromptOnSecureDesktop=0`); settings unreadable | admin asked for credentials (`1`/`3`) |
+| `boundary: code` | elevated parts can be changed by other programs | the checkout differs from the protected copy | runs from the protected copy |
+| `boundary: server rights` | an MCP server could read the protected data, or the launcher does not work | | tried with a real process |
 | `boundary: agent token` | an agent-side proxy ran elevated in the last 7 days (logged by the broker) | | no elevated sessions |
 
 The agent-side proxy reports its own token in the pipe handshake. An agent that is already elevated could hide this,
@@ -248,7 +282,7 @@ own sysadmin Windows login away from agents where you can.
 | `projects` | each project's hosts and per-server status (`proxied`, `missing`, `other`) |
 | `doctor [server...]` | check vault references, start each enabled server (MCP handshake + `tools/list`, `SELECT 1` on the SQL server), check project configs; exit 1 on any failure |
 | `actions` / `action <name> [--cwd <dir>] [-- args...]` | list / run a configured action (`config.json` `"actions": { name: { label, server, cwd, command, args } }`) with its server's env, in `<dir>` instead of its `cwd` when given (the Tools tab has a folder field and **Browse…** for this); exit code passes through |
-| `boundary status` / `enable` / `disable` / `broker` | show / turn on / turn off Boundary Mode (elevated; see Boundary Mode) / run the broker in the foreground |
+| `boundary status` / `enable` / `update` / `disable` / `remove` | show / turn on / review new code / turn off / turn off and delete the protected copy (see Boundary Mode) |
 
 Agents and files:
 
@@ -271,7 +305,7 @@ Env values whose name contains `PASS`, `PWD`, `SECRET`, `TOKEN`, `KEY` (not `KEY
 `backups/*`) is rejected when saving, importing and resolving (`doctor` flags old bad references). The proxy and
 `run` decrypt the references when they start a process; nothing else sees the values (the dashboard shows `***`).
 Only the vault and passphrase backups are encrypted: `config.json`, call logs, cached schema names and the
-database itself are not. The OS credential store (local mode) is readable by any program running as your user;
+database itself are not (Boundary Mode encrypts new call logs too). The OS credential store (local mode) is readable by any program running as your user;
 use passphrase-protected vault protection or Boundary Mode for a stronger boundary.
 
 - `secrets.enc`: AES-256-GCM over the `{ id: value }` map, a fresh 12-byte IV per save.

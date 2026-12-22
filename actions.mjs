@@ -4,14 +4,17 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import { DATA_DIR, ROOT, expandRoot, serverSpec, spawnCommand } from './lib.mjs';
+import { ROOT, STATE_DIR, expandRoot, serverSpec, spawnCommand } from './lib.mjs';
 import { liveAgentPlaintext, plainSecrets, plaintextBackups } from './secrets-migrate.mjs';
 import { readSecrets, refId, refInScope, serverEnv, vaultMode } from './vault.mjs';
 import { projectStatus } from './projects.mjs';
 import { verifyConfig } from './integrity.mjs';
 import { AGENTS, isProxied } from './agents.mjs';
 import { accessOf, dbTypeOf } from './databases.mjs';
-import { BOUNDARY_ACTIVE, boundaryDetected, isAdminAccount, isElevated, pingBroker, readUacPolicy } from './boundary-meta.mjs';
+import { layoutProblems } from './boundary.mjs';
+import { appOutdated } from './boundary-review.mjs';
+import { LEVEL_SERVER, runAsUser } from './boundary-run.mjs';
+import { AGENT_ROOT, BOUNDARY_ACTIVE, DEPLOYED, boundaryEnabled, isAdminAccount, isElevated, pingBroker, readUacPolicy } from './boundary-meta.mjs';
 
 const DEFAULT_TIMEOUT = 30_000;
 const OUTPUT_MAX = 1024 * 1024; // characters of action output kept (the tail)
@@ -59,7 +62,7 @@ function checkVault(cfg) {
 
 /** "hide all" schema inventories are plaintext files used to decode aliases; flag stale or broken ones. */
 function checkSchemaNames(cfg) {
-  const dir = path.join(DATA_DIR, 'schema-names');
+  const dir = path.join(STATE_DIR, 'schema-names');
   let files;
   try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { return { check: 'schema names', status: 'skip', detail: 'no cached table/column names' }; }
   if (!files.length) return { check: 'schema names', status: 'skip', detail: 'no cached table/column names' };
@@ -68,6 +71,7 @@ function checkSchemaNames(cfg) {
   const broken = files.filter((f) => { try { return !Array.isArray(JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'))); } catch { return true; } });
   const note = `schema-names/ keeps table/column names in plaintext (used to decode aliases, not encrypted): ${files.length} file(s)`;
   if (stale.length || broken.length) return { check: 'schema names', status: 'warn', detail: `${note}; stale/unreadable: ${[...new Set([...stale, ...broken])].join(', ')} (remove or turn Hide all off to prune)` };
+  if (DEPLOYED) return { check: 'schema names', status: 'pass', detail: `${files.length} file(s) with table/column names, readable by administrators only` };
   return { check: 'schema names', status: 'warn', detail: note };
 }
 
@@ -111,15 +115,29 @@ function checkVaultMode() {
   return { check: 'vault protection', status: 'warn', detail: 'OS credential store: any program running as you (an agent with a shell too) can read every secret and the config signing key. Set a passphrase in the Vault tab' };
 }
 
-async function checkBoundary(cfg) {
-  const mode = cfg.policy?.securityMode;
-  const on = boundaryDetected() || mode === 'boundary';
-  if (!on) return { check: 'boundary mode', status: 'skip', detail: 'off: same-user agent shares your Windows token (run: node dashboard.mjs boundary enable)' };
-  if (!BOUNDARY_ACTIVE) return { check: 'boundary mode', status: 'fail', detail: 'policy says boundary but the protected data dir is not active; run: node dashboard.mjs boundary enable' };
+async function checkBoundary() {
+  if (!BOUNDARY_ACTIVE && !boundaryEnabled()) return { check: 'boundary mode', status: 'skip', detail: 'off: same-user agent shares your Windows token (run: node dashboard.mjs boundary enable)' };
   if (!isElevated()) return { check: 'boundary mode', status: 'warn', detail: 'this process is not elevated; management commands must run elevated' };
   const broker = await pingBroker();
   if (!broker) return { check: 'boundary mode', status: 'fail', detail: 'elevated broker is not running; open PeterGuard or start the "PeterGuard Boundary" scheduled task' };
-  return { check: 'boundary mode', status: 'pass', detail: 'elevated broker running; data, vault, guard state and approval popups are outside a medium-integrity agent token' };
+  return { check: 'boundary mode', status: 'pass', detail: 'elevated broker running; the vault key, config in force, held calls and approval popups are out of reach of an agent' };
+}
+
+/** The protected copy: only administrators can change it, it is current, and MCP servers cannot use PeterGuard's rights. */
+function checkBoundaryApp() {
+  if (!DEPLOYED) return [{ check: 'boundary: code', status: 'fail', detail: 'not running from the protected copy' }];
+  const problems = layoutProblems({ state: true });
+  const code = problems.length ? { status: 'fail', detail: problems.join('; ') }
+    : appOutdated() ? { status: 'warn', detail: `${AGENT_ROOT} has other code than the protected copy; to use it, review it in the Approvals tab` }
+      : { status: 'pass', detail: 'runs from a folder only administrators can change' };
+  // The real thing: a program started like an MCP server must not get at the protected state.
+  const r = runAsUser(process.env.ComSpec, ['/d', '/c', 'whoami /groups & type', path.join(STATE_DIR, 'pipe.key')], { level: LEVEL_SERVER, timeout: 15_000 });
+  const level = /S-1-16-(\d+)/.exec(r.stdout || '')?.[1];
+  const leaked = (r.stdout || '').includes(fs.readFileSync(path.join(STATE_DIR, 'pipe.key'), 'utf8').trim());
+  const rights = leaked || Number(level) > LEVEL_SERVER ? { status: 'fail', detail: 'MCP servers can read PeterGuard\'s protected data' }
+    : level ? { status: 'pass', detail: 'MCP servers run without administrator rights and cannot read the protected data' }
+      : { status: 'fail', detail: `the server launcher does not work: ${(r.stderr || r.error?.message || `exit ${r.status}`).trim()}` };
+  return [{ check: 'boundary: code', ...code }, { check: 'boundary: server rights', ...rights }];
 }
 
 /**
@@ -159,7 +177,7 @@ function checkElevatedAgents() {
   const check = 'boundary: agent token';
   let text = '';
   try {
-    const file = path.join(DATA_DIR, 'boundary-broker.log');
+    const file = path.join(STATE_DIR, 'boundary-broker.log');
     const fd = fs.openSync(file, 'r');
     try {
       const size = fs.fstatSync(fd).size;
@@ -290,9 +308,9 @@ function checkProjects(cfg) {
  */
 export async function doctor(cfg, names = []) {
   const targets = names.length ? names : Object.entries(cfg.servers || {}).filter(([, s]) => s.enabled !== false).map(([n]) => n);
-  const boundaryOn = BOUNDARY_ACTIVE || boundaryDetected() || cfg.policy?.securityMode === 'boundary';
-  const boundaryRisks = boundaryOn && !names.length ? [checkUac(readUacPolicy(), isAdminAccount()), checkElevatedAgents()] : [];
-  const checks = [checkVault(cfg), ...(names.length ? [] : [checkPlaintext(cfg), checkIntegrity(), checkVaultMode(), checkSqlTls(cfg), checkSchemaNames(cfg), await checkBoundary(cfg), ...boundaryRisks, ...checkBypass(cfg)]),
+  const boundaryOn = BOUNDARY_ACTIVE || boundaryEnabled();
+  const boundaryRisks = boundaryOn && !names.length ? [...checkBoundaryApp(), checkUac(readUacPolicy(), isAdminAccount()), checkElevatedAgents()] : [];
+  const checks = [checkVault(cfg), ...(names.length ? [] : [checkPlaintext(cfg), checkIntegrity(), checkVaultMode(), checkSqlTls(cfg), checkSchemaNames(cfg), await checkBoundary(), ...boundaryRisks, ...checkBypass(cfg)]),
     ...(await Promise.all(targets.map((n) => probeServer(cfg, n)))), ...(names.length ? [] : checkProjects(cfg))];
   return { ok: !checks.some((c) => c.status === 'fail'), checks };
 }

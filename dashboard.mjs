@@ -6,7 +6,8 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs, parseEnv } from 'node:util';
-import { loadConfig, serverSpec, redactEnv, spawnCommand, readHidden, SECRET_RE, UNSAFE_KEYS, DIR_MODE, FILE_MODE, LOG_DIR, logFile, ROOT, DATA_DIR, CONFIG_PATH } from './lib.mjs';
+import { loadConfig, serverSpec, redactEnv, spawnCommand, readHidden, SECRET_RE, UNSAFE_KEYS, DIR_MODE, FILE_MODE, ROOT, DATA_DIR, STATE_DIR, CONFIG_PATH } from './lib.mjs';
+import { LOG_DIR, LOG_KEY_ID, logDay, logFile, openLine } from './logs.mjs';
 import { acceptConfig, adoptUnsigned, configChanges, revertConfig, saveConfig, trustedConfig, verifyConfig, CONFIG_KEY_ID, TAMPERED_MESSAGE } from './integrity.mjs';
 import { AGENTS, agentById, isProxied } from './agents.mjs';
 import { detectProjectHosts, installProject, projectKey, projectStatus, uninstallProject, PROJECT_HOST_IDS } from './projects.mjs';
@@ -21,21 +22,25 @@ import { approveTool, decideApproval, listApprovals, listQuarantine, listSession
 import { pruneLogs, statsCsv, usageStats } from './stats.mjs';
 import { guardInstalled, guardTargets, installGuard, uninstallGuard } from './dbguard.mjs';
 import { accessOf, buildDbServer, dbCatalog, dbTypeOf, profileWithAccess, withAccess } from './databases.mjs';
-import { BOUNDARY_ACTIVE, BOUNDARY_APPLICABLE, boundaryDetected, boundaryHome, isElevated, relaunchElevated } from './boundary-meta.mjs';
-import { boundaryStatus, disableBoundary, enableBoundary, openDashboardElevated, openDashboardMedium } from './boundary.mjs';
+import { AGENT_ROOT, BOUNDARY_ACTIVE, BOUNDARY_APPLICABLE, DEPLOYED, boundaryEnabled, currentApp, isElevated, relaunchElevated } from './boundary-meta.mjs';
+import { PASSPHRASE_NEEDED, applyUpdate, boundaryStatus, brokerOptions, disableBoundary, enableBoundary, ensureBroker, hasPassphrase, openDashboardMedium, openProtectedBrowser, openUrlMedium, pruneApps, removeProtected, runInApp, serverPath, spawnApp } from './boundary.mjs';
+import { appOutdated, review } from './boundary-review.mjs';
+import { writeUserFile } from './user-files.mjs';
 
 // The API needs this token: the loopback port is reachable by every local program and user, not only the browser.
-const TOKEN_FILE = path.join(DATA_DIR, 'dashboard.token');
+const TOKEN_FILE = path.join(STATE_DIR, 'dashboard.token');
 let accessCode = null; // set when the dashboard is served
 const httpError = (status, message) => Object.assign(new Error(message), { status });
 const runningActions = new Set(); // one concurrent run per action
 let picking = false; // one native folder dialog at a time
+let reviewed = null; // Boundary Mode: the update shown to the owner
+let updating = { running: false, step: null, error: null };
 // Fingerprint of this process's code: `open` replaces a running dashboard whose code differs (e.g. after an update).
 const BUILD = crypto.createHash('sha256')
-  .update(fs.readdirSync(ROOT).filter((f) => f.endsWith('.mjs')).sort().map((f) => f + fs.readFileSync(path.join(ROOT, f), 'utf8')).join('\0'))
+  .update(fs.readdirSync(ROOT).filter((f) => f.endsWith('.mjs')).sort().map((f) => f + fs.readFileSync(path.join(ROOT, f), 'utf8')).join('\0') + (DEPLOYED ? ROOT : ''))
   .digest('hex').slice(0, 16);
 
-const PROXY = path.join(ROOT, 'proxy.mjs').replaceAll('\\', '/');
+const PROXY = path.join(AGENT_ROOT, 'proxy.mjs').replaceAll('\\', '/');
 
 /**
  * Secret values never land in config.json: a new value for a secret-named key goes to the vault as
@@ -98,6 +103,13 @@ function agentStatus(c) {
   });
 }
 
+let outdated = { at: 0, value: false };
+/** Asked on every page load, so the comparison is kept for a while. */
+function codeOutdated() {
+  if (Date.now() - outdated.at > 30_000) outdated = { at: Date.now(), value: appOutdated() };
+  return outdated.value;
+}
+
 function publicConfig(c) {
   const servers = {};
   // codexExtra holds raw Codex TOML values; an inline `env = { KEY = "…" }` table carries secrets.
@@ -121,7 +133,7 @@ function publicConfig(c) {
   for (const [n, s] of Object.entries(c.servers)) { const x = accessOf(s); if (x) access[n] = x; }
   const sqlSrv = c.servers[c.sql.server];
   const profileAccess = sqlSrv && dbTypeOf(sqlSrv)?.access?.apply ? Object.fromEntries(Object.entries(c.sql.profiles).map(([n, p]) => [n, accessOf(sqlSrv, { ...sqlSrv.env, ...p })])) : {};
-  const boundary = { active: BOUNDARY_ACTIVE || c.policy?.securityMode === 'boundary', detected: boundaryDetected(), supported: BOUNDARY_APPLICABLE, elevated: isElevated(), platform: process.platform, dataDir: boundaryHome };
+  const boundary = { active: BOUNDARY_ACTIVE, supported: BOUNDARY_APPLICABLE, elevated: isElevated(), platform: process.platform, passphrase: hasPassphrase(STATE_DIR), outdated: DEPLOYED && codeOutdated() };
   return { ...c, sig: undefined, servers, sql: { ...c.sql, profiles, access: profileAccess }, access, integrity, agents, installed, projects, projectHosts: PROJECT_HOST_IDS, dataDir: DATA_DIR, boundary, vault: { ...c.vault, ...vault } };
 }
 
@@ -243,9 +255,8 @@ export function uninstall(id) {
 /** Copy skills/mcp-manager/SKILL.md into an agent's global skills folder. */
 export function installSkill(id) {
   const dir = path.join(agentById(id).skillsDir, 'mcp-manager');
-  fs.mkdirSync(dir, { recursive: true });
   const src = fs.readFileSync(path.join(ROOT, 'skills', 'mcp-manager', 'SKILL.md'), 'utf8');
-  fs.writeFileSync(path.join(dir, 'SKILL.md'), src.replaceAll('{{MCP_MANAGER_ROOT}}', ROOT.replaceAll('\\', '/')));
+  writeUserFile(path.join(dir, 'SKILL.md'), src.replaceAll('{{MCP_MANAGER_ROOT}}', AGENT_ROOT.replaceAll('\\', '/')));
   return dir;
 }
 
@@ -253,7 +264,8 @@ const LOG_READ_MAX = 16 * 1024 * 1024; // newest bytes read per request; the UI 
 function readLogs({ date, server, limit = 300, q }) {
   // date names a file inside LOG_DIR; anything else could walk out of it.
   if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw httpError(400, 'date must be YYYY-MM-DD');
-  const f = date ? path.join(LOG_DIR, `${date}.jsonl`) : logFile();
+  const day = date || logDay();
+  const f = logFile(day);
   if (!fs.existsSync(f)) return [];
   const size = fs.statSync(f).size;
   const start = Math.max(0, size - LOG_READ_MAX);
@@ -266,9 +278,10 @@ function readLogs({ date, server, limit = 300, q }) {
   limit = Math.min(Math.max(Number(limit) || 300, 1), 5000);
   const out = [];
   for (let i = lines.length - 1; i >= 0 && out.length < limit; i--) {
-    if (server && !lines[i].includes(`"server":"${server}"`)) continue;
-    if (q && !lines[i].toLowerCase().includes(q.toLowerCase())) continue;
-    try { out.push(JSON.parse(lines[i])); } catch {}
+    const line = openLine(lines[i], day);
+    if (!line || (server && !line.includes(`"server":"${server}"`))) continue;
+    if (q && !line.toLowerCase().includes(q.toLowerCase())) continue;
+    try { out.push(JSON.parse(line)); } catch {}
   }
   return out;
 }
@@ -389,23 +402,42 @@ async function route(req, res) {
   // dashboard (which it stops), so the HTTP reply is sent before the window/page is replaced.
   if (m === 'POST' && a === 'boundary' && (b === 'enable' || b === 'disable')) {
     if (!BOUNDARY_APPLICABLE) throw httpError(400, 'Boundary Mode is only available on Windows with the normal data folder (not MCP_MANAGER_HOME)');
-    const active = BOUNDARY_ACTIVE || boundaryDetected() || c.policy?.securityMode === 'boundary';
-    if (b === 'enable' && active) throw httpError(409, 'Boundary Mode is already enabled');
-    if (b === 'disable' && !active) throw httpError(409, 'Boundary Mode is not enabled');
-    if (vaultStatus().locked) throw httpError(409, 'Unlock the vault before changing Boundary Mode');
-    if (verifyConfig().state === 'tampered') throw httpError(409, 'Resolve the config tamper alert before changing Boundary Mode');
+    if (b === 'enable' && BOUNDARY_ACTIVE) throw httpError(409, 'Boundary Mode is already enabled');
+    if (b === 'disable' && !BOUNDARY_ACTIVE) throw httpError(409, 'Boundary Mode is not enabled');
+    if (updating.running) throw httpError(409, 'an update is being installed');
+    if (!hasPassphrase(STATE_DIR)) throw httpError(409, PASSPHRASE_NEEDED);
     const args = ['boundary', b, '--open'];
     res.on('finish', () => setTimeout(() => {
       try {
-        if (isElevated()) {
-          const child = spawn(process.execPath, [path.join(ROOT, 'dashboard.mjs'), ...args], { detached: true, stdio: 'ignore', windowsHide: true });
-          child.unref();
-        } else relaunchElevated({ wait: false, args });
+        if (DEPLOYED) spawnApp(args, ROOT);
+        else if (currentApp()) runInApp(args, { wait: false }).catch((e) => console.error(e.message));
+        else relaunchElevated({ file: process.execPath, args: [path.join(ROOT, 'dashboard.mjs'), ...args], wait: false });
       } catch {}
     }, 150));
     return json(res, 202, { started: true, message: b === 'enable'
-      ? 'Approve the Windows administrator prompt (UAC). PeterGuard will move data to the protected folder and reopen the dashboard automatically. If you cancel the prompt, reload this page.'
-      : 'PeterGuard will move data back and reopen the dashboard automatically. If you cancel the prompt, reload this page.' });
+      ? 'Approve the Windows administrator prompt (UAC). The first time, PeterGuard installs its protected copy (about a minute). A new window opens when it is ready; then close this one.'
+      : 'This window closes and PeterGuard opens again in your browser.' });
+  }
+  if (a === 'boundary' && b === 'update') {
+    if (!DEPLOYED) throw httpError(400, 'Boundary Mode is off: PeterGuard runs the code of this folder directly');
+    if (m === 'GET' && n === 'state') return json(res, 200, updating);
+    if (updating.running) throw httpError(409, 'an update is being installed');
+    if (m === 'GET') {
+      reviewed = review({ serverPath: serverPath() });
+      return json(res, 200, reviewed.shown);
+    }
+    if (m === 'POST') {
+      // Installs the content captured for the page the owner read, whatever the folder holds by now.
+      const { digest } = await body(req);
+      if (!reviewed || digest !== reviewed.shown.digest) throw httpError(409, 'this is not the version shown last; review it again');
+      const approved = reviewed;
+      reviewed = null;
+      updating = { running: true, step: 'Starting…', error: null };
+      applyUpdate(approved, { onStep: (step) => { updating.step = step; }, reopen: () => openProtectedBrowser(`http://127.0.0.1:${c.dashboardPort}/#t=${accessCode}`) })
+        .catch((e) => { updating = { running: false, step: null, error: e.message }; });
+      return json(res, 202, updating);
+    }
+    return json(res, 405, {});
   }
   if (m === 'GET' && a === 'logs') {
     // The log stores results as the AI got them (aliased column/table names); the owner sees real names.
@@ -474,7 +506,7 @@ async function route(req, res) {
   if (m === 'PUT' && a === 'policy') {
     const pol = await body(req);
     try { validatePolicy(pol); } catch (e) { throw httpError(400, e.message); }
-    const boundary = BOUNDARY_ACTIVE || boundaryDetected() || c.policy?.securityMode === 'boundary';
+    const boundary = BOUNDARY_ACTIVE;
     if (boundary && pol.yolo === true) throw httpError(400, 'YOLO cannot be enabled in Boundary Mode (approval popups must stay in the elevated trusted side)');
     c.policy = { writes: pol.writes, rules: pol.rules.map(({ server, tool, action }) => ({ server, tool, action })), quarantine: false, validate: pol.validate, yolo: boundary ? false : (typeof pol.yolo === 'boolean' ? pol.yolo : c.policy?.yolo === true), securityMode: boundary ? 'boundary' : 'local' };
     saveConfig(c);
@@ -776,6 +808,8 @@ async function startSignIn(c, name) {
   if (result === 'AUTHORIZED') { markSignedIn(name); return { signedIn: true }; }
   if (!authUrl) throw httpError(502, 'the authorization server gave no sign-in page');
   signIns.set(provider.state(), { name, provider, url: s.url, until: Date.now() + 10 * 60_000 });
+  // The protected dashboard window reaches nothing but the dashboard: sign in with the user's browser.
+  if (DEPLOYED) { openUrlMedium(authUrl); return { opened: true }; }
   return { url: authUrl };
 }
 
@@ -879,11 +913,11 @@ const HELP = `mcp-manager <command>
   decode [file]         put real table/column names back into text the AI wrote with aliases (file or stdin)
   doctor [server...]    check the vault, start each enabled server (MCP handshake, tools/list, SQL probes), project configs;
                         without names also: config signature, vault protection, plaintext secrets, Boundary Mode, agents bypassing the proxy
-  boundary status       show Boundary Mode state (data dir, broker pipe, policy.securityMode)
-  boundary enable       move data to the protected dir, lock its ACLs, register the logon task and start the elevated broker
-                        (run from an elevated terminal; UAC prompt otherwise)
-  boundary disable      stop the broker/task, move data back to ~/.mcp-manager and restore its ACLs (elevated)
-  boundary broker       run the elevated broker in the foreground (normally started by the scheduled task)
+  boundary status       show Boundary Mode state (data folder, protected copy, broker pipe)
+  boundary enable       turn it on (UAC); the first time installs a protected copy of the code. Needs a vault passphrase
+  boundary update       open the protected window, where new code of this folder is shown and approved before it is installed
+  boundary disable      turn it off (UAC); your data stays where it is
+  boundary remove       also delete the protected copy; the next enable installs the code of this folder again
   actions               list configured actions (config.json "actions")
   action <name> [--cwd <dir>] [-- args...]
                         run a configured action with its server's env (in <dir> instead of its configured cwd); exit code passes through
@@ -963,7 +997,7 @@ async function secretCli(cmd, args) {
     const c = loadConfig();
     const used = secretUsers(c);
     const ids = Object.keys(readSecrets()).sort();
-    for (const id of ids) console.log(`${id}  ${used.has(id) ? '← ' + used.get(id).join(', ') : id === MASK_KEY_ID ? '← data masking (internal)' : id === CONFIG_KEY_ID || id === CONFIG_HEAD_ID ? '← config signature (internal)' : '(unused)'}`);
+    for (const id of ids) console.log(`${id}  ${used.has(id) ? '← ' + used.get(id).join(', ') : id === MASK_KEY_ID ? '← data masking (internal)' : id === CONFIG_KEY_ID || id === CONFIG_HEAD_ID ? '← config signature (internal)' : id === LOG_KEY_ID ? '← encrypted call logs (internal)' : '(unused)'}`);
     for (const [id, users] of used) if (!ids.includes(id)) console.log(`${id}  MISSING ← ${users.join(', ')}`);
     for (const [, k, scope] of plainSecrets(c)) console.log(`${scope}/${k}  PLAINTEXT in config.json (run: secrets migrate)`);
     if (!ids.length && !used.size) console.log(`vault empty (${SECRETS_PATH})`);
@@ -980,6 +1014,7 @@ async function secretCli(cmd, args) {
     const users = secretUsers(loadConfig()).get(arg);
     if (users) throw new Error(`${arg} is still used by ${users.join(', ')}`);
     if (arg === MASK_KEY_ID) throw new Error(`${arg} keys the masking tokens; deleting it changes every token`);
+    if (arg === LOG_KEY_ID) throw new Error(`${arg} opens the encrypted call logs; without it they are unreadable`);
     if (arg === CONFIG_KEY_ID || arg === CONFIG_HEAD_ID) throw new Error(`${arg} signs config.json; without it every proxy treats the config as changed from outside`);
     console.log(deleteSecret(arg) ? `deleted ${arg}` : `${arg} not in the vault`);
     return 0;
@@ -1050,45 +1085,69 @@ async function cliUnlock() {
   if (!process.stdin.isTTY || !vaultStatus().locked) return;
   unlockVault(await readHidden('Vault passphrase: '));
 }
-// Boundary Mode: management commands and the dashboard need the elevated token; the agent runs medium.
-// The thin proxy needs no elevation (it only talks to the broker pipe).
-if (self && cmd !== 'boundary' && !['help', '--help', '-h'].includes(cmd) && boundaryDetected() && !isElevated()) {
-  const code = relaunchElevated({ wait: !['open', 'serve'].includes(cmd) });
-  process.exit(code ?? 0);
-}
+// Boundary Mode: the dashboard and every command that touches data run elevated, from the protected copy only.
+const handOver = async (args) => {
+  try { process.exit(await runInApp(args)); } catch (e) { console.error(e.message); process.exit(1); }
+};
+const inside = DEPLOYED && isElevated();
+if (self && cmd !== 'boundary' && !['help', '--help', '-h'].includes(cmd) && (DEPLOYED || boundaryEnabled()) && !inside) await handOver([cmd, ...ids]);
 if (self && cmd === 'boundary') {
   const sub = ids[0] || 'status';
   if (sub === 'status') {
     const st = await boundaryStatus();
     console.log(`Boundary Mode: ${st.enabled ? 'enabled' : 'off'}${st.supported ? '' : ' (Windows only, needs a normal data dir)'}`);
     console.log(`  elevated process: ${st.elevated ? 'yes' : 'no'}${st.enabled ? '  broker: ' + (st.broker ? 'running' : 'NOT running') : ''}`);
-    if (st.enabled) console.log(`  data: ${st.home}\n  pipe: ${st.pipe}\n  policy.securityMode: ${st.securityMode}`);
-    else console.log(`  data: ${st.dataDir}\n  enable: run an elevated terminal: node dashboard.mjs boundary enable`);
+    console.log(`  data: ${st.dataDir}`);
+    if (st.enabled) console.log(`  protected copy: ${st.app}\n  pipe: ${st.pipe}`);
+    else if (st.supported) console.log(`  enable: node dashboard.mjs boundary enable${st.app ? `  (protected copy installed: ${st.app})` : ''}`);
     process.exit(0);
   }
-  if (sub === 'broker') {
-    if (!isElevated()) { console.error('Boundary Mode: broker must run elevated (start the "PeterGuard Boundary" scheduled task)'); process.exit(1); }
+  const fail = (e) => { console.error(e.message); process.exit(1); };
+  if (sub === 'selfcheck') {
+    // Every module loaded, or this process would not be here; the broker's is loaded on demand.
+    await import('./boundary-broker.mjs').catch(fail);
+    console.log('selfcheck ok');
+    process.exit(0);
+  }
+  if (sub === 'broker' || sub === 'start') {
+    if (!inside) fail(new Error('Boundary Mode: the broker runs only from the protected folder, elevated (open PeterGuard, or start the "PeterGuard Boundary" scheduled task)'));
     try {
+      if (!boundaryEnabled()) throw new Error('Boundary Mode is off');
+      if (sub === 'start') process.exit(await ensureBroker() ? 0 : 1);
       const { startBroker } = await import('./boundary-broker.mjs');
-      await startBroker();
-    } catch (e) { console.error(e.message); process.exit(1); }
+      await startBroker(brokerOptions());
+    } catch (e) { fail(e); }
+  } else if (sub === 'update') {
+    if (!boundaryEnabled()) fail(new Error('Boundary Mode is off: PeterGuard runs the code of this folder directly. To install a fresh protected copy at the next enable: node dashboard.mjs boundary remove'));
+    console.log('Review the new code in the PeterGuard window: Approvals tab, "Review new code". Nothing is installed before you approve it there.');
+    await handOver(['open']);
   } else if (sub === 'enable') {
-    if (!isElevated()) process.exit(relaunchElevated({ wait: true, args: ['boundary', ...ids] }) ?? 1);
+    if (!DEPLOYED && currentApp()) await handOver(['boundary', ...ids]);
+    if (!isElevated()) process.exit(relaunchElevated({ file: process.execPath, args: [path.join(ROOT, 'dashboard.mjs'), 'boundary', ...ids] }));
     try {
-      const r = await enableBoundary();
-      console.log(`Boundary Mode enabled.\n  data: ${r.home}\n  broker: ${r.broker ? 'running' : 'NOT running yet (check the scheduled task)'}\nRestart running agent sessions so their MCP proxies reconnect through the broker.`);
-      if (ids.includes('--open')) openDashboardElevated();
+      const r = await enableBoundary({ onStep: (t) => console.log(t) });
+      console.log(`Boundary Mode enabled; your data stays in ${DATA_DIR}.\n  broker: ${r.broker ? 'running' : 'NOT running yet (check the scheduled task)'}\nOpen PeterGuard, enter the vault passphrase and restart running agent sessions.`);
+      if (ids.includes('--open')) spawnApp(['open']);
       process.exit(r.broker ? 0 : 1);
-    } catch (e) { console.error(e.message); process.exit(1); }
-  } else if (sub === 'disable') {
-    if (!isElevated()) process.exit(relaunchElevated({ wait: true, args: ['boundary', ...ids] }) ?? 1);
+    } catch (e) {
+      if (ids.includes('--open') && !boundaryEnabled()) openDashboardMedium(); // it may have been stopped already
+      fail(e);
+    }
+  } else if (sub === 'disable' || sub === 'remove') {
+    if (!inside && currentApp()) await handOver(['boundary', ...ids]);
+    if (!inside) fail(new Error('Boundary Mode is not installed'));
     try {
-      const r = await disableBoundary();
-      console.log(`Boundary Mode disabled. Data is back in ${r.home}; restart agents.`);
+      if (sub === 'disable' || boundaryEnabled()) await disableBoundary();
+      if (sub === 'remove') removeProtected();
+      console.log(`Boundary Mode is off${sub === 'remove' ? ' and its protected folder is being deleted' : ''}. Your data is in ${DATA_DIR}; restart agents.`);
       if (ids.includes('--open')) openDashboardMedium();
       process.exit(0);
-    } catch (e) { console.error(e.message); process.exit(1); }
-  } else { console.error('usage: node dashboard.mjs boundary enable|disable|status|broker'); process.exit(2); }
+    } catch (e) {
+      if (ids.includes('--open') && boundaryEnabled()) spawnApp(['open'], ROOT); // it may have been stopped already
+      else if (ids.includes('--open')) openDashboardMedium();
+      fail(e);
+    }
+  } else { console.error('usage: node dashboard.mjs boundary enable|update|disable|remove|status'); process.exit(2); }
 } else if (self && ['run', 'import-env', 'secrets', 'doctor', 'actions', 'action', 'decode', 'enforce'].includes(cmd)) {
   const needsKey = !(cmd === 'secrets' && ['protect', 'passphrase', 'lock', 'audit'].includes(ids[0])) && cmd !== 'actions';
   (needsKey ? cliUnlock() : Promise.resolve())
@@ -1138,10 +1197,10 @@ if (self && cmd === 'boundary') {
   const openBrowser = (token) => {
     if (cmd !== 'open') return;
     const url = linkFor(token);
-    // Boundary Mode runs the dashboard elevated. Launch the browser through the desktop shell
-    // (explorer.exe) so it stays medium-integrity and never inherits the elevated token.
+    if (DEPLOYED) { try { openProtectedBrowser(url); } catch (e) { console.error(e.message); } return; }
+    // An elevated terminal: through the desktop shell, so the browser does not inherit the elevated token.
     const [c, a] = process.platform === 'win32'
-      ? (BOUNDARY_ACTIVE || isElevated() ? ['explorer.exe', [url]] : ['cmd', ['/c', 'start', '', url]])
+      ? (isElevated() ? ['explorer.exe', [url]] : ['cmd', ['/c', 'start', '', url]])
       : [process.platform === 'darwin' ? 'open' : 'xdg-open', [url]];
     spawn(c, a, { detached: true, stdio: 'ignore', windowsHide: true }).unref();
   };
@@ -1178,11 +1237,15 @@ if (self && cmd === 'boundary') {
     process.on('exit', () => { try { lockVault({ ownOnly: true }); } catch {} });
     for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) process.on(sig, () => process.exit(0));
     accessCode = crypto.randomBytes(32).toString('base64url');
-    fs.mkdirSync(DATA_DIR, { recursive: true, mode: DIR_MODE });
+    fs.mkdirSync(STATE_DIR, { recursive: true, mode: DIR_MODE });
     fs.writeFileSync(TOKEN_FILE, accessCode, { mode: FILE_MODE });
     fs.chmodSync(TOKEN_FILE, FILE_MODE);
     console.log(`PeterGuard: ${linkFor(accessCode)}`);
     openBrowser(accessCode);
+    if (DEPLOYED) {
+      ensureBroker().catch((e) => console.error(`broker: ${e.message}`));
+      try { pruneApps(); } catch {}
+    }
     // Sign a config written before signing existed (needs the vault; a locked one is handled on unlock).
     try { adoptUnsigned(); } catch (e) { console.error(`config signing skipped: ${e.message}`); }
     // Retention: old call logs, and guard records (they hold call arguments) of used, expired or ended approvals.

@@ -9,8 +9,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { AGENT_ROOT } from './boundary-meta.mjs';
+import { removeUserFile, writeUserFile } from './user-files.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
+const HOOK = path.join(AGENT_ROOT, 'dbguard.mjs'); // what agents run
 const MARK = 'dbguard.mjs';
 const OMP_EXT = 'mcp-manager-dbguard.ts';
 
@@ -86,20 +89,14 @@ export function checkToolUse({ tool = '', input = {}, cwd = process.cwd() } = {}
 }
 
 // ---------- install per agent ----------
-const hookCommand = () => `node "${SELF.replaceAll('\\', '/')}"`;
+const hookCommand = () => `node "${HOOK.replaceAll('\\', '/')}"`;
 const isOurs = (h) => typeof h?.command === 'string' && h.command.includes(MARK);
 
 function readJson(file) {
   const t = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim() : '';
   return t ? JSON.parse(t) : {};
 }
-function writeJson(file, j) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  if (fs.existsSync(file)) fs.copyFileSync(file, `${file}.bak-${Date.now()}`);
-  const tmp = `${file}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(j, null, 2));
-  fs.renameSync(tmp, file);
-}
+const writeJson = (file, j) => writeUserFile(file, JSON.stringify(j, null, 2), { backup: true });
 
 /** Claude Code settings.json and Codex hooks.json share the PreToolUse command-hook format. */
 function hookFileTarget(file) {
@@ -127,7 +124,7 @@ function hookFileTarget(file) {
 
 function ompTarget(file) {
   const src = () => `// @mcp-manager-dbguard: written by PeterGuard (dashboard.mjs guard omp); remove with "unguard omp".
-import { checkToolUse } from ${JSON.stringify(pathToFileURL(SELF).href)};
+import { checkToolUse } from ${JSON.stringify(pathToFileURL(HOOK).href)};
 
 export default function (pi) {
   pi.on("tool_call", async (event, ctx) => {
@@ -138,8 +135,8 @@ export default function (pi) {
 `;
   return {
     installed: () => fs.existsSync(file),
-    install() { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, src()); return file; },
-    uninstall() { fs.rmSync(file, { force: true }); return file; },
+    install() { writeUserFile(file, src()); return file; },
+    uninstall() { removeUserFile(file); return file; },
   };
 }
 

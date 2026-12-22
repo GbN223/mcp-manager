@@ -1,7 +1,7 @@
 // Usage and health figures from the proxy call logs (LOG_DIR/<date>.jsonl), and log retention.
 import fs from 'node:fs';
 import path from 'node:path';
-import { LOG_DIR } from './lib.mjs';
+import { LOG_DIR, openLine } from './logs.mjs';
 
 export const MAX_STAT_DAYS = 31;
 const pct = (sorted, p) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1)] : null);
@@ -27,7 +27,9 @@ export function usageStats(days = 7) {
   for (const d of dates) {
     const f = path.join(LOG_DIR, `${d}.jsonl`);
     if (!fs.existsSync(f)) continue;
-    for (const line of fs.readFileSync(f, 'utf8').split('\n')) {
+    for (const stored of fs.readFileSync(f, 'utf8').split('\n')) {
+      const line = openLine(stored, d);
+      if (!line) continue;
       const isCall = line.includes('"dir":"call"');
       if (!isCall && !line.includes('"event":"child-exit"') && !line.includes('"event":"start-failed"')) continue;
       let r;

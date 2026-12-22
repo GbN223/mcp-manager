@@ -3,14 +3,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { BOUNDARY_ACTIVE, resolveDataDir } from './boundary-meta.mjs';
+import { BOUNDARY_ACTIVE, DEPLOYED, resolveDataDir, resolveStateDir } from './boundary-meta.mjs';
+import { spawnRestricted } from './boundary-run.mjs';
+import { mirrorSoon } from './mirror.mjs';
 
 export const ROOT = path.dirname(fileURLToPath(import.meta.url));
 // User data lives outside the code folder so git pull / plugin updates never touch it.
-// In Windows Boundary Mode (see boundary-meta.mjs) it lives in the elevated-only ProgramData folder.
-export { BOUNDARY_ACTIVE };
 export const DATA_DIR = resolveDataDir();
-export const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
+// Files PeterGuard relies on; the same folder except in Windows Boundary Mode (see boundary-meta.mjs).
+export const STATE_DIR = resolveStateDir();
+export const CONFIG_PATH = path.join(STATE_DIR, 'config.json');
 export const LOG_DIR = path.join(DATA_DIR, 'logs');
 // Env names whose values are secrets: kept in the vault, shown as *** (not KEYS lists or CONNECT_TIMEOUT).
 // URLs/URIs/DSNs can embed credentials; cookies/sessions/certs are credentials too. TLS toggle flags such
@@ -57,6 +59,9 @@ export function normalizeConfig(c = {}) {
   if (p.writes === 'allow' && p.quarantine === true && Array.isArray(p.rules) && p.rules.length === 0 && p.yolo !== true) {
     out.policy = { ...out.policy, writes: 'ask', quarantine: false };
   }
+  // Boundary Mode is a fact about this process, not a setting: a stored value never turns it on or off.
+  if (BOUNDARY_ACTIVE) Object.assign(out.policy, { securityMode: 'boundary', yolo: false });
+  else if (out.policy.securityMode === 'boundary') out.policy.securityMode = 'local';
   return out;
 }
 
@@ -68,11 +73,12 @@ export function loadConfig() {
 
 /** Atomic owner-only write; PeterGuard's own saves go through integrity.mjs `saveConfig`, which signs. */
 export function writeConfigFile(c, file = CONFIG_PATH) {
-  fs.mkdirSync(DATA_DIR, { recursive: true, mode: DIR_MODE });
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: DIR_MODE });
   const tmp = file + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(c, null, 2), { mode: FILE_MODE });
   fs.chmodSync(tmp, FILE_MODE); // mode is ignored when tmp already existed
   fs.renameSync(tmp, file);
+  mirrorSoon();
 }
 
 // Built-in servers live in this folder; config paths say {{MCP_MANAGER_ROOT}} so a moved checkout keeps working.
@@ -90,35 +96,23 @@ export function serverSpec(c, name, active = c.sql.active) {
   return { ...s, command: expandRoot(s.command), args: (s.args || []).map(expandRoot), cwd: expandRoot(s.cwd), env };
 }
 
-// ---------- logging ----------
-export function logFile(d = new Date()) {
-  return path.join(LOG_DIR, `${d.toISOString().slice(0, 10)}.jsonl`);
-}
-const LOG_FIELDS = ['args', 'result', 'error', 'raw', 'tool', 'line'];
-export function writeLog(rec, maxChars) {
-  fs.mkdirSync(LOG_DIR, { recursive: true, mode: DIR_MODE });
-  let line = JSON.stringify(rec);
-  if (line.length > maxChars) {
-    // Every field a server or client controls is cut, so one record stays near maxChars.
-    const each = Math.floor(maxChars / (LOG_FIELDS.length + 1));
-    for (const k of LOG_FIELDS) if (rec[k] !== undefined) rec[k] = String(typeof rec[k] === 'string' ? rec[k] : JSON.stringify(rec[k])).slice(0, each) + ' …[truncated]';
-    line = JSON.stringify(rec);
-  }
-  fs.appendFileSync(logFile(), line + '\n', { mode: FILE_MODE });
-}
-
 export function redactEnv(env = {}) {
   const o = {};
   for (const [k, v] of Object.entries(env)) o[k] = SECRET_RE.test(k) && v ? '***' : v;
   return o;
 }
 
-/** Spawn a server or a user command; Windows needs a shell for .cmd/.bat shims such as npx. */
+/**
+ * Spawn a server or a user command; Windows needs a shell for .cmd/.bat shims such as npx. In Boundary Mode
+ * (this process is elevated) it runs without administrator rights, unless it is PeterGuard's own server.
+ */
 export function spawnCommand(command, args = [], opts = {}) {
+  const q = (a) => (/[\s"&|<>^]/.test(a) ? `"${String(a).replaceAll('"', '\\"')}"` : a);
+  const shellLine = () => [command, ...args].map(q).join(' ');
+  if (DEPLOYED) return spawnRestricted(command, args, shellLine(), opts);
   const needsShell = process.platform === 'win32' && !/\.(exe|com)$/i.test(command) && !/(^|[\\/])node$/i.test(command);
   if (!needsShell) return spawn(command, args, opts);
-  const q = (a) => (/[\s"&|<>^]/.test(a) ? `"${String(a).replaceAll('"', '\\"')}"` : a);
-  return spawn([command, ...args].map(q).join(' '), [], { ...opts, shell: true });
+  return spawn(shellLine(), [], { ...opts, shell: true });
 }
 
 /** Read one line from the terminal without echoing it; piped stdin is read as-is. */

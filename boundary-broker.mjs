@@ -1,24 +1,34 @@
 // Boundary Mode broker: runs elevated (High integrity), accepts agent-facing thin proxies over a named
-// pipe, and spawns one elevated proxy worker per session. Data/guard/approval files and popup windows
+// pipe, and spawns one elevated proxy worker per session. Config, vault, held calls and popup windows
 // belong to this elevated token, so a medium-integrity process of the same Windows user cannot read,
-// modify, self-approve or automate them.
+// modify, self-approve or automate them. A session needs the key from the user's pointer file: the pipe has to be
+// open to everyone, because its default access list shuts out unelevated clients.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
-import { boundaryHome, PIPE_NAME, ROOT } from './boundary-meta.mjs';
+import { PIPE_NAME, ROOT, resolveStateDir } from './boundary-meta.mjs';
 
 const MAX_SESSIONS = 64;
 const UNSAFE = new Set(['__proto__', 'constructor', 'prototype']);
 const validServer = (s) => typeof s === 'string' && s.length > 0 && s.length <= 120 && !UNSAFE.has(s) && !/[\\/\0\r\n]/.test(s) && s !== '.' && s !== '..';
 
-export function startBroker({ home = process.env.MCP_MANAGER_HOME || boundaryHome, pipe = PIPE_NAME } = {}) {
-  const dataHome = path.resolve(home);
-  const logFile = path.join(dataHome, 'boundary-broker.log');
+const OPEN_EVERY_MS = 3000; // any program of the user may ask for the dashboard window
+const sha = (s) => crypto.createHash('sha256').update(String(s)).digest();
+
+/** `openDashboard` answers `open` requests. `home` (tests): data dir of the workers and of the broker's own files. */
+export function startBroker({ home, pipe = PIPE_NAME, key, openDashboard } = {}) {
+  const stateDir = path.resolve(home ?? resolveStateDir());
+  if (!key) throw new Error('Boundary Mode: the broker has no pipe key (run: node dashboard.mjs boundary update)');
+  const keyHash = sha(key);
+  const allowed = (msg) => typeof msg?.key === 'string' && crypto.timingSafeEqual(sha(msg.key), keyHash);
+  let lastOpen = 0;
+  const logFile = path.join(stateDir, 'boundary-broker.log');
   const log = (event, extra = {}) => {
     try {
-      fs.mkdirSync(dataHome, { recursive: true, mode: 0o700 });
+      fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
       fs.appendFileSync(logFile, JSON.stringify({ ts: new Date().toISOString(), event, ...extra }) + '\n', { mode: 0o600 });
     } catch {}
   };
@@ -50,9 +60,8 @@ export function startBroker({ home = process.env.MCP_MANAGER_HOME || boundaryHom
     const openWorker = (serverName, clientElevated) => {
       opened = true;
       if (active >= MAX_SESSIONS) return fail('Boundary Mode: too many active proxy sessions');
-      const env = { ...process.env, MCP_MANAGER_HOME: dataHome, MCPM_BOUNDARY: '1', MCP_MANAGER_BOUNDARY_WORKER: '1' };
+      const env = { ...process.env, ...(home ? { MCP_MANAGER_HOME: stateDir } : {}), MCPM_BOUNDARY: '1' };
       delete env.MCP_MANAGER_NO_NATIVE_APPROVAL; // boundary popups are native windows from the elevated worker
-      delete env.MCPM_BOUNDARY_ELEVATED;
       let child;
       try {
         child = spawn(process.execPath, [proxyPath, serverName], { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
@@ -86,11 +95,17 @@ export function startBroker({ home = process.env.MCP_MANAGER_HOME || boundaryHom
         if (!opened) {
           let msg;
           try { msg = JSON.parse(line); } catch { return fail('Boundary Mode: bad handshake'); }
+          if (msg?.op === 'open' && allowed(msg) && openDashboard) {
+            if (Date.now() - lastOpen > OPEN_EVERY_MS) { lastOpen = Date.now(); openDashboard(); }
+            try { socket.end(JSON.stringify({ ok: true }) + '\n'); } catch {}
+            return;
+          }
           if (msg?.op === 'ping') {
             try { socket.end(JSON.stringify({ ok: true, boundary: true }) + '\n'); } catch {}
             return;
           }
           if (msg?.mcpManager !== 'boundary' || msg.v !== 1 || !validServer(msg.server)) return fail('Boundary Mode: bad handshake');
+          if (!allowed(msg)) return fail('Boundary Mode: wrong key; restart the agent, or run: node dashboard.mjs boundary update');
           openWorker(msg.server, msg.elevated === true);
           if (closed) return;
           continue;
@@ -110,15 +125,15 @@ export function startBroker({ home = process.env.MCP_MANAGER_HOME || boundaryHom
       if (e.code === 'EADDRINUSE') reject(new Error(`Boundary Mode: another broker is already listening on ${pipe}`));
       else reject(e);
     });
-    server.listen(pipe, () => {
+    server.listen({ path: pipe, readableAll: true, writableAll: true }, () => {
       try {
-        fs.mkdirSync(dataHome, { recursive: true, mode: 0o700 });
-        fs.writeFileSync(path.join(dataHome, 'broker.pid'), String(process.pid), { mode: 0o600 });
+        fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(path.join(stateDir, 'broker.pid'), String(process.pid), { mode: 0o600 });
       } catch {}
       log('broker-start', { pid: process.pid, pipe });
       const cleanup = () => {
         try {
-          const pf = path.join(dataHome, 'broker.pid');
+          const pf = path.join(stateDir, 'broker.pid');
           if (fs.existsSync(pf) && fs.readFileSync(pf, 'utf8').trim() === String(process.pid)) fs.rmSync(pf, { force: true });
           fs.appendFileSync(logFile, JSON.stringify({ ts: new Date().toISOString(), event: 'broker-stop', pid: process.pid }) + '\n');
         } catch {}

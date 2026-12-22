@@ -6,17 +6,17 @@
 // over an unreviewed change, so it never signs one by accident.
 // The vault also holds the signature in force ("config/current-signature"): an older config put back is
 // validly signed but not current, so it counts as changed too. Putting back config.json AND the secrets.enc
-// of the same moment is not detectable from inside the data dir.
+// of the same moment is not detectable from inside the data dir (Boundary Mode keeps the ones in force elsewhere).
 // The key is as safe as the vault: in OS-credential-store mode every program of this user can read it
 // (doctor warns); with a passphrase it is out of reach while the vault is locked.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { CONFIG_PATH, DATA_DIR, SECRET_RE, normalizeConfig, writeConfigFile } from './lib.mjs';
+import { CONFIG_PATH, SECRET_RE, STATE_DIR, normalizeConfig, writeConfigFile } from './lib.mjs';
 import { CONFIG_HEAD_ID, SECRETS_PATH, onVaultChange, readSecrets, refId, update } from './vault.mjs';
 
 export const CONFIG_KEY_ID = 'config/hmac-key';
-export const TRUSTED_PATH = path.join(DATA_DIR, 'config.trusted.json');
+export const TRUSTED_PATH = path.join(STATE_DIR, 'config.trusted.json');
 export const TAMPERED_MESSAGE = 'config.json was changed outside PeterGuard: review the change on the dashboard (accept or revert) first';
 
 /** JSON with sorted keys, so the signature does not depend on key order. */

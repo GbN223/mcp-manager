@@ -175,6 +175,11 @@ async function render() {
   }
   catch (e) {
     if (e.shown) return;
+    // fetch rejects with a TypeError when nothing answers: this page's dashboard has ended.
+    if (e instanceof TypeError && !(await fetch('/api/proof').catch(() => null))) {
+      $('#main').innerHTML = '<div class="card"><b>This window is no longer connected.</b><p class="muted">PeterGuard stopped or restarted, for example to change Boundary Mode. Close this window and use the new one, or open PeterGuard again.</p></div>';
+      return;
+    }
     $('#main').innerHTML = `<div class="card"><b>Could not load this tab.</b><p class="muted">${esc(e.message)}. If the dashboard was just updated, run <code>node dashboard.mjs open</code> again to restart it.</p></div>`;
   }
 }
@@ -421,8 +426,8 @@ function servers() {
       try {
         const r = await api(`servers/${encodeURIComponent(n)}/signin`, { method: 'POST' });
         if (r.signedIn) { w?.close(); toast('Already signed in'); return render(); }
-        if (w) w.location = r.url; else location.assign(r.url);
-        toast('Finish the sign-in in the new tab, then come back here.');
+        if (r.opened) w?.close(); else if (w) w.location = r.url; else location.assign(r.url);
+        toast(r.opened ? 'Finish the sign-in in your browser, then come back here.' : 'Finish the sign-in in the new tab, then come back here.');
       } catch (err) { w?.close(); toast('Error: ' + err.message); }
       return;
     }
@@ -606,22 +611,61 @@ function mask() {
   };
 }
 
+// ---------- Boundary Mode: new code ----------
+async function codeReview() {
+  clearInterval(timer);
+  const main = $('#main');
+  main.onclick = main.onchange = null;
+  main.innerHTML = '<div class="card">Reading the new code…</div>';
+  let r;
+  try { r = await api('boundary/update'); } catch (e) { main.innerHTML = `<div class="card"><b>Cannot review.</b><p class="muted">${esc(e.message)}</p></div>`; return; }
+  const color = { '+': 'background:rgba(60,160,90,.28)', '-': 'background:rgba(200,70,70,.28)', ' ': '' };
+  const n = r.files.length + r.packages.length + r.addPath.length;
+  const counts = (f) => { const c = (x) => (f.hunks || []).reduce((s, h) => s + h.lines.filter((l) => l[0] === x).length, 0); return `+${c('+')} −${c('-')}`; };
+  main.innerHTML = `<div class="card"><b>New code in ${esc(r.source)}</b>
+      <p class="muted">Once installed, this code runs with administrator rights. An agent can edit that folder, its git history included, so read every change; if you did not expect one, keep the current version. What is installed is exactly what is shown here.</p>
+      ${n ? '' : '<p>No difference: the running copy is up to date.</p>'}</div>
+    ${r.packages.length ? `<div class="card"><b>Packages</b> <span class="muted">downloaded from registry.npmjs.org and checked against package-lock.json; no install script runs</span><table class="data"><thead><tr><th>Package</th><th>Now</th><th>New</th></tr></thead><tbody>${r.packages.map((p) => `<tr><td>${esc(p.name)}</td><td>${esc(p.from ?? '(none)')}</td><td>${esc(p.to ?? '(removed)')}</td></tr>`).join('')}</tbody></table></div>` : ''}
+    ${r.addPath.length ? `<div class="card"><b>PATH for MCP servers</b> <span class="muted">folders added at the end; programs in them can run as an MCP server and see its secrets</span><pre>${r.addPath.map(esc).join('\n')}</pre></div>` : ''}
+    ${r.files.map((f) => `<div class="card"><b>${esc(f.path)}</b> <span class="tag ${f.change === 'changed' ? '' : 'warn'}">${esc(f.change)}</span> <span class="muted">${esc(f.binary ? 'not text: ' + f.binary : f.note || counts(f))}</span>
+      ${(f.hunks || []).map((h) => `<pre style="white-space:pre-wrap;overflow-wrap:anywhere"><span class="muted">line ${h.from} → ${h.to}</span>\n${h.lines.map(([s, l]) => `<div style="${color[s]}">${s} ${esc(l)}</div>`).join('')}</pre>`).join('')}</div>`).join('')}
+    <div class="card"><p id="upstate"></p>${n ? '<p><label><input type="checkbox" id="upread"> I have read these changes and expected them</label></p>' : ''}
+      <p><button id="upkeep" class="primary">${n ? 'Keep the current version' : 'Back'}</button> ${n ? '<button id="upgo" class="danger" disabled>Install the new code</button>' : ''}</p></div>`;
+  $('#upkeep').onclick = () => render();
+  if (!n) return;
+  $('#upread').onchange = (e) => { $('#upgo').disabled = !e.target.checked; };
+  $('#upgo').onclick = async () => {
+    $('#upgo').disabled = $('#upread').disabled = $('#upkeep').disabled = true;
+    const show = (t) => { $('#upstate').textContent = t; };
+    try {
+      let s = await api('boundary/update', { method: 'POST', body: { digest: r.digest } });
+      while (s.running) {
+        show(`${s.step} This window closes and a new one opens when it is done; enter the vault passphrase there.`);
+        await new Promise((ok) => setTimeout(ok, 1000));
+        s = await api('boundary/update/state');
+      }
+      show(`Not installed: ${s.error}`);
+    } catch (e) { show(e instanceof TypeError ? 'PeterGuard restarted. Close this window and use the new one.' : `Not installed: ${e.message}`); }
+    $('#upkeep').disabled = false;
+  };
+}
+
 // ---------- approvals ----------
 async function approvals() {
   const p = cfg.policy;
   const b = cfg.boundary || {};
-  const boundary = !!(b.active || b.detected || p.securityMode === 'boundary');
+  const boundary = !!b.active;
   $('#main').innerHTML = `<div class="card"><div class="toolbar"><b>Held calls</b><span class="muted">The agent was told to retry after you decide. An approval covers that exact call (same arguments) once, for 10 minutes.</span></div><div id="held"></div></div>
     <div class="card"><div class="toolbar"><b>Session approvals</b><span class="muted">"Same kind" / "All from this session" approvals of running agent sessions. Revoking applies to the session's next call.</span></div><div id="sess"></div></div>
     <div class="card"><b>Policy</b>
       <div class="kv"><span>Security boundary</span><div>${boundary
-        ? `<span class="tag ok">Boundary Mode</span> <span class="muted">elevated broker: data, vault, guard state and approval dialogs are outside a medium-integrity same-user agent</span> <button id="boundaryDisable" class="danger">Disable Boundary Mode</button>`
+        ? `<span class="tag ok">Boundary Mode</span> <span class="muted">the vault key, the settings in force, approvals, PeterGuard's code and this window are out of reach of an agent running as you; MCP servers run without administrator rights</span> <button id="boundaryReview" class="${b.outdated ? 'primary' : ''}">Review new code</button> <button id="boundaryDisable" class="danger">Disable Boundary Mode</button>`
         : b.supported
-          ? `<span class="tag">Local</span> <span class="muted">same-user agent shares your Windows token</span> <button id="boundaryEnable" class="primary">Enable Boundary Mode</button>`
+          ? `<span class="tag">Local</span> <span class="muted">same-user agent shares your Windows token</span> <button id="boundaryEnable" class="primary" ${b.passphrase ? '' : 'disabled'}>Enable Boundary Mode</button>`
           : '<span class="tag">Local</span> <span class="muted">Boundary Mode is available on Windows only (same-user agent shares your token here)</span>'}
         <p class="muted" id="boundaryHint">${boundary
-          ? 'Disabling moves data back to ~/.mcp-manager and reopens the dashboard. Restart running agent sessions afterwards.'
-          : b.supported ? 'Enabling asks for administrator permission (UAC), moves data to a protected folder (SYSTEM/Administrators only), starts the elevated broker and reopens the dashboard. Restart running agent sessions afterwards.' : ''}</p></div></div>
+          ? (b.outdated ? 'The PeterGuard folder has other code than the copy that is running. ' : '') + 'Disabling stops the elevated broker; your data stays where it is. Restart running agent sessions afterwards.'
+          : !b.supported ? '' : b.passphrase ? 'Asks for administrator permission (UAC). The first time it installs a protected copy of PeterGuard, about a minute. Your data stays where it is. Restart running agent sessions afterwards.' : 'Needs a vault passphrase: set one in the Vault tab first.'}</p></div></div>
       <div class="kv"><span>Tools not marked read-only</span><select id="pwrites">${['allow', 'ask', 'deny'].map((v) => `<option ${p.writes === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
       <div class="kv"><span>Checks</span><div class="checks"><label><input type="checkbox" id="pval" ${p.validate ? 'checked' : ''}> validate arguments against the tool schema</label></div></div>
       <div class="kv"><span>YOLO</span><div class="checks"><label><input type="checkbox" id="pyolo" ${p.yolo ? 'checked' : ''} ${boundary ? 'disabled' : ''}> skip approval for every call (local development only${boundary ? '; disabled in Boundary Mode' : ''})</label></div></div>
@@ -651,8 +695,8 @@ async function approvals() {
       else if (t.id === 'boundaryEnable' || t.id === 'boundaryDisable') {
         const en = t.id === 'boundaryEnable';
         if (!confirm(en
-          ? 'Enable Boundary Mode?\n\nWindows will ask for administrator permission (UAC). PeterGuard moves config, vault, secrets, guard state, logs and the dashboard token to a protected folder, starts the elevated broker and reopens the dashboard. Restart agent sessions afterwards.'
-          : 'Disable Boundary Mode?\n\nPeterGuard stops the elevated broker, moves data back to ~/.mcp-manager, restores its permissions and reopens the dashboard. Restart agent sessions afterwards.')) return;
+          ? 'Enable Boundary Mode?\n\nWindows will ask for administrator permission (UAC). PeterGuard installs a protected copy of itself, starts the elevated broker and opens again in its own window. Your data stays where it is. Restart agent sessions afterwards.'
+          : 'Disable Boundary Mode?\n\nPeterGuard stops the elevated broker and opens again in your browser. Your data stays where it is. Restart agent sessions afterwards.')) return;
         t.disabled = true;
         try {
           const r = await api('boundary/' + (en ? 'enable' : 'disable'), { method: 'POST', body: {} });
@@ -661,6 +705,7 @@ async function approvals() {
           toast(en ? 'Approve the Windows administrator prompt…' : 'Disabling Boundary Mode…');
         } catch (err) { t.disabled = false; toast('Error: ' + err.message); }
       }
+      else if (t.id === 'boundaryReview') return codeReview();
       else if (t.id === 'psave') {
         const rules = $('#prules').value.split('\n').filter((l) => l.trim()).map((l) => { const [server, tool, action] = l.split('|').map((s) => s.trim()); if (!server || !tool || !action) throw new Error('Each rule line must be: server | tool | allow|ask|deny'); return { server, tool, action }; });
         const boundaryMode = !!(cfg.boundary?.active || cfg.policy?.securityMode === 'boundary');

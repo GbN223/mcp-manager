@@ -7,6 +7,7 @@ import path from 'node:path';
 import { AGENTS, isProxied } from './agents.mjs';
 import { saveConfig } from './integrity.mjs';
 import { DATA_DIR, FILE_MODE, SECRET_RE, loadConfig } from './lib.mjs';
+import { writeUserFile } from './user-files.mjs';
 import { readSecrets, refId, setSecret, REF_PREFIX } from './vault.mjs';
 
 /** Plaintext secret-named values still in the config, as [env, key, scope] (legacy configs, hand edits). */
@@ -85,9 +86,7 @@ export function scrubBackups() {
       byValue.set(v, id);
       return id;
     });
-    const tmp = `${file}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, text, { mode: FILE_MODE });
-    fs.renameSync(tmp, file);
+    writeUserFile(file, text, { mode: FILE_MODE });
   }
   return todo;
 }

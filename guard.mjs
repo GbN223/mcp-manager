@@ -1,18 +1,18 @@
 // Call guard shared by the proxy (enforces) and the dashboard (decides):
 // tool policies with held calls, tool-catalog quarantine, argument validation against the tool's JSON Schema.
-// State lives in DATA_DIR/guard as one small file per held call and per server catalog, so many proxy
+// State lives in STATE_DIR/guard as one small file per held call and per server catalog, so many proxy
 // processes and the dashboard never rewrite each other's records.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { DATA_DIR, DIR_MODE, FILE_MODE } from './lib.mjs';
+import { DIR_MODE, FILE_MODE, STATE_DIR } from './lib.mjs';
 
 const require = createRequire(import.meta.url);
 const Ajv = require('ajv');
 const addFormats = require('ajv-formats');
 
-export const GUARD_DIR = path.join(DATA_DIR, 'guard');
+export const GUARD_DIR = path.join(STATE_DIR, 'guard');
 const APPROVALS_DIR = path.join(GUARD_DIR, 'approvals');
 const CATALOG_DIR = path.join(GUARD_DIR, 'catalog');
 export const POLICY_ACTIONS = ['allow', 'ask', 'deny'];

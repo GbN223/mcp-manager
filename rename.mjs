@@ -4,10 +4,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DATA_DIR, DIR_MODE, FILE_MODE } from './lib.mjs';
+import { DIR_MODE, FILE_MODE, STATE_DIR } from './lib.mjs';
 import { maskKey } from './mask.mjs';
 
-const NAMES_DIR = path.join(DATA_DIR, 'schema-names');
+const NAMES_DIR = path.join(STATE_DIR, 'schema-names');
 
 const HINTS = [
   ['date', /date|time|ngay|_at$|^at$|day|month|year/i],

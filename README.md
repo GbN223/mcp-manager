@@ -22,7 +22,7 @@ agent ─► proxy.mjs <server> ─► real MCP server
 - **One place for MCP servers**: add once, install into any agent (user-level or per repo).
 - **Databases**: SQL Server (built in), PostgreSQL, MySQL, MongoDB, SQLite, with read-only switches.
 - **DB guard**: stops agents from bypassing the proxy with `sqlcmd`, `psql`, inline drivers…
-- **Boundary Mode** (Windows): moves secrets and policy behind UAC so agents cannot read or change them.
+- **Boundary Mode** (Windows): keeps the vault key, policy and approvals behind UAC so agents cannot read or change them. Your data stays in place.
 
 ## Install
 Needs Node.js 22+ and git.
@@ -51,7 +51,7 @@ Open the dashboard with the **PeterGuard** desktop shortcut or `node dashboard.m
 | `run <server> -- <cmd>` | run a command with the server's env and secrets |
 | `secrets list \| set \| export \| import` | manage the vault |
 | `guard <agent...>` | install the DB guard hook |
-| `boundary enable \| disable \| status` | Windows Boundary Mode |
+| `boundary enable \| update \| disable \| status` | Windows Boundary Mode |
 
 All commands: `node dashboard.mjs <command>`. Full list and details: [docs/REFERENCE.md](docs/REFERENCE.md).
 
