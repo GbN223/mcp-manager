@@ -3,14 +3,15 @@
 // Logs every tool call, masks everything the server sends towards the AI, and for the SQL server
 // adds tools to list/switch connection profiles inside one session.
 // Env values "vault:<id>" are decrypted from the vault only when the server is spawned.
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import readline from 'node:readline';
 import { normalizeConfig, serverSpec, writeLog, spawnCommand, CONFIG_PATH } from './lib.mjs';
 import { trustedConfig, TAMPERED_MESSAGE } from './integrity.mjs';
 import { maskData } from './mask.mjs';
 import { DATABASES_SQL, hideAllLines, hideNames, pruneProfileNames, realNamesIn, redactSqlLiterals, removeProfileNames, revealArgs, revealNames, saveProfileNames, schemaNamesSql } from './rename.mjs';
-import { argsError, callKind, checkApproval, decide, decideApproval, sessionGrants } from './guard.mjs';
+import { argsError, callKind, checkApproval, decide, decideApproval, fingerprint, sessionGrants } from './guard.mjs';
+import { askNative } from './approval-dialog.mjs';
 import { refId, serverEnv, setVaultActor, vaultLocked, LOCKED_MESSAGE, SECRETS_PATH } from './vault.mjs';
 import { maybeBridge } from './boundary-client.mjs';
 
@@ -37,7 +38,13 @@ const schemaLines = new Map(); // profile -> Promise<string[]> (with .done and .
 let renameCache = { mask: null, lines: null, out: null };
 const session = `${NAME}-${process.pid}`;
 
-const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\n');
+// Ids of client requests not answered yet. An id in use is refused: a second request under it would replace the
+// first in `pending`, and the first one's data would be handled (masked, logged) as the second one's reply.
+const inFlight = new Set();
+const send = (msg) => {
+  if (!msg.method && msg.id !== undefined && msg.id !== null) inFlight.delete(String(msg.id));
+  process.stdout.write(JSON.stringify(msg) + '\n');
+};
 // Payload fields are masked here, so no caller can log unmasked data.
 const log = (rec) => {
   try {
@@ -182,6 +189,7 @@ function restartChild(reason = `MCP server "${NAME}" restarted; retry the reques
 }
 
 // ---------- extra SQL tools ----------
+const SWITCH_TOOL = 'mgr_switch_sql_server';
 const SQL_TOOLS = [
   {
     name: 'mgr_list_sql_servers',
@@ -189,8 +197,8 @@ const SQL_TOOLS = [
     inputSchema: { type: 'object', properties: {} },
   },
   {
-    name: 'mgr_switch_sql_server',
-    description: 'PeterGuard: switch the SQL Server connection (server/database) used by all mssql_* tools in this session. Call mgr_list_sql_servers first for profile names.',
+    name: SWITCH_TOOL,
+    description: 'PeterGuard: switch the SQL Server connection (server/database) used by all SQL tools in this session; the user may have to approve it. Call mgr_list_sql_servers first for profile names.',
     inputSchema: { type: 'object', properties: { profile: { type: 'string', description: 'profile name' } }, required: ['profile'] },
   },
 ];
@@ -210,8 +218,10 @@ async function handleSqlTool(msg) {
       if (!next) result = { isError: true, content: [{ type: 'text', text: TAMPERED_MESSAGE }] };
       else {
         adoptConfig(next);
-        if (!cfg.sql.profiles[args.profile]) result = { isError: true, content: [{ type: 'text', text: `Unknown profile "${args.profile}". Available: ${Object.keys(cfg.sql.profiles).join(', ')}` }] };
+        if (typeof args.profile !== 'string' || !Object.hasOwn(cfg.sql.profiles, args.profile)) result = { isError: true, content: [{ type: 'text', text: `Unknown profile "${args.profile}". Available: ${Object.keys(cfg.sql.profiles).join(', ')}` }] };
         else {
+          // Another connection is another blast radius (dev -> prod): it goes through the policy like any call.
+          if (args.profile !== active && !(await guardCall(msg))) return;
           active = args.profile;
           restartChild();
           result = textResult({ switched: true, active: profileList().find((p) => p.active) });
@@ -279,95 +289,23 @@ async function guardCall(msg) {
   const action = decide(pol, NAME, tool, def, args);
   if (action === 'deny') return refuse(msg, 'policy', `The PeterGuard policy denies "${tool}" on server "${NAME}". Do not retry; tell the user.`);
   if (action !== 'ask') return true;
-  const kind = callKind(tool, args);
-  if (grants.covers(kind)) return true;
+  // Approvals hold for the SQL profile they were given on. A profile switch is never covered by "every call" and
+  // its kind names the target profile.
+  const profile = isSql ? active : undefined;
+  const switching = isSql && tool === SWITCH_TOOL;
+  const kind = switching ? fingerprint([tool, args.profile]) : callKind(tool, args, profile);
+  if (grants.covers(kind, { all: !switching })) return true;
   if (pol.yolo === true && pol.securityMode === 'local') return true;
   const shown = maskData(args, cfg.mask);
-  let a = checkApproval(NAME, tool, args, shown, session);
+  let a = checkApproval(NAME, tool, args, shown, session, profile);
   // Approval must never be delegated to the MCP client. In local mode use a native
   // Windows dialog so the user need not leave the agent window; managed mode remains dashboard-only.
   if (a.state === 'held' && pol.nativeApproval !== false && process.env.MCP_MANAGER_NO_NATIVE_APPROVAL !== '1' && process.platform === 'win32' && pol.securityMode !== 'managed') {
-    const title = `PeterGuard approval · ${NAME} / ${tool}`;
-    const detail = JSON.stringify(shown, null, 2).slice(0, 6000);
-    const script = String.raw`
-Add-Type -AssemblyName PresentationFramework
-Add-Type -AssemblyName PresentationCore
-Add-Type -AssemblyName WindowsBase
-$window = New-Object Windows.Window
-$window.Title = $env:MCPM_APPROVAL_TITLE
-$window.Width = 560
-$window.Height = 420
-$window.MinWidth = 480
-$window.MinHeight = 320
-$window.ResizeMode = 'CanResize'
-$window.WindowStartupLocation = 'CenterScreen'
-$window.Topmost = $true
-$window.ShowInTaskbar = $true
-$window.Background = [Windows.Media.Brushes]::White
-$root = New-Object Windows.Controls.Grid
-$root.Margin = New-Object Windows.Thickness(24)
-[void]$root.RowDefinitions.Add((New-Object Windows.Controls.RowDefinition -Property @{ Height = 'Auto' }))
-[void]$root.RowDefinitions.Add((New-Object Windows.Controls.RowDefinition -Property @{ Height = '*' }))
-[void]$root.RowDefinitions.Add((New-Object Windows.Controls.RowDefinition -Property @{ Height = 'Auto' }))
-$heading = New-Object Windows.Controls.TextBlock
-$heading.Text = 'Approve MCP tool call?'
-$heading.FontSize = 22
-$heading.FontWeight = 'SemiBold'
-$heading.Foreground = [Windows.Media.Brushes]::Black
-[Windows.Controls.Grid]::SetRow($heading, 0)
-[void]$root.Children.Add($heading)
-$text = New-Object Windows.Controls.TextBox
-$text.Text = $env:MCPM_APPROVAL_TEXT
-$text.IsReadOnly = $true
-$text.AcceptsReturn = $true
-$text.VerticalScrollBarVisibility = 'Auto'
-$text.HorizontalScrollBarVisibility = 'Auto'
-$text.Margin = New-Object Windows.Thickness(0,16,0,16)
-$text.FontFamily = New-Object Windows.Media.FontFamily('Cascadia Mono')
-$text.FontSize = 13
-$text.Background = [Windows.Media.Brushes]::AliceBlue
-$text.Padding = New-Object Windows.Thickness(12)
-[Windows.Controls.Grid]::SetRow($text, 1)
-[void]$root.Children.Add($text)
-$buttons = New-Object Windows.Controls.StackPanel
-$buttons.Orientation = 'Horizontal'
-$buttons.HorizontalAlignment = 'Right'
-$deny = New-Object Windows.Controls.Button
-$deny.Content = 'Deny'
-$deny.Width = 90
-$deny.Height = 34
-$deny.Margin = New-Object Windows.Thickness(0,0,8,0)
-$deny.IsCancel = $true
-$deny.Add_Click({ $window.DialogResult = $false })
-$approveOnce = New-Object Windows.Controls.Button
-$approveOnce.Content = 'Once'
-$approveOnce.Width = 90
-$approveOnce.Height = 34
-$approveOnce.Add_Click({ $window.Tag = 'once'; $window.DialogResult = $true })
-$approveTool = New-Object Windows.Controls.Button
-$approveTool.Content = 'Approve tool'
-$approveTool.Width = 110
-$approveTool.Height = 34
-$approveTool.IsDefault = $true
-$approveTool.Add_Click({ $window.Tag = 'kind'; $window.DialogResult = $true })
-[void]$buttons.Children.Add($deny)
-[void]$buttons.Children.Add($approveOnce)
-[void]$buttons.Children.Add($approveTool)
-[Windows.Controls.Grid]::SetRow($buttons, 2)
-[void]$root.Children.Add($buttons)
-$window.Content = $root
-if ($window.ShowDialog() -eq $true) {
-  if ($window.Tag -eq 'kind') { exit 2 }
-  exit 0
-} else { exit 1 }
-`;
-    const prompt = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      windowsHide: false,
-      env: { ...process.env, MCPM_APPROVAL_TITLE: title, MCPM_APPROVAL_TEXT: detail },
-    });
-    if (prompt.status === 2) { decideApproval(a.id, 'approve', 'kind'); a = checkApproval(NAME, tool, args, shown, session); }
-    else if (prompt.status === 0) { decideApproval(a.id, 'approve', 'once'); a = checkApproval(NAME, tool, args, shown, session); }
-    else { decideApproval(a.id, 'deny'); a = checkApproval(NAME, tool, args, shown, session); }
+    const verdict = askNative(`PeterGuard approval · ${NAME}${profile ? ` [${profile}]` : ''} / ${tool}`, JSON.stringify(shown, null, 2));
+    if (verdict) {
+      decideApproval(a.id, verdict === 'deny' ? 'deny' : 'approve', verdict === 'kind' ? 'kind' : 'once');
+      a = checkApproval(NAME, tool, args, shown, session, profile);
+    }
   }
   if (a.state === 'approved') {
     grants.grant(a.scope, kind, tool, shown);
@@ -519,12 +457,31 @@ function renameMask() {
 }
 
 // ---------- message routing ----------
+/** Why a client message must not go further, or null. Everything the guard does not inspect is refused here. */
+function badRequest(msg) {
+  if (Array.isArray(msg)) return 'JSON-RPC batches are not accepted; send each request on its own';
+  if (!msg || typeof msg !== 'object') return 'not a JSON-RPC message';
+  if (msg.method === undefined) return null; // a reply to a server request
+  if (typeof msg.method !== 'string' || !msg.method) return 'method must be a string';
+  if (msg.id === undefined) return msg.method === 'tools/call' ? 'tools/call needs an id' : null;
+  if (typeof msg.id !== 'string' && typeof msg.id !== 'number') return 'id must be a string or a number';
+  if (String(msg.id).startsWith('__mgr_')) return 'ids starting with "__mgr_" are reserved';
+  return inFlight.has(String(msg.id)) ? `request id ${JSON.stringify(msg.id)} is still in use` : null;
+}
+
 function onClientLine(line) {
   if (!line.trim()) return;
   let msg;
-  try { msg = JSON.parse(line); } catch { return log({ dir: 'event', event: 'bad-client-json', raw: line }); }
+  try { msg = JSON.parse(line); } catch { return log({ dir: 'event', event: 'bad-client-json', chars: line.length }); }
+  const bad = badRequest(msg);
+  if (bad) {
+    // Answered without an id: a reply under an id in use would end the request that owns it.
+    log({ dir: 'event', event: 'request-rejected', error: bad });
+    return send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: `PeterGuard: ${bad}` } });
+  }
+  if (msg.method && msg.id !== undefined) inFlight.add(String(msg.id));
   if (!msg.method && elicits.has(msg.id)) { elicits.delete(msg.id); return log({ dir: 'event', event: 'elicitation-blocked', id: msg.id }); }
-  if (isSql && msg.method === 'tools/call' && SQL_TOOLS.some((t) => t.name === msg.params?.name)) return void handleSqlTool(msg);
+  if (isSql && msg.method === 'tools/call' && SQL_TOOLS.some((t) => t.name === msg.params?.name)) return void handleSqlTool(msg).catch((e) => refuse(msg, 'error', `PeterGuard could not run this call (${e.message}).`));
   if (msg.method && msg.params && msg.method !== 'tools/call') {
     const hideActive = (cfg.mask?.hide?.length ?? 0) > 0 || hidingAll();
     if (hideActive) {
@@ -584,6 +541,12 @@ function onChildLine(c, line) {
   if (c !== child || !line.trim()) return;
   let msg;
   try { msg = JSON.parse(line); } catch { return process.stderr.write(`[proxy] non-JSON from server: ${maskData(line, cfg.mask)}\n`); }
+  if (Array.isArray(msg)) { for (const m of msg) onChildMessage(m); }
+  else onChildMessage(msg);
+}
+
+function onChildMessage(msg) {
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
   const p = msg.id !== undefined && !msg.method ? pending.get(msg.id) : undefined;
   if (p) pending.delete(msg.id);
   if (p?.internal) return p.resolve(msg);

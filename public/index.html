@@ -291,8 +291,11 @@ async function projectOp(btn) {
 // ---------- logs ----------
 const fmtArgs = (a) => {
   if (!a) return '';
-  const q = a.query || a.sql || a.statement;
-  return q ? `<pre class="sql">${esc(q)}</pre>` : `<pre>${esc(JSON.stringify(a))}</pre>`;
+  const k = ['query', 'sql', 'statement'].find((x) => a[x]);
+  if (!k) return `<pre>${esc(JSON.stringify(a))}</pre>`;
+  // The other arguments matter to whoever approves: a bound parameter can hold the SQL that runs.
+  const { [k]: q, ...rest } = a;
+  return `<pre class="sql">${esc(q)}</pre>${Object.keys(rest).length ? `<pre>${esc(JSON.stringify(rest))}</pre>` : ''}`;
 };
 const resultText = (r) => r?.content ? r.content.map((c) => c.text ?? JSON.stringify(c)).join('\n') : JSON.stringify(r, null, 2);
 // Turn a tool result into a grid when it is a markdown table or JSON rows; otherwise show text.
@@ -629,8 +632,8 @@ async function approvals() {
   const load = async () => {
     const g = await api('guard');
     const html = (g.approvals.length ? `<table class="data"><thead><tr><th>Time</th><th>Server</th><th>Tool</th><th>Arguments</th><th>Status</th><th></th></tr></thead><tbody>${g.approvals.map((a) =>
-      `<tr data-ap="${esc(a.id)}"><td>${esc(a.ts.slice(11, 19))}</td><td>${esc(a.server)}</td><td>${esc(a.tool)}</td><td>${fmtArgs(a.args)}</td><td><span class="tag ${a.status === 'pending' ? 'warn' : a.status === 'approved' ? 'ok' : 'bad'}">${esc(a.status)}${a.scope && a.scope !== 'once' ? ' · ' + esc(a.scope) : ''}</span></td>
-        <td>${a.status === 'pending' ? `<button class="primary" data-v="approve" data-s="once">Approve once</button> <button data-v="approve" data-s="kind" title="Calls of this tool with the same query shape (literals ignored), until this agent session ends">Same kind, this session</button> <button data-v="approve" data-s="session" title="Every call this agent session makes to ${esc(a.server)}, until it ends">All from this session</button> <button class="danger" data-v="deny">Deny</button>` : ''}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Nothing waiting.</p>')
+      `<tr data-ap="${esc(a.id)}"><td>${esc(a.ts.slice(11, 19))}</td><td>${esc(a.server)}${a.profile ? ` <span class="tag">${esc(a.profile)}</span>` : ''}</td><td>${esc(a.tool)}</td><td>${fmtArgs(a.args)}</td><td><span class="tag ${a.status === 'pending' ? 'warn' : a.status === 'approved' ? 'ok' : 'bad'}">${esc(a.status)}${a.scope && a.scope !== 'once' ? ' · ' + esc(a.scope) : ''}</span></td>
+        <td>${a.status === 'pending' ? `<button class="primary" data-v="approve" data-s="once">Approve once</button> <button data-v="approve" data-s="kind" title="Calls of this tool with the same query shape (literals ignored; scripts, dynamic SQL and SQL with comments: only this exact call) on the same SQL profile, until this agent session ends">Same kind, this session</button> <button data-v="approve" data-s="session" title="Every call this agent session makes to ${esc(a.server)}, until it ends (switching the SQL profile still asks)">All from this session</button> <button class="danger" data-v="deny">Deny</button>` : ''}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Nothing waiting.</p>')
       + '\u0000' + (g.sessions.length ? `<table class="data"><thead><tr><th>Since</th><th>Server</th><th>Session</th><th>Approved</th><th></th></tr></thead><tbody>${g.sessions.map((s) => [
         ...(s.all ? [['*', '<span class="tag warn">every call</span>']] : []),
         ...Object.entries(s.kinds).map(([k, v]) => [k, `<span class="tag ok">same kind</span> ${esc(v.tool)} ${fmtArgs(v.sample)}`]),

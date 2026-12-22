@@ -1185,8 +1185,12 @@ if (self && cmd === 'boundary') {
     openBrowser(accessCode);
     // Sign a config written before signing existed (needs the vault; a locked one is handled on unlock).
     try { adoptUnsigned(); } catch (e) { console.error(`config signing skipped: ${e.message}`); }
-    // Log retention: now and once a day while the dashboard runs.
-    const prune = () => { try { pruneLogs(loadConfig().logRetentionDays); } catch (e) { console.error(`log cleanup failed: ${e.message}`); } };
+    // Retention: old call logs, and guard records (they hold call arguments) of used, expired or ended approvals.
+    const prune = () => {
+      for (const clean of [() => pruneLogs(loadConfig().logRetentionDays), listApprovals, listSessionGrants]) {
+        try { clean(); } catch (e) { console.error(`cleanup failed: ${e.message}`); }
+      }
+    };
     prune();
     setInterval(prune, 86400_000).unref();
     // Exclusive mode "enforce": entries added to agent configs later are pulled back under MCP Manager.

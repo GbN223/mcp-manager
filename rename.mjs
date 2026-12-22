@@ -39,13 +39,27 @@ export function hiddenNames(hide = []) {
 // SQL text: identifiers are rewritten, but string literals and comments are data and stay untouched.
 const SQL_START = /^\s*(?:(?:--[^\r\n]*(?:\r?\n|$))|(?:\/\*[\s\S]*?\*\/)|\s)*(?:SELECT|WITH|INSERT|UPDATE|DELETE|MERGE|EXEC(?:UTE)?|CREATE|ALTER|DROP|TRUNCATE|DECLARE|SET|USE|BEGIN|COMMIT|ROLLBACK|GRANT|REVOKE|DENY)\b/i;
 const SQL_PRESERVE = /('(?:''|[^'])*'|--[^\r\n]*|\/\*[\s\S]*?\*\/)/g;
-const SQL_STRING = /(N?)'(?:''|[^'])*'/gi;
+// Comments are matched so an apostrophe in one does not shift the pairing; an unterminated string runs to the end.
+const SQL_STRING = /--[^\r\n]*|\/\*[\s\S]*?\*\/|(N?)'(?:''|[^'])*(?:'|$)/gi;
+const SQL_WORD = /\b(?:select|insert|update|delete|merge|exec|execute|call|create|alter|drop|declare|set|values|where|print|raiserror|throw)\b/i;
+const BOUND_VALUES = /^(?:params|parameters|values|binds|bindings|variables)$/i;
 const looksSql = (s) => SQL_START.test(s);
-/** Hide SQL string-literal values in logged arguments while keeping query structure and identifiers. */
-export function redactSqlLiterals(value) {
-  if (typeof value === 'string') return looksSql(value) ? value.replace(SQL_STRING, "$1'?'") : value;
-  if (Array.isArray(value)) return value.map(redactSqlLiterals);
-  if (value && typeof value === 'object' && !(value instanceof Date) && !Buffer.isBuffer(value)) return Object.fromEntries(Object.entries(value).map(([k, x]) => [k, redactSqlLiterals(x)]));
+const isSqlArg = (key, s) => looksSql(s) || /sql|statement/i.test(key) || (/query/i.test(key) && SQL_WORD.test(s));
+/** Every value a query binds, replaced; names and structure stay. */
+const redactBound = (v) => {
+  if (Array.isArray(v)) return v.map(redactBound);
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, redactBound(x)]));
+  return v === null || typeof v === 'boolean' ? v : '?';
+};
+/** Hide SQL string literals and bound parameter values in logged arguments, keeping query structure and identifiers. */
+export function redactSqlLiterals(value, key = '') {
+  if (typeof value === 'string') return isSqlArg(key, value) ? value.replace(SQL_STRING, (m, n) => (n === undefined ? m : `${n}'?'`)) : value;
+  if (Array.isArray(value)) return value.map((x) => redactSqlLiterals(x, key));
+  if (value && typeof value === 'object' && !(value instanceof Date) && !Buffer.isBuffer(value)) {
+    const entries = Object.entries(value);
+    const hasSql = entries.some(([k, x]) => typeof x === 'string' && isSqlArg(k, x));
+    return Object.fromEntries(entries.map(([k, x]) => [k, hasSql && BOUND_VALUES.test(k) ? redactBound(x) : redactSqlLiterals(x, k)]));
+  }
   return value;
 }
 function sqlSwap(s, swap) {

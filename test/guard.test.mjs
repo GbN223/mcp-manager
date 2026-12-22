@@ -1,7 +1,7 @@
 // Call guard (policy, held calls, quarantine, argument validation) and usage stats, against a throwaway
 // data dir; the proxy is driven end to end with a fake stdio MCP server.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -72,9 +72,9 @@ test('quarantine: first listing trusted, new and changed tools held until their 
   assert.deepEqual(g.screenTools('srv', [a, b], 'sess-3').quarantined, ['a', 'b'], 'reverting is a change too');
 });
 
-test('call kind: SQL literals, comments and spacing ignored; other values by type; scopes and session grants', () => {
+test('call kind: SQL literals and spacing ignored; other values by type; scopes and session grants', () => {
   const k = (sql, extra = {}) => g.callKind('q', { query: sql, ...extra });
-  assert.equal(k("SELECT * FROM t WHERE id = 5 AND n = N'Ann'"), k("select *  from t -- x\n where id = 7 and n = 'Bob'"));
+  assert.equal(k("SELECT * FROM t WHERE id = 5 AND n = N'Ann'"), k("select *  from t\n where id = 7 and n = 'Bob'"));
   assert.equal(k('SELECT a FROM t WHERE id IN (1, 2, 3)'), k('SELECT a FROM t WHERE id IN (9)'));
   assert.notEqual(k('SELECT a FROM t'), k('DELETE FROM t'));
   assert.notEqual(k('SELECT a FROM t', { maxRows: 5 }), k('SELECT a FROM t'));
@@ -92,6 +92,59 @@ test('call kind: SQL literals, comments and spacing ignored; other values by typ
   s.grant('session'); assert.equal(s.covers('b'), true);
   g.revokeSessionGrant('sess-1', '*'); assert.equal(s.covers('b'), false); assert.equal(s.covers('a'), true);
   s.drop(); assert.equal(s.covers('a'), false);
+});
+
+test('call kind: SQL that could run something else under the same shape covers only the exact call', () => {
+  const k = (query, extra) => g.callKind('q', { query, ...extra });
+  for (const [a, b] of [
+    ["SELECT '--'", "SELECT '--'; DROP TABLE Users"],
+    ["SELECT '/*', '*/'", "SELECT '/*'; DROP TABLE Users; SELECT '*/'"],
+    ["EXEC('SELECT 1')", "EXEC('DROP TABLE Users')"],
+    ["EXEC sp_executesql N'SELECT 1'", "EXEC sp_executesql N'DROP TABLE Users'"],
+    ["SELECT 1 EXEC [sp_executesql] N'SELECT 1'", "SELECT 1 EXEC [sp_executesql] N'DROP TABLE Users'"],
+    ["SELECT * FROM dblink('c', 'SELECT 1')", "SELECT * FROM dblink('c', 'DROP TABLE Users')"],
+    ["SELECT * FROM OPENQUERY (srv, 'SELECT 1')", "SELECT * FROM OPENQUERY (srv, 'DELETE x')"],
+    ["SELECT '\\'', 'a'", "SELECT '\\''; DROP TABLE Users; -- '"], // MySQL reads \\' as an escaped quote
+    ["SELECT 1 # '\n + 1 # '", "SELECT 1 # '\n; DROP TABLE Users # '"], // MySQL comment
+    ["SELECT $$a$$", "SELECT $$b$$"],
+    ["SELECT 1; DO 'a'", "SELECT 1; DO 'b'"],
+    ["SELECT \"it's\", 'a'", "SELECT \"it's\", 'b'"],
+    ['rm 1', 'rm 2'],
+  ]) {
+    assert.notEqual(k(a), k(b), `${a}  /  ${b}`);
+    assert.equal(k(a), k(a), 'the same call again is covered');
+  }
+  assert.notEqual(k('EXEC(@c)', { params: { c: 'SELECT 1' } }), k('EXEC(@c)', { params: { c: 'DROP TABLE t' } }), 'bound values of dynamic SQL count');
+  assert.equal(k('SELECT a FROM t WHERE n = @n', { params: { n: 'x' } }), k('SELECT a FROM t WHERE n = @n', { params: { n: 'y' } }));
+  for (const key of ['code', 'script', 'cmd', 'command', 'pipeline']) assert.notEqual(g.callKind('run', { [key]: 'print(1)' }), g.callKind('run', { [key]: 'wipe()' }), key);
+  assert.notEqual(g.callKind('run', { pipeline: [{ $out: 'a' }] }), g.callKind('run', { pipeline: [{ $out: 'b' }] }));
+  assert.equal(g.callKind('w', { description: 'a' }), g.callKind('w', { description: 'b' }));
+  assert.notEqual(g.callKind('q', { query: 'SELECT 1' }, 'dev'), g.callKind('q', { query: 'SELECT 1' }, 'prod'));
+});
+
+test('approvals: bound to the SQL profile; nothing of a used call stays on disk', () => {
+  const dir = path.join(HOME, 'guard', 'approvals');
+  const args = { query: "UPDATE t SET a = 'Secret-1'" };
+  const { id } = g.checkApproval('p', 'q', args, args, 's', 'dev');
+  assert.equal(g.listApprovals().find((a) => a.id === id).profile, 'dev');
+  g.decideApproval(id, 'approve');
+  assert.equal(g.checkApproval('p', 'q', args, {}, 's', 'prod').state, 'held');
+  assert.equal(g.checkApproval('p', 'q', args, args, 's', 'dev').state, 'approved');
+  assert.ok(!fs.readdirSync(dir).some((f) => fs.readFileSync(path.join(dir, f), 'utf8').includes('Secret-1')));
+  // Leftovers of versions that kept them.
+  fs.writeFileSync(path.join(dir, `${id}.json.used-1-abcd`), 'Secret-1');
+  g.listApprovals();
+  assert.ok(!fs.readdirSync(dir).some((f) => f.includes('.used-')));
+});
+
+test('approval dialog: whole text arrives, wrapped; Enter and Esc deny', { skip: process.platform !== 'win32' }, async () => {
+  const { DIALOG_SCRIPT } = await import('../approval-dialog.mjs');
+  assert.ok(DIALOG_SCRIPT.includes('if ($window.ShowDialog() -eq $true) {'));
+  const probe = DIALOG_SCRIPT.slice(0, DIALOG_SCRIPT.indexOf('if ($window.ShowDialog()'))
+    + "[Console]::Out.Write((@($text.Text.Length, $text.Text.EndsWith('DROP TABLE \u00e9'), [string]$text.TextWrapping, $deny.IsDefault, $deny.IsCancel, $approveOnce.IsDefault, $approveTool.IsDefault, $window.Title) -join '|'))";
+  const text = ' '.repeat(40_000) + 'DROP TABLE \u00e9';
+  const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', probe.replaceAll('\u00e9', "' + [char]233 + '")], { input: text, encoding: 'utf8', env: { ...process.env, MCPM_APPROVAL_TITLE: 'T' } });
+  assert.equal(r.stdout, `${text.length}|True|Wrap|True|True|False|False|T`, r.stderr);
 });
 
 test('argument validation follows the inputSchema; schemas that do not compile are not enforced', () => {
@@ -208,4 +261,99 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   const logged = fs.readFileSync(path.join(HOME, 'logs', `${new Date().toISOString().slice(0, 10)}.jsonl`), 'utf8');
   for (const b of ['invalid', 'held']) assert.match(logged, new RegExp(`"blocked":"${b}"`));
   assert.doesNotMatch(logged, /"blocked":"quarantine"/);
+});
+
+test('proxy: batches, reused ids and id-less calls are refused; approvals do not follow a profile switch', async () => {
+  // Answers one message at a time and accepts batches, like servers of the 2025-03-26 protocol.
+  const server = path.join(HOME, 'serial-server.mjs');
+  fs.writeFileSync(server, `import fs from 'node:fs';
+import readline from 'node:readline';
+const tools = [{ name: 'execute_sql_query', inputSchema: { type: 'object' } }, { name: 'read_rows', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } }];
+const one = (m) => {
+  if (m.method === 'tools/call') fs.appendFileSync(process.env.RAN, process.env.DB + ' ' + (m.params.arguments?.query ?? m.params.name) + '\\n');
+  if (m.id === undefined) return null;
+  const result = m.method === 'initialize' ? { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'f', version: '1' } }
+    : m.method === 'tools/list' ? { tools }
+    : m.method === 'tools/call' ? { content: [{ type: 'text', text: JSON.stringify({ db: process.env.DB, rows: [{ Email: 'ann@example.com', FirstName: 'Ann Lee' }] }) }] } : {};
+  return { jsonrpc: '2.0', id: m.id, result };
+};
+let q = Promise.resolve();
+readline.createInterface({ input: process.stdin }).on('line', (l) => { q = q.then(async () => {
+  await new Promise((r) => setTimeout(r, 40));
+  const m = JSON.parse(l);
+  const o = Array.isArray(m) ? m.map(one).filter(Boolean) : one(m);
+  // A grouped reply must be masked like a single one.
+  if (o) process.stdout.write(JSON.stringify(m.params?.arguments?.grouped ? [o] : o) + '\\n');
+}); });`);
+  const ran = path.join(HOME, 'ran.txt');
+  fs.writeFileSync(ran, '');
+  fs.rmSync(path.join(HOME, 'config.trusted.json'), { force: true });
+  fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({
+    servers: { db: { command: process.execPath, args: [server], env: { RAN: ran } } },
+    sql: { server: 'db', active: 'dev', profiles: { dev: { DB: 'DEV' }, prod: { DB: 'PROD' } } },
+    policy: { writes: 'ask', rules: [], quarantine: false, validate: true },
+  }));
+  const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'db'], { env: { ...process.env, MCP_MANAGER_NO_NATIVE_APPROVAL: '1' }, stdio: ['pipe', 'pipe', 'inherit'] });
+  const got = [];
+  readline.createInterface({ input: p.stdout }).on('line', (l) => got.push(JSON.parse(l)));
+  const tx = (m) => p.stdin.write(JSON.stringify(m) + '\n');
+  const rx = async (f) => { for (let i = 0; i < 1000; i++) { const k = got.findIndex(f); if (k >= 0) return got.splice(k, 1)[0]; await new Promise((r) => setTimeout(r, 20)); } throw new Error('no reply'); };
+  const req = (id, method, params) => ({ jsonrpc: '2.0', id, method, params });
+  const call = (id, name, args = {}) => req(id, 'tools/call', { name, arguments: args });
+  const refused = () => rx((m) => m.id === null && m.error);
+  let n = 100;
+  const rpc = async (name, args) => { const id = ++n; tx(call(id, name, args)); return (await rx((m) => m.id === id)).result; };
+  const pending = () => g.listApprovals().find((a) => a.server === 'db' && a.status === 'pending');
+  try {
+    tx(req(1, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '1' } }));
+    await rx((m) => m.id === 1);
+    tx(req(2, 'tools/list', {}));
+    await rx((m) => m.id === 2);
+
+    const wipe = { query: 'DELETE FROM t' };
+    tx([call(3, 'execute_sql_query', wipe)]);
+    assert.match((await refused()).error.message, /batches/);
+    tx({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'execute_sql_query', arguments: wipe } });
+    assert.match((await refused()).error.message, /needs an id/);
+    tx(call('__mgr_1', 'execute_sql_query', wipe));
+    assert.match((await refused()).error.message, /reserved/);
+
+    // Reused while in flight, also as the other JSON type; and again once more after the refusal.
+    tx(call(6, 'read_rows'));
+    for (const id of [6, '6', 6]) tx(req(id, 'ping'));
+    for (let i = 0; i < 3; i++) assert.match((await refused()).error.message, /still in use/);
+    const rows = await rx((m) => m.id === 6);
+    assert.ok(rows.result.content, 'the first request keeps its reply');
+    assert.doesNotMatch(JSON.stringify(rows), /ann@example|Ann Lee/);
+    tx(req(6, 'ping'));
+    assert.deepEqual((await rx((m) => m.id === 6)).result, {}, 'an answered id is free again');
+    const grouped = await rpc('read_rows', { grouped: true });
+    assert.match(JSON.stringify(grouped), /EMAIL_/);
+    assert.doesNotMatch(JSON.stringify(grouped), /ann@example|Ann Lee/);
+
+    // Approved on dev, for the session.
+    assert.ok((await rpc('execute_sql_query', wipe)).isError);
+    g.decideApproval(pending().id, 'approve', 'session');
+    assert.ok(!(await rpc('execute_sql_query', wipe)).isError);
+    g.revokeSessionGrant(g.listSessionGrants().find((s) => s.server === 'db').session);
+    assert.ok((await rpc('execute_sql_query', wipe)).isError);
+    g.decideApproval(pending().id, 'approve', 'kind');
+    assert.ok(!(await rpc('execute_sql_query', wipe)).isError);
+
+    // Switching asks and names its target; the dev approval does not reach prod.
+    assert.match((await rpc('mgr_switch_sql_server', { profile: '__proto__' })).content[0].text, /Unknown profile/);
+    assert.ok(!(await rpc('mgr_switch_sql_server', { profile: 'dev' })).isError, 'already active: nothing to approve');
+    assert.match((await rpc('mgr_switch_sql_server', { profile: 'prod' })).content[0].text, /needs the user's approval/);
+    assert.match((await rpc('read_rows')).content[0].text, /"DEV"/);
+    g.decideApproval(pending().id, 'approve', 'kind');
+    assert.ok(!(await rpc('mgr_switch_sql_server', { profile: 'prod' })).isError);
+    assert.match((await rpc('read_rows')).content[0].text, /"PROD"/);
+    assert.ok((await rpc('execute_sql_query', wipe)).isError, 'approved on dev only');
+    assert.equal(pending().profile, 'prod');
+    // Even "every call" does not cover a switch.
+    g.decideApproval(pending().id, 'approve', 'session');
+    assert.ok(!(await rpc('execute_sql_query', wipe)).isError);
+    assert.match((await rpc('mgr_switch_sql_server', { profile: 'dev' })).content[0].text, /needs the user's approval/);
+  } finally { await new Promise((ok) => { p.on('exit', ok); p.stdin.end(); }); }
+  assert.deepEqual(fs.readFileSync(ran, 'utf8').trim().split('\n').filter((l) => l.includes('DELETE')), ['DEV DELETE FROM t', 'DEV DELETE FROM t', 'PROD DELETE FROM t']);
 });

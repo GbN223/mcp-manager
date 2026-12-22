@@ -39,15 +39,19 @@ test('names become typed aliases everywhere (text, keys, JSON in strings) and co
   assert.throws(() => validateMask({ ...mask, hide: ['a.b.c'] }), /hidden name/);
 });
 
-test('logged SQL arguments hide string literal values, tokens and params stay', () => {
+test('logged SQL arguments hide string literals and bound values; other text stays', () => {
   const out = r.redactSqlLiterals({
     query: "UPDATE Users SET Password = N'hunter2', Note = 'it''s secret' WHERE Id = 1",
-    params: { x: 'plain' },
+    params: { x: 'plain', n: 7, list: ['a'], on: true },
     note: "don't touch",
   });
   assert.equal(out.query, "UPDATE Users SET Password = N'?', Note = '?' WHERE Id = 1");
-  assert.equal(out.params.x, 'plain');
+  assert.deepEqual(out.params, { x: '?', n: '?', list: ['?'], on: true });
   assert.equal(out.note, "don't touch");
+  const q = (query) => r.redactSqlLiterals({ query }).query;
+  for (const sql of ["IF 1=1 SELECT * FROM T WHERE n = 'Secret'", ";WITH c AS (SELECT 1 a) SELECT 'Secret'", "PRINT 'Secret'", "-- don't\nSELECT 1 WHERE n = 'Secret'", "SELECT 1 WHERE n = 'Secret", "SELECT ARRAY['Secret']"]) assert.doesNotMatch(q(sql), /Secret/, sql);
+  assert.equal(q("-- don't\nSELECT 'x'"), "-- don't\nSELECT '?'");
+  assert.deepEqual(r.redactSqlLiterals({ params: { x: 'plain' }, path: 'a' }), { params: { x: 'plain' }, path: 'a' }, 'no query: not bound values');
 });
 
 test('SQL-aware rename leaves literals, comments and params values alone; every alias is unique', () => {

@@ -17,7 +17,7 @@ Every database read or write goes through PeterGuard's MCP tools (`mssql_query`,
 ## How it works
 Each agent's MCP entry becomes `node <root>/proxy.mjs <server>`. The proxy starts the real server from `config.json`, logs every `tools/call` (args + result), masks everything the server sends towards the AI (results, errors, notifications, stderr; by JSON key, table column and regex), and for the SQL server adds tools:
 - `mgr_list_sql_servers` — profiles and which is active
-- `mgr_switch_sql_server {profile}` — switch server/database for this session only
+- `mgr_switch_sql_server {profile}` — switch server/database for this session only; needs the user's approval like any other call
 
 ## Commands (run in the code folder)
 | Task | Command |

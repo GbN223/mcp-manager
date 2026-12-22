@@ -102,17 +102,20 @@ three-part names are not covered. Decode knows these names too: they are cached 
 
 **Call logs** (`~/.mcp-manager/logs/`): local JSONL files, plaintext (owner-only on POSIX) and not part of the
 encrypted vault. They store results and arguments after masking, with SQL string-literal values in logged SQL
-replaced by `'?'` (tokens and query structure stay for auditing).
+and bound parameter values replaced by `'?'` (tokens and query structure stay for auditing). Values in double quotes and numbers
+written into the SQL text stay.
 
 ## Call guard
 Settings in the Approvals tab (`policy` in config.json); running proxies apply changes within ~1 s.
 - **Policy**: rules `server | tool | allow|ask|deny` (`*` = any; server+tool beats server+`*` beats `*`+tool). Without a rule, metadata tools the server marks `readOnlyHint` (e.g. `list_tables`, `describe_table`) are allowed and every other tool gets `writes` (default `ask`). The hint is not trusted for any call that carries a query/sql/statement/command text: every SQL query call asks.
-- **Held calls**: an `ask` call is not run until you decide it. On Windows local mode a native dialog opens for that exact call; managed mode decides only in the Approvals tab. Approval is never delegated to MCP elicitation (the agent could answer it itself). The agent is told to ask you, and retries the exact call within 10 minutes. Choices:
+- **Held calls**: an `ask` call is not run until you decide it. On Windows local mode a native dialog opens for that exact call, shown in full (Enter and Esc deny; calls over 100 000 characters are decided in the Approvals tab); managed mode decides only in the Approvals tab. Approval is never delegated to MCP elicitation (the agent could answer it itself). The agent is told to ask you, and retries the exact call within 10 minutes. Choices:
   - *Approve once*: that exact call (same arguments).
-  - *Same kind, this session*: later calls of that tool whose arguments have the same shape — query/sql/statement/command text with literals, comments and spacing ignored (`WHERE id = 5` ≈ `WHERE id = 7`), other values by type only.
-  - *All from this session*: every `ask` call of that server from that agent session.
+  - *Same kind, this session*: later calls of that tool whose arguments have the same shape — SQL text with literals and spacing ignored (`WHERE id = 5` ≈ `WHERE id = 7`), other values by type only. Only plain SELECT/INSERT/UPDATE/DELETE/MERGE text is reduced to a shape; dynamic SQL (`EXEC`, `sp_…`), SQL with comments, backslashes, `$` or `#`, shell commands and scripts cover only the exact same arguments.
+  - *All from this session*: every `ask` call of that server from that agent session, except switching the SQL profile.
   - *Deny*.
+  Approvals hold only for the SQL profile they were given on, and `mgr_switch_sql_server` to another profile goes through the policy like any call (allow it with a rule `sql-server | mgr_switch_sql_server | allow`).
   Session approvals end with the session; while it runs, the Approvals tab lists them (*Session approvals*) with *Revoke* per kind and *Revoke all*: the session is asked again on its next call. `session-approval` events show in the call log.
+- **Protocol**: JSON-RPC batches, a `tools/call` without an id and a request id that is still in use are refused, since the guard and masking work per request.
 - **Tool catalog**: `tools/list` is never hidden or put up for approval; only tool calls are gated.
 - **Validation**: arguments that do not match the tool's `inputSchema` are refused before the server sees them.
 State: `~/.mcp-manager/guard/` (`approvals/`, `sessions/`, `catalog/<server>.json`).

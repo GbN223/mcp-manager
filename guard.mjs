@@ -75,56 +75,95 @@ export function validatePolicy(p) {
 
 // ---------- call kind ----------
 const SQL_KEY_RE = /query|sql|statement|command/i;
-/** SQL text with literals and spacing removed: `WHERE id = 5` and `WHERE id = 7` are the same kind. */
-export const sqlShape = (s) => s
-  .replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, ' ')
-  .replace(/N?'(?:[^']|'')*'/g, '?')
-  .replace(/\b0x[0-9a-f]+\b|\b\d+(?:\.\d+)?\b/gi, '?')
-  .replace(/\(\s*\?(?:\s*,\s*\?)*\s*\)/g, '(?)')
-  .replace(/\s+/g, ' ').trim().toLowerCase();
-const shape = (v, key = '') => {
-  if (typeof v === 'string') return SQL_KEY_RE.test(key) ? sqlShape(v) : 's';
-  if (Array.isArray(v)) return v.map((x) => shape(x, key));
-  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, shape(x, k)]));
-  return typeof v;
-};
+// Arguments that are programs in some other language: never reduced to a shape.
+const CODE_KEY_RE = /code|cmd|script(?!ion)|pipeline|expression|function|eval/i;
+const SQL_VERB = /^[\s;(]*(?:select|insert|update|delete|merge|with)\b/i;
+// Words that can run text held in a literal or a variable, or reach files and server settings through one.
+const SQL_DYNAMIC = /^(?:exec|execute|sp_\w*|xp_\w*|prepare|declare|do|call|copy|load|bulk|backup|restore|create|alter|grant|revoke|deny|outfile|dumpfile|attach|pragma|vacuum|waitfor|shutdown)$/i;
+// Words that may stand before "(" without making it a function call.
+const NOT_CALL = /^(?:in|values|and|or|not|where|on|as|any|some|all|exists|select|distinct|from|join|apply|using|when|then|else|case|by|having|union|except|intersect|between|like|set|over|top|limit|offset|with|returning|output)$/i;
+const SQL_LEX = /\s+|N?'(?:[^']|'')*'|"[^"]*"|\[[^\]]*\]|`[^`]*`|0x[0-9a-f]+|\d+(?:\.\d+)?|[\p{L}_@][\p{L}\p{N}_@]*|./giuy;
 /**
- * Kind of a call: the tool plus the shape of its arguments. Query-like arguments (query, sql, statement, command)
- * keep their text without literals; other values keep only their type.
+ * SQL text with literals and spacing removed (`WHERE id = 5` and `WHERE id = 7` are the same shape), or null
+ * when that is not certain to be safe: comments, escapes and quoting that database dialects read differently,
+ * dynamic SQL, or anything that is not plain DML. String literals passed to a function are kept, since a
+ * function may run them (dblink, OPENQUERY…).
  */
-export const callKind = (tool, args) => fingerprint([tool, shape(args ?? {})]);
+export function sqlShape(sql) {
+  if (!SQL_VERB.test(sql) || /[\\$\u0001]/.test(sql)) return null;
+  const out = [];
+  const calls = []; // open parentheses: true for a function call
+  let prev = '';
+  for (const [t] of sql.matchAll(SQL_LEX)) {
+    if (!t.trim()) { if (prev === '-' || prev === '/') prev = ''; continue; }
+    if ((t === '-' && prev === '-') || (t === '*' && prev === '/')) return null; // comment
+    if (/^['"[`#]$/.test(t)) return null; // unterminated quote, MySQL comment or temp table
+    if (/^["[`]/.test(t) && /['"`;#[\]]|--|\/\*/.test(t.slice(1, -1))) return null;
+    if (SQL_DYNAMIC.test(/^["[`]/.test(t) ? t.slice(1, -1) : t)) return null;
+    if (t === '(') calls.push(/^["[`]/.test(prev) || (/^[\p{L}_@]/u.test(prev) && !NOT_CALL.test(prev)));
+    else if (t === ')') calls.pop();
+    if (/^N?'/i.test(t)) out.push(calls.includes(true) ? t : '\u0001s');
+    else if (/^\d/.test(t)) out.push('\u0001n');
+    else out.push(/^["[`]/.test(t) ? t : t.toLowerCase());
+    prev = t;
+  }
+  return out.join(' ').replace(/\( \u0001[sn](?: , \u0001[sn])* \)/g, '(\u0001)');
+}
+/**
+ * Kind of a call: the tool, the SQL profile it runs on and the shape of its arguments. SQL arguments keep their
+ * text without literals; other values keep only their type. When a query, command or script cannot be reduced
+ * safely (see sqlShape), the kind covers only these exact arguments.
+ */
+export function callKind(tool, args, profile) {
+  let exact = false;
+  const shape = (v, mode) => {
+    if (typeof v === 'string') {
+      if (!mode) return 's';
+      const s = mode === 'sql' ? sqlShape(v) : null;
+      if (s === null) exact = true;
+      return s;
+    }
+    if (Array.isArray(v)) return v.map((x) => shape(x, mode));
+    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, shape(x, SQL_KEY_RE.test(k) ? 'sql' : CODE_KEY_RE.test(k) ? 'code' : mode)]));
+    return typeof v;
+  };
+  const s = shape(args ?? {}, null);
+  return fingerprint(exact ? [tool, profile ?? null, 'exact', args] : [tool, profile ?? null, 'shape', s]);
+}
 
 // Server-provided readOnlyHint is not authoritative for SQL text: every query call (SELECT or writes) asks.
 export const hasSqlText = (args) => Object.entries(args ?? {}).some(([k, v]) => SQL_KEY_RE.test(k) && typeof v === 'string' && v.trim() !== '');
 
 // ---------- held calls ----------
 /**
- * Gate for a call the policy says to ask about. The exact call (server, tool, arguments) is held until
+ * Gate for a call the policy says to ask about. The exact call (server, tool, arguments, SQL `profile`) is held until
  * the owner decides it on the dashboard; the client is told to retry, and the retry consumes the decision.
  * `shownArgs` (masked) is what the dashboard shows; `session` names the asking agent session.
  * Returns { state: 'approved' | 'denied' | 'held', id, scope } (scope: how far an approval reaches).
  */
-export function checkApproval(server, tool, args, shownArgs, session) {
-  const id = fingerprint([server, tool, args ?? {}]);
+export function checkApproval(server, tool, args, shownArgs, session, profile) {
+  const id = fingerprint([server, tool, args ?? {}, profile ?? null]);
   const file = path.join(APPROVALS_DIR, `${id}.json`);
   const rec = readJson(file);
   const now = Date.now();
   if (rec?.status === 'approved' && now - Date.parse(rec.decidedAt) <= APPROVED_FOR_MS) {
     const claimed = `${file}.used-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
     try { fs.renameSync(file, claimed); } catch (e) { if (e.code === 'ENOENT') return { state: 'held', id }; throw e; }
+    fs.rmSync(claimed, { force: true }); // the rename claimed it for this process; its arguments must not stay on disk
     return { state: 'approved', id, scope: rec.scope || 'once' };
   }
   if (rec?.status === 'denied') { fs.rmSync(file, { force: true }); return { state: 'denied', id }; }
-  if (rec?.status !== 'pending') writeJson(file, { id, server, tool, args: shownArgs, session, status: 'pending', ts: new Date(now).toISOString() });
+  if (rec?.status !== 'pending') writeJson(file, { id, server, tool, args: shownArgs, session, profile, status: 'pending', ts: new Date(now).toISOString() });
   return { state: 'held', id };
 }
 
-/** Held calls, newest first; stale ones (unanswered for a day, approvals never used) are removed. */
+/** Held calls, newest first; stale ones (unanswered for a day, approvals never used, used leftovers) are removed. */
 export function listApprovals() {
   if (!fs.existsSync(APPROVALS_DIR)) return [];
   const out = [];
   const now = Date.now();
   for (const f of fs.readdirSync(APPROVALS_DIR)) {
+    if (f.includes('.json.used-')) { fs.rmSync(path.join(APPROVALS_DIR, f), { force: true }); continue; }
     if (!f.endsWith('.json')) continue;
     const file = path.join(APPROVALS_DIR, f);
     const r = readJson(file);
@@ -165,7 +204,8 @@ export function sessionGrants(server, session) {
       else g.kinds[kind] = { tool, sample, ts: new Date().toISOString() };
       writeJson(file, g);
     },
-    covers(kind) { const g = readJson(file); return !!g && (g.all || !!g.kinds?.[kind]); },
+    /** `all: false`: only an approval of this very kind counts, not "every call". */
+    covers(kind, { all = true } = {}) { const g = readJson(file); return !!g && ((all && g.all) || !!g.kinds?.[kind]); },
     drop: () => fs.rmSync(file, { force: true }),
   };
 }
