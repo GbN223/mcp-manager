@@ -245,7 +245,7 @@ refused, with a message telling the agent to use the MCP tools, when it
 - runs a database client (`sqlcmd`, `osql`, `bcp`, `sqlpackage`, `psql`, `mysql`, `mongosh`, `sqlite3`…) or
   `Invoke-Sqlcmd` / `SqlConnection` / `System.Data.SqlClient`;
 - loads a database driver inline (`node -e "require('mssql')"`, `python -c "import pyodbc"`) or in a script it runs
-  (the script named in the command is read and checked);
+  (the script named in the command is read and checked, also behind a quoted path or a `cd`);
 - carries a connection string (`Server=…;Database=…`, `mssql://user@…`);
 - reaches PeterGuard's secrets (`dashboard.mjs run|secrets|import-env`, `vault.mjs`, `secrets.enc`);
 - edits the guard's own hook files.

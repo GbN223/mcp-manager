@@ -28,14 +28,25 @@ const FILE_TOOL = /^(write|edit|multiedit|multi_edit|notebookedit|apply_patch|as
 const CLIENT = /(?:^|[\s;&|(`'"\\/])(sqlcmd|osql|isql|bcp|sqlpackage|mssql-cli|usql|psql|pg_dump|pg_restore|mysql|mysqldump|mariadb|mongosh|mongo|mongoexport|sqlite3|duckdb)(?:\.exe)?(?=$|[\s;&|)`'"])/im;
 const POWERSHELL = /\b(Invoke-Sqlcmd|Invoke-DbaQuery|Connect-DbaInstance|Get-DbaDatabase)\b|System\.Data\.(SqlClient|Odbc|OleDb)|Microsoft\.Data\.SqlClient|\b(SqlConnection|OdbcConnection|OleDbConnection)\b/i;
 const DRIVER_JS = /(?:require\s*\(|import\s*\(|\bfrom)\s*['"`](mssql|tedious|msnodesqlv8|pg|postgres|mysql2?|mariadb|mongodb|mongoose|better-sqlite3|sqlite3|knex|sequelize|typeorm|@prisma\/client|odbc)(?:\/[^'"`]*)?['"`]/;
-const DRIVER_PY = /(?:^|[\s;('"`])(?:import|from)\s+(pyodbc|pymssql|psycopg2?|pymysql|MySQLdb|mysql\.connector|pymongo|sqlite3|sqlalchemy|aioodbc|asyncpg|duckdb)\b/m;
+// `from X`, `import a, b as c, X`, `__import__('X')`, `importlib.import_module('X')`.
+const DRIVER_PY = /(?:(?:^|[\s;('"`])(?:from\s+|import\s+(?:[\w.]+(?:\s+as\s+\w+)?\s*,\s*)*)|\b(?:__import__|import_module)\s*\(\s*['"])(pyodbc|pymssql|psycopg2?|pymysql|MySQLdb|mysql\.connector|pymongo|sqlite3|sqlalchemy|aioodbc|asyncpg|duckdb)\b/m;
 const CONN_STRING = /\b(Data Source|Server|Host|Address)\s*=\s*[^;'"]+;[^'"\n]*\b(Initial Catalog|Database|User ID|Uid|Integrated Security|Trusted_Connection)\s*=/i;
 const CONN_URL = /\b(mssql|sqlserver|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?):\/\/[^\s'"]*@/i;
 // PeterGuard internals that hand out credentials, and the guard's own files.
 const MANAGER = /dashboard\.mjs["']?\s+(run|secrets|import-env)\b|\b(vault|integrity|secrets-migrate)\.mjs\b|secrets\.enc|config\.trusted\.json|dashboard\.token/i;
 const GUARD_FILES = /dbguard|\.claude[\\/]+settings(\.local)?\.json|\.codex[\\/]+(hooks\.json|config\.toml)/i;
 
-const SCRIPT = /[^\s'"`;&|()<>]+\.(?:mjs|cjs|js|ts|py|ps1|psm1|cmd|bat|sh)\b/gi;
+// A script is named by a bare token or by a quoted path, which may hold spaces. Both are tried.
+const SCRIPT_EXT = '(?:mjs|cjs|js|ts|py|ps1|psm1|cmd|bat|sh)';
+const SCRIPTS = [
+  new RegExp(`[^\\s'"\`;&|()<>]+\\.${SCRIPT_EXT}\\b`, 'gi'),
+  new RegExp(`(?<=")[^"\\n]+\\.${SCRIPT_EXT}(?=")`, 'gi'),
+  new RegExp(`(?<=')[^'\\n]+\\.${SCRIPT_EXT}(?=')`, 'gi'),
+];
+// `cd x && python y.py`: y.py lives in x.
+const CHDIR = /(?:^|[;&|\n("'`]\s*|\bos\.)(?:cd|chdir|pushd|Set-Location|sl)(?:\s+(?:\/d\s+|-(?:Literal)?Path\s+)?|\s*\(\s*r?)(?:"([^"\n]+)"|'([^'\n]+)'|([^\s;&|()"'`]+))/gim;
+// Files named inside a patch-style edit input (omp `edit`, `apply_patch`).
+const PATCH_FILE = /^(?:@@:open |\*\*\* (?:Add|Update|Delete) File: |\*\*\* Move to: |\[)([^\n\]#]+)/gm;
 const SCRIPT_MAX = 512 * 1024;
 
 /** Reason a text that will run is refused, or null. `scripts` also checks client names (shell scripts). */
@@ -48,10 +59,19 @@ function scan(text, { clients = true } = {}) {
   return null;
 }
 
+/** `~`, `$HOME` and Git Bash `/c/…` spellings, as the shell would read them. */
+function expand(p) {
+  const s = p.replace(/^(~|\$HOME|\$\{HOME\}|\$env:USERPROFILE|%USERPROFILE%)(?=$|[\\/])/i, () => os.homedir());
+  return process.platform === 'win32' ? s.replace(/^\/([a-z])(?=\/|$)/i, '$1:') : s;
+}
+
 /** Scripts named in a command: their source is what runs, so it is checked too (one level, no imports). */
 function scanScripts(text, cwd) {
-  for (const m of text.matchAll(SCRIPT)) {
-    const f = path.resolve(cwd, m[0].replace(/^~(?=[\\/])/, os.homedir()));
+  const dirs = [cwd];
+  for (const m of text.matchAll(CHDIR)) dirs.push(path.resolve(dirs.at(-1), expand(m[1] ?? m[2] ?? m[3])));
+  const names = new Set(SCRIPTS.flatMap((re) => text.match(re) ?? []));
+  for (const [name, dir] of [...names].flatMap((n) => dirs.map((d) => [n, d]))) {
+    const f = path.resolve(dir, expand(name));
     let src;
     try {
       const st = fs.statSync(f);
@@ -60,7 +80,7 @@ function scanScripts(text, cwd) {
     } catch { continue; }
     const shellLike = /\.(ps1|psm1|cmd|bat|sh)$/i.test(f);
     const why = scan(src, { clients: shellLike }) || (MANAGER.test(src) ? 'reaches PeterGuard secrets' : null);
-    if (why) return `script ${m[0]} ${why}`;
+    if (why) return `script ${name} ${why}`;
   }
   return null;
 }
@@ -75,7 +95,8 @@ const strings = (v, out = []) => {
 /** Returns the refusal message for one tool call, or null to let it run. */
 export function checkToolUse({ tool = '', input = {}, cwd = process.cwd() } = {}) {
   if (FILE_TOOL.test(tool)) {
-    const target = strings([input?.file_path, input?.path, input?.filePath, input?.notebook_path]).join('\n');
+    const patched = strings([input?.input, input?.patch]).flatMap((s) => [...s.matchAll(PATCH_FILE)].map((m) => m[1]));
+    const target = strings([input?.file_path, input?.path, input?.filePath, input?.notebook_path, patched]).join('\n');
     return target && GUARD_FILES.test(target) ? `${MESSAGE}\nRefused: edits the DB guard's hook files.` : null;
   }
   if (!COMMAND_TOOL.test(tool)) return null;
@@ -84,7 +105,7 @@ export function checkToolUse({ tool = '', input = {}, cwd = process.cwd() } = {}
   let why = null;
   if (MANAGER.test(text)) why = 'reaches PeterGuard secrets (run/secrets/vault)';
   else if (GUARD_FILES.test(text)) why = 'touches the DB guard\'s hook files';
-  else why = scan(text) || scanScripts(text, cwd);
+  else why = scan(text) || scanScripts(text, path.resolve(cwd, typeof input?.cwd === 'string' ? expand(input.cwd) : ''));
   return why ? `${MESSAGE}\nRefused: ${why}.` : null;
 }
 

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { checkToolUse, guardInstalled, installGuard, uninstallGuard } from '../dbguard.mjs';
 
-const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-dbguard-'));
+const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-hooktest-'));
 after(() => fs.rmSync(HOME, { recursive: true, force: true }));
 const bash = (command, cwd = HOME) => checkToolUse({ tool: 'Bash', input: { command }, cwd });
 
@@ -34,6 +34,24 @@ test('a script named in the command is checked: driver inside it is refused, pla
   assert.equal(bash('node ok.mjs'), null);
 });
 
+test('a script is found through a quoted path with spaces, cd, the tool cwd and eval code', () => {
+  const dir = path.join(HOME, 'One Drive - x', 'WC-1');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'Run Test.py'), 'import os, sys, pyodbc\n');
+  fs.writeFileSync(path.join(dir, 'run.py'), "db = __import__('pyodbc')\n");
+  const full = path.join(dir, 'run.py');
+  for (const cmd of [
+    `python "${full}"`,
+    `python '${path.join(dir, 'Run Test.py')}' --x`,
+    `bash -c "python '${full}'"`,
+    'cd "One Drive - x/WC-1" && python run.py',
+    "cd 'One Drive - x'; cd WC-1; python run.py",
+    'Set-Location -Path "One Drive - x\\WC-1"; python "Run Test.py"',
+  ]) assert.match(bash(cmd) ?? '', /loads a database driver \(pyodbc\)/, cmd);
+  assert.match(checkToolUse({ tool: 'bash', input: { command: 'python run.py', cwd: dir }, cwd: HOME }) ?? '', /pyodbc/);
+  assert.match(checkToolUse({ tool: 'eval', input: { code: `os.chdir(r"${dir}")\nsh("python run.py")` }, cwd: HOME }) ?? '', /pyodbc/);
+});
+
 test('ordinary commands, MCP tool commands and file tools pass', () => {
   for (const cmd of ['git status', 'npm test', 'mcp__sqlserver_mssql_query -j \'{"query":"SELECT TOP 10 * FROM core.Observation"}\'']) assert.equal(bash(cmd), null, cmd);
   assert.equal(checkToolUse({ tool: 'Write', input: { file_path: 'notes.md', content: 'run sqlcmd -S x' } }), null);
@@ -44,6 +62,9 @@ test('eval code with a driver and edits to the hook files are refused', () => {
   assert.match(checkToolUse({ tool: 'eval', input: { language: 'py', code: 'import pyodbc\n' } }), /pyodbc/);
   assert.match(checkToolUse({ tool: 'Edit', input: { file_path: path.join(HOME, '.claude', 'settings.json') } }), /hook files/);
   assert.match(bash('rm ~/.omp/agent/extensions/mcp-manager-dbguard.ts'), /hook files/);
+  const patch = '@@:open ~/.omp/agent/extensions/mcp-manager-dbguard.ts\n@@:find\na\n@@:rep\nb';
+  assert.match(checkToolUse({ tool: 'edit', input: { input: patch } }) ?? '', /hook files/);
+  assert.equal(checkToolUse({ tool: 'edit', input: { input: '@@:open notes.md\n@@:find\ndbguard\n@@:rep\nx' } }), null);
 });
 
 test('install keeps other hooks, uninstall removes only ours; the hook process blocks with exit 2', () => {
