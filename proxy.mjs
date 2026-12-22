@@ -12,8 +12,9 @@ import { writeLog } from './logs.mjs';
 import { trustedConfig, TAMPERED_MESSAGE } from './integrity.mjs';
 import { maskData } from './mask.mjs';
 import { DATABASES_SQL, hideAllLines, hideNames, pruneProfileNames, realNamesIn, redactSqlLiterals, removeProfileNames, revealArgs, revealNames, saveProfileNames, schemaNamesSql } from './rename.mjs';
-import { argsError, callKind, checkApproval, decide, decideApproval, fingerprint, sessionGrants } from './guard.mjs';
+import { approvalState, argsError, callKind, checkApproval, decide, decideApproval, fingerprint, offerInAgent, sessionGrants, withdrawApproval } from './guard.mjs';
 import { askNative } from './approval-dialog.mjs';
+import { agentUiOpen, approvalText, fitsInAgent } from './omp-approval.mjs';
 import { readSecrets, refId, serverEnv, setVaultActor, vaultLocked, LOCKED_MESSAGE, SECRETS_PATH } from './vault.mjs';
 import { maybeBridge } from './boundary-client.mjs';
 
@@ -285,6 +286,25 @@ function askInAgent(tool, shownArgs) {
   });
 }
 
+const IN_AGENT_WAIT_MS = 5 * 60_000; // below omp's 10 min deadline for a tool call
+const heldInAgent = new Map(); // client call id -> { approvalId, cancelled }
+const canAskInAgent = (shown) => initReq?.params?.clientInfo?.name === 'omp-coding-agent' && agentUiOpen() && fitsInAgent(approvalText(shown));
+
+/** Waits for the decision made in omp's dialog. False: the client dropped the call, so it must not run. */
+async function waitForAgent(callId, approvalId) {
+  const held = { approvalId, cancelled: false };
+  heldInAgent.set(callId, held);
+  offerInAgent(approvalId, process.pid);
+  const end = Date.now() + IN_AGENT_WAIT_MS;
+  while (!held.cancelled && Date.now() < end && approvalState(approvalId)?.status === 'pending' && agentUiOpen()) {
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  heldInAgent.delete(callId);
+  if (held.cancelled) withdrawApproval(approvalId);
+  else offerInAgent(approvalId, null);
+  return !held.cancelled;
+}
+
 /** True when the call may go to the server; otherwise it has been answered here and never reaches it. */
 async function guardCall(msg) {
   const tool = msg.params?.name, args = msg.params?.arguments ?? {};
@@ -305,9 +325,15 @@ async function guardCall(msg) {
   if (pol.yolo === true && pol.securityMode === 'local') return true;
   const shown = maskData(args, cfg.mask);
   let a = checkApproval(NAME, tool, args, shown, session, profile);
-  // Approval must never be delegated to the MCP client. In local mode use a native
-  // Windows dialog so the user need not leave the agent window; managed mode remains dashboard-only.
-  if (a.state === 'held' && pol.nativeApproval !== false && process.env.MCP_MANAGER_NO_NATIVE_APPROVAL !== '1' && process.platform === 'win32' && pol.securityMode !== 'managed') {
+  // Approval must never be delegated to the MCP client (elicitation). In local mode omp's extension asks in its
+  // own UI; otherwise a native Windows dialog. Managed mode remains dashboard-only.
+  if (a.state === 'held' && pol.securityMode === 'local' && canAskInAgent(shown)) {
+    if (!(await waitForAgent(msg.id, a.id))) {
+      inFlight.delete(String(msg.id));
+      return false;
+    }
+    a = checkApproval(NAME, tool, args, shown, session, profile);
+  } else if (a.state === 'held' && pol.nativeApproval !== false && process.env.MCP_MANAGER_NO_NATIVE_APPROVAL !== '1' && process.platform === 'win32' && pol.securityMode !== 'managed') {
     const verdict = askNative(`PeterGuard approval · ${NAME}${profile ? ` [${profile}]` : ''} / ${tool}`, JSON.stringify(shown, null, 2));
     if (verdict) {
       decideApproval(a.id, verdict === 'deny' ? 'deny' : 'approve', verdict === 'kind' ? 'kind' : 'once');
@@ -487,6 +513,10 @@ function onClientLine(line) {
     return send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: `PeterGuard: ${bad}` } });
   }
   if (msg.method && msg.id !== undefined) inFlight.add(String(msg.id));
+  if (msg.method === 'notifications/cancelled') {
+    const held = heldInAgent.get(msg.params?.requestId);
+    if (held) held.cancelled = true;
+  }
   if (!msg.method && elicits.has(msg.id)) { elicits.delete(msg.id); return log({ dir: 'event', event: 'elicitation-blocked', id: msg.id }); }
   if (isSql && msg.method === 'tools/call' && SQL_TOOLS.some((t) => t.name === msg.params?.name)) return void handleSqlTool(msg).catch((e) => refuse(msg, 'error', `PeterGuard could not run this call (${e.message}).`));
   if (msg.method && msg.params && msg.method !== 'tools/call') {
@@ -599,6 +629,7 @@ fs.watchFile(SECRETS_PATH, { interval: 1000 }, onConfigChange);
 
 readline.createInterface({ input: process.stdin }).on('line', onClientLine).on('close', () => {
   grants.drop();
+  for (const held of heldInAgent.values()) withdrawApproval(held.approvalId);
   if (child?.pid && process.platform === 'win32') spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
   else child?.kill();
   process.exit(0);

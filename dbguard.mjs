@@ -34,7 +34,7 @@ const CONN_STRING = /\b(Data Source|Server|Host|Address)\s*=\s*[^;'"]+;[^'"\n]*\
 const CONN_URL = /\b(mssql|sqlserver|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?):\/\/[^\s'"]*@/i;
 // PeterGuard internals that hand out credentials, and the guard's own files.
 const MANAGER = /dashboard\.mjs["']?\s+(run|secrets|import-env)\b|\b(vault|integrity|secrets-migrate)\.mjs\b|secrets\.enc|config\.trusted\.json|dashboard\.token/i;
-const GUARD_FILES = /dbguard|\.claude[\\/]+settings(\.local)?\.json|\.codex[\\/]+(hooks\.json|config\.toml)/i;
+const GUARD_FILES = /dbguard|omp-approval\.mjs|mcp-manager-approval|\.claude[\\/]+settings(\.local)?\.json|\.codex[\\/]+(hooks\.json|config\.toml)/i;
 
 // A script is named by a bare token or by a quoted path, which may hold spaces. Both are tried.
 const SCRIPT_EXT = '(?:mjs|cjs|js|ts|py|ps1|psm1|cmd|bat|sh)';

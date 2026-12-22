@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { parseArgs, parseEnv } from 'node:util';
 import { loadConfig, serverSpec, redactEnv, spawnCommand, readHidden, SECRET_RE, UNSAFE_KEYS, DIR_MODE, FILE_MODE, ROOT, DATA_DIR, STATE_DIR, CONFIG_PATH } from './lib.mjs';
 import { LOG_DIR, LOG_KEY_ID, logDay, logFile, openLine } from './logs.mjs';
@@ -25,7 +26,7 @@ import { accessOf, buildDbServer, dbCatalog, dbTypeOf, profileWithAccess, withAc
 import { AGENT_ROOT, BOUNDARY_ACTIVE, BOUNDARY_APPLICABLE, DEPLOYED, boundaryEnabled, currentApp, isElevated, relaunchElevated } from './boundary-meta.mjs';
 import { PASSPHRASE_NEEDED, applyUpdate, boundaryStatus, brokerOptions, disableBoundary, enableBoundary, ensureBroker, hasPassphrase, openDashboardMedium, openProtectedBrowser, openUrlMedium, pruneApps, removeProtected, runInApp, serverPath, spawnApp } from './boundary.mjs';
 import { appOutdated, review } from './boundary-review.mjs';
-import { writeUserFile } from './user-files.mjs';
+import { removeUserFile, writeUserFile } from './user-files.mjs';
 
 // The API needs this token: the loopback port is reachable by every local program and user, not only the browser.
 const TOKEN_FILE = path.join(STATE_DIR, 'dashboard.token');
@@ -232,14 +233,22 @@ export function install(id, { exclusive = false } = {}) {
   const set = {};
   const remove = [];
   for (const [n, s] of Object.entries(c.servers)) {
-    if (s.agents?.includes(id)) set[n] = { command: 'node', args: [PROXY, n], timeout: s.timeout, codexExtra: s.codexExtra };
+    // omp's tool-call deadline must leave the user time to answer the approval shown inside omp.
+    const timeout = id === 'omp' && s.timeout ? Math.max(s.timeout, OMP_MIN_TIMEOUT_MS) : s.timeout;
+    if (s.agents?.includes(id)) set[n] = { command: 'node', args: [PROXY, n], timeout, codexExtra: s.codexExtra };
     else if (isProxied(current[n])) remove.push(n);
   }
   // Exclusive: the agent keeps only MCP Manager's entries.
   if (exclusive) for (const n of Object.keys(current)) if (!set[n] && !remove.includes(n)) remove.push(n);
   a.write(set, remove);
+  if (id === 'omp') writeUserFile(ompApprovalExtension(), `export { default } from ${JSON.stringify(pathToFileURL(path.join(AGENT_ROOT, 'omp-approval.mjs')).href)};\n`);
   return Object.keys(set).filter((n) => isProxied(set[n]));
 }
+
+const OMP_MIN_TIMEOUT_MS = 6 * 60_000; // above the proxy's 5 min wait for that approval
+
+/** The omp extension that shows held calls inside omp (omp-approval.mjs). */
+const ompApprovalExtension = () => path.join(path.dirname(agentById('omp').skillsDir), 'extensions', 'mcp-manager-approval.ts');
 
 /** Restore original commands for servers this agent runs through the proxy. */
 export function uninstall(id) {
@@ -249,6 +258,7 @@ export function uninstall(id) {
   // A remote server has no command of its own to restore; its proxied entry stays.
   for (const [n, s] of Object.entries(a.read())) if (isProxied(s) && c.servers[n] && !c.servers[n].url) set[n] = originalSpec(c.servers[n]);
   a.write(set);
+  if (id === 'omp') removeUserFile(ompApprovalExtension());
   return Object.keys(set);
 }
 

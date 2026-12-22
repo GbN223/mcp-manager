@@ -12,6 +12,7 @@ import { describeReport, maskerFor } from '../../mask.mjs';
 import { describeTable, executeQuery, listTables } from './database.mjs';
 
 const MAX_ROWS_DISPLAY = 100;
+const MAX_RESULT_SETS = 20;
 const CHARACTER_LIMIT = 25000;
 const JSON_CHARACTER_LIMIT = 8_000_000;
 
@@ -52,12 +53,28 @@ function formatAsTable(rows) {
   return `${head}\n${sep}\n${body.join('\n')}`;
 }
 
+/** Cuts each result set to the row limit and masks it on its own columns; `note` covers all of them. */
+function prepare(resultSets, limit, m) {
+  const report = { columns: {}, valueHits: 0 };
+  const sets = resultSets.slice(0, MAX_RESULT_SETS).map((all) => {
+    const shown = all.slice(0, limit);
+    const masked = m?.maskRows(shown);
+    if (masked) {
+      Object.assign(report.columns, masked.report.columns);
+      report.valueHits += masked.report.valueHits;
+    }
+    const rows = masked?.rows ?? shown;
+    return { rowCount: all.length, shown: rows.length, rows };
+  });
+  return { sets, note: m ? describeReport(report) : '' };
+}
+
 const server = new McpServer({ name: 'sql-server-mcp', version: '2.0.0' });
 
 server.registerTool('execute_sql_query', {
   description:
     'Execute a T-SQL batch on the SQL Server database (any statement: SELECT, DML, DDL, EXEC). ' +
-    'Returns the first result set; statements without one report rows affected. ' +
+    `Returns every result set of the batch, in order (at most ${MAX_RESULT_SETS}); a batch without one reports rows affected. ` +
     'Pass literals through `params` (named @parameters). ' +
     'Sensitive values (emails, phones, names, addresses, IDs, card numbers, secrets) come back as tokens such as ' +
     '`EMAIL_1a2b3c4d5e6f7a8b`: equal input gives an equal token, so compare and group on them, and filter on raw values in SQL.',
@@ -69,20 +86,32 @@ server.registerTool('execute_sql_query', {
     const { query, params, limit, format } = ExecuteQuerySchema.parse(args);
     const asJson = format === 'json';
     const result = await executeQuery(query, params);
-    const shown = result.rows.slice(0, limit || (asJson ? 50000 : MAX_ROWS_DISPLAY));
-    const masked = m?.maskRows(shown);
-    const rows = masked?.rows ?? shown;
-    const note = masked ? describeReport(masked.report) : '';
+    const total = result.resultSets.length;
+    const { sets, note } = prepare(result.resultSets, limit || (asJson ? 50000 : MAX_ROWS_DISPLAY), m);
+    const omitted = total > sets.length ? `${total - sets.length} more result set(s) not shown.` : '';
     if (asJson) {
-      const payload = JSON.stringify({ rowCount: result.rowCount, shown: rows.length, rowsAffected: result.rowsAffected, ...(note && { masked: note }), rows });
+      // One result set (or none) keeps the flat shape that callers read `rows` from.
+      const { rowCount = 0, shown = 0, rows = [] } = sets[0] ?? {};
+      const payload = JSON.stringify({
+        ...(total > 1 ? { resultSetCount: total } : { rowCount, shown }),
+        rowsAffected: result.rowsAffected,
+        ...(note && { masked: note }),
+        ...(total > 1 ? { resultSets: sets } : { rows }),
+      });
       return { content: [{ type: 'text', text: truncate(payload, JSON_CHARACTER_LIMIT) }] };
     }
-    if (!result.hasResultSet) return { content: [{ type: 'text', text: `No result set. Rows affected: ${result.rowsAffected.join(', ') || 0}.` }] };
-    const header = `Returned ${result.rowCount} row(s). Showing ${rows.length} row(s).`;
+    if (!total) return { content: [{ type: 'text', text: `No result set. Rows affected: ${result.rowsAffected.join(', ') || 0}.` }] };
+    const count = (s) => `Returned ${s.rowCount} row(s). Showing ${s.shown} row(s).`;
+    const header = total > 1 ? [`Returned ${total} result sets.`, omitted, note] : [count(sets[0]), note];
+    // Each set gets its own share of the text budget, so a large one cannot push the later ones out.
+    const budget = Math.floor(CHARACTER_LIMIT / sets.length);
+    const tables = sets.map((s, i) => truncate(`${total > 1 ? `### Result set ${i + 1} of ${total}: ${count(s)}\n` : ''}${formatAsTable(s.rows)}`, budget));
+    const json = total > 1 ? sets.map((s) => s.rows) : sets[0].rows;
+    const size = sets.reduce((n, s) => n + s.shown, 0);
     return {
       content: [
-        { type: 'text', text: truncate(`${note ? `${header}\n${note}` : header}\n\n${formatAsTable(rows)}`, CHARACTER_LIMIT) },
-        { type: 'text', text: `## JSON Output (${rows.length} rows)\n\`\`\`json\n${JSON.stringify(rows, null, 2)}\n\`\`\`` },
+        { type: 'text', text: `${header.filter(Boolean).join('\n')}\n\n${tables.join('\n\n')}` },
+        { type: 'text', text: `## JSON Output (${size} rows)\n\`\`\`json\n${JSON.stringify(json, null, 2)}\n\`\`\`` },
       ],
     };
   } catch (error) {

@@ -62,6 +62,8 @@ test('eval code with a driver and edits to the hook files are refused', () => {
   assert.match(checkToolUse({ tool: 'eval', input: { language: 'py', code: 'import pyodbc\n' } }), /pyodbc/);
   assert.match(checkToolUse({ tool: 'Edit', input: { file_path: path.join(HOME, '.claude', 'settings.json') } }), /hook files/);
   assert.match(bash('rm ~/.omp/agent/extensions/mcp-manager-dbguard.ts'), /hook files/);
+  assert.match(bash('rm ~/.omp/agent/extensions/mcp-manager-approval.ts'), /hook files/);
+  assert.match(checkToolUse({ tool: 'edit', input: { input: '@@:open omp-approval.mjs\n@@:find\na\n@@:rep\nb' } }) ?? '', /hook files/);
   const patch = '@@:open ~/.omp/agent/extensions/mcp-manager-dbguard.ts\n@@:find\na\n@@:rep\nb';
   assert.match(checkToolUse({ tool: 'edit', input: { input: patch } }) ?? '', /hook files/);
   assert.equal(checkToolUse({ tool: 'edit', input: { input: '@@:open notes.md\n@@:find\ndbguard\n@@:rep\nx' } }), null);

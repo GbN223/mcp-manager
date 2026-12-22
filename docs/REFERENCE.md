@@ -62,7 +62,8 @@ For SQL Server, **Databases** on a profile chooses what that one profile reaches
 `DB_PASSWORD` (a vault secret), `DB_DATABASE_NAME`, `DB_ENCRYPT`, `DB_TRUST_SERVER_CERTIFICATE`; keep them in a SQL
 profile to switch servers per session. Encryption is on and server certificates are verified unless
 `DB_TRUST_SERVER_CERTIFICATE=true` (insecure; `doctor` warns when a profile sets that or `DB_ENCRYPT=false`).
-`execute_sql_query` runs the batch as given; the login's grants are the only limit. Live check:
+`execute_sql_query` runs the batch as given; the login's grants are the only limit. It returns every result set of the
+batch (the first 20). Live check:
 `node dashboard.mjs run sql-server -- node test/sql-server.live.mjs`.
 
 ## Masking
@@ -116,7 +117,7 @@ written into the SQL text stay.
 ## Call guard
 Settings in the Approvals tab (`policy` in config.json); running proxies apply changes within ~1 s.
 - **Policy**: rules `server | tool | allow|ask|deny` (`*` = any; server+tool beats server+`*` beats `*`+tool). Without a rule, metadata tools the server marks `readOnlyHint` (e.g. `list_tables`, `describe_table`) are allowed and every other tool gets `writes` (default `ask`). The hint is not trusted for any call that carries a query/sql/statement/command text: every SQL query call asks.
-- **Held calls**: an `ask` call is not run until you decide it. On Windows local mode a native dialog opens for that exact call, shown in full (Enter and Esc deny; calls over 100 000 characters are decided in the Approvals tab); managed mode decides only in the Approvals tab. Approval is never delegated to MCP elicitation (the agent could answer it itself). The agent is told to ask you, and retries the exact call within 10 minutes. Choices:
+- **Held calls**: an `ask` call is not run until you decide it. In Windows local mode, a call from omp is asked inside omp (selector with *Deny* preselected, Esc denies) and runs as soon as you approve it; this needs the extension `~/.omp/agent/extensions/mcp-manager-approval.ts`, written by `install omp`, which also raises shorter server timeouts in omp's `mcp.json` to 6 minutes (restart omp afterwards). The call waits up to 5 minutes, then stays in the Approvals tab. Other agents, omp sessions without a UI and calls over 2 000 characters or 30 lines get a native dialog, shown in full (Enter and Esc deny; calls over 100 000 characters are decided in the Approvals tab); managed mode decides only in the Approvals tab. Approval is never delegated to MCP elicitation (the agent could answer it itself). An agent that is told a call was held asks you, and retries the exact call within 10 minutes. Choices:
   - *Approve once*: that exact call (same arguments).
   - *Same kind, this session*: later calls of that tool whose arguments have the same shape — SQL text with literals and spacing ignored (`WHERE id = 5` ≈ `WHERE id = 7`), other values by type only. Only plain SELECT/INSERT/UPDATE/DELETE/MERGE text is reduced to a shape; dynamic SQL (`EXEC`, `sp_…`), SQL with comments, backslashes, `$` or `#`, shell commands and scripts cover only the exact same arguments.
   - *All from this session*: every `ask` call of that server from that agent session, except switching the SQL profile.
@@ -248,7 +249,7 @@ refused, with a message telling the agent to use the MCP tools, when it
   (the script named in the command is read and checked, also behind a quoted path or a `cd`);
 - carries a connection string (`Server=…;Database=…`, `mssql://user@…`);
 - reaches PeterGuard's secrets (`dashboard.mjs run|secrets|import-env`, `vault.mjs`, `secrets.enc`);
-- edits the guard's own hook files.
+- edits the guard's own hook files, or the omp approval extension (`omp-approval.mjs`, `mcp-manager-approval.ts`).
 
 | Agent | Hook |
 |---|---|

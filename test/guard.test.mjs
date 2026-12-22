@@ -263,6 +263,83 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   assert.doesNotMatch(logged, /"blocked":"quarantine"/);
 });
 
+test('omp approval: the proxy holds the call until omp\'s dialog decides; cancel and long calls do not run', async () => {
+  const { default: ompApproval, approvalText } = await import('../omp-approval.mjs');
+  const server = path.join(HOME, 'omp-server.mjs');
+  const ran = path.join(HOME, 'omp-ran.txt');
+  fs.writeFileSync(ran, '');
+  fs.writeFileSync(server, `import fs from 'node:fs';
+import readline from 'node:readline';
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
+readline.createInterface({ input: process.stdin }).on('line', (l) => {
+  const m = JSON.parse(l);
+  if (m.method === 'tools/call') fs.appendFileSync(${JSON.stringify(ran)}, m.params.arguments.v + '\\n');
+  if (m.id === undefined) return;
+  send({ jsonrpc: '2.0', id: m.id, result: m.method === 'tools/list' ? { tools: [{ name: 'write', inputSchema: { type: 'object' } }] }
+    : m.method === 'tools/call' ? { content: [{ type: 'text', text: 'ran ' + m.params.arguments.v }] }
+    : { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'f', version: '1' } } });
+});`);
+  fs.rmSync(path.join(HOME, 'config.trusted.json'), { force: true });
+  fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({
+    servers: { fake: { command: process.execPath, args: [server] } },
+    policy: { writes: 'ask', rules: [], quarantine: false, validate: true, securityMode: 'local' },
+  }));
+
+  // The extension, with a scripted user.
+  const handlers = {}, timers = new Set(), seen = [];
+  let answer = () => 'Approve this call';
+  const ctx = {
+    hasUI: true,
+    setInterval: (fn, ms) => { const t = setInterval(fn, ms); timers.add(t); return t; },
+    clearTimer: clearInterval,
+    ui: { notify: (m) => assert.fail(m), select: async (title, options, { signal }) => { seen.push({ title, options }); return answer(signal); } },
+  };
+  ompApproval({ on: (name, fn) => { handlers[name] = fn; } });
+  handlers.session_start({}, ctx);
+
+  const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'fake'], { env: { ...process.env, MCP_MANAGER_NO_NATIVE_APPROVAL: '1' }, stdio: ['pipe', 'pipe', 'inherit'] });
+  const got = new Map();
+  readline.createInterface({ input: p.stdout }).on('line', (l) => { const m = JSON.parse(l); got.set(m.id, m); });
+  const tx = (m) => p.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
+  const until = async (f) => { for (let i = 0; i < 500; i++) { const v = f(); if (v) return v; await new Promise((r) => setTimeout(r, 20)); } throw new Error('timed out'); };
+  const reply = (id) => until(() => got.get(id)).then((m) => m.result.content?.[0].text);
+  const call = (id, v) => tx({ id, method: 'tools/call', params: { name: 'write', arguments: { v } } });
+  try {
+    tx({ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'omp-coding-agent', version: '1' } } });
+    await until(() => got.get(1));
+
+    call(2, 'yes');
+    assert.equal(await reply(2), 'ran yes', 'approved in omp: runs without a retry');
+    assert.deepEqual(seen[0].options[0], 'Deny');
+    assert.match(seen[0].title, /fake \/ write\?\n\nv: yes$/);
+
+    answer = () => undefined; // Esc
+    call(3, 'no');
+    assert.match(await reply(3), /user denied/);
+
+    let aborted = false;
+    answer = (signal) => new Promise((ok) => signal.addEventListener('abort', () => { aborted = true; ok(undefined); }));
+    const asked = seen.length;
+    call(4, 'cancelled');
+    await until(() => seen.length > asked);
+    tx({ method: 'notifications/cancelled', params: { requestId: 4 } });
+    await until(() => aborted);
+    assert.deepEqual(g.listApprovals().filter((a) => a.server === 'fake' && a.args.v === 'cancelled'), []);
+
+    call(5, 'x'.repeat(3000));
+    assert.match(await reply(5), /needs the user's approval/, 'too long for the selector');
+    assert.equal(seen.length, asked + 1);
+
+    assert.equal(got.has(4), false, 'a cancelled call gets no reply');
+    assert.equal(fs.readFileSync(ran, 'utf8'), 'yes\n');
+    assert.equal(approvalText({ q: 'a\r\nb\u001b[2K\u202e' }), 'q: a\nb\\u{1b}[2K\\u{202e}');
+  } finally {
+    handlers.session_shutdown();
+    for (const t of timers) clearInterval(t);
+    await new Promise((ok) => { p.on('exit', ok); p.stdin.end(); });
+  }
+});
+
 test('proxy: batches, reused ids and id-less calls are refused; approvals do not follow a profile switch', async () => {
   // Answers one message at a time and accepts batches, like servers of the 2025-03-26 protocol.
   const server = path.join(HOME, 'serial-server.mjs');

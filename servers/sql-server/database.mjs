@@ -30,25 +30,23 @@ async function getPool() {
   return pool;
 }
 
-/** Runs a batch; `params` become named @parameters. `hasResultSet` is false for DML/DDL without one. */
+/** Runs a batch; `params` become named @parameters. `resultSets` holds the rows of every result set, in order. */
 export async function executeQuery(query, params) {
   const request = (await getPool()).request();
   for (const [key, value] of Object.entries(params || {})) request.input(key, value);
   const result = await request.query(query);
-  const hasResultSet = result.recordset !== undefined;
-  const rows = result.recordset ?? [];
-  return { rows, rowCount: rows.length, rowsAffected: result.rowsAffected, hasResultSet };
+  return { resultSets: result.recordsets, rowsAffected: result.rowsAffected };
 }
 
 export async function listTables() {
-  const { rows } = await executeQuery(`
+  const { resultSets: [rows] } = await executeQuery(`
     SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
     WHERE TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_SCHEMA, TABLE_NAME`);
   return rows.map((r) => ({ schema: r.TABLE_SCHEMA, name: r.TABLE_NAME }));
 }
 
 export async function describeTable(tableName, schemaName = 'dbo') {
-  const { rows } = await executeQuery(`
+  const { resultSets: [rows] } = await executeQuery(`
     SELECT c.COLUMN_NAME, c.DATA_TYPE, c.IS_NULLABLE, c.COLUMN_DEFAULT, c.CHARACTER_MAXIMUM_LENGTH,
       CASE WHEN pk.COLUMN_NAME IS NOT NULL THEN 1 ELSE 0 END AS IS_PRIMARY_KEY
     FROM INFORMATION_SCHEMA.COLUMNS c

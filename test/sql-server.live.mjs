@@ -32,6 +32,17 @@ try {
   assert.match(await call({ query: 'SELECT TOP 0 name FROM sys.objects' }), /^Returned 0 row\(s\)/);
   console.log('PASS empty SELECT is still a result set');
 
+  const multi = JSON.parse(await call({
+    format: 'json',
+    query: "CREATE TABLE #m (i int); INSERT #m VALUES (1); SELECT i FROM #m; SELECT 'jane.doe@example.com' AS Email; SELECT TOP 0 i FROM #m",
+  }));
+  assert.equal(multi.resultSetCount, 3);
+  assert.deepEqual(multi.resultSets.map((s) => s.rowCount), [1, 1, 0]);
+  assert.match(multi.resultSets[1].rows[0].Email, /^EMAIL_[0-9a-f]{16}$/);
+  assert.match(await call({ query: 'SELECT 1 AS a; SELECT 2 AS b' }), /### Result set 2 of 2: Returned 1 row/);
+  assert.match(await call({ query: "SELECT 1 AS a; RAISERROR('late failure', 16, 1)" }), /^Error executing query: .*late failure/);
+  console.log('PASS every result set comes back, masked; a later error is reported');
+
   const masked = await call({
     format: 'json',
     query: "SELECT 'Jane.Doe@Example.com' AS Email, 'ping jane.doe@example.com / 0412 345 678' AS Notes, " +

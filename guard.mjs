@@ -9,8 +9,6 @@ import { createRequire } from 'node:module';
 import { DIR_MODE, FILE_MODE, STATE_DIR } from './lib.mjs';
 
 const require = createRequire(import.meta.url);
-const Ajv = require('ajv');
-const addFormats = require('ajv-formats');
 
 export const GUARD_DIR = path.join(STATE_DIR, 'guard');
 const APPROVALS_DIR = path.join(GUARD_DIR, 'approvals');
@@ -157,6 +155,15 @@ export function checkApproval(server, tool, args, shownArgs, session, profile) {
   return { state: 'held', id };
 }
 
+const approvalFile = (id) => path.join(APPROVALS_DIR, `${id}.json`);
+export const approvalState = (id) => readJson(approvalFile(id));
+export const withdrawApproval = (id) => fs.rmSync(approvalFile(id), { force: true });
+/** `pid` of the proxy that waits for the agent's own dialog to decide this held call, or null to take it back. */
+export function offerInAgent(id, pid) {
+  const r = approvalState(id);
+  if (r?.status === 'pending') writeJson(approvalFile(id), { ...r, inAgent: pid ?? undefined });
+}
+
 /** Held calls, newest first; stale ones (unanswered for a day, approvals never used, used leftovers) are removed. */
 export function listApprovals() {
   if (!fs.existsSync(APPROVALS_DIR)) return [];
@@ -286,8 +293,15 @@ export function approveTool(server, name, fp) {
 }
 
 // ---------- argument validation ----------
-const ajv = new Ajv({ allErrors: true, strict: false });
-addFormats(ajv);
+// Loaded on first use: omp's extension loader imports this module (omp-approval.mjs) and cannot resolve packages.
+let ajv;
+function ajvInstance() {
+  if (ajv) return ajv;
+  const Ajv = require('ajv');
+  ajv = new Ajv({ allErrors: true, strict: false });
+  require('ajv-formats')(ajv);
+  return ajv;
+}
 const compiled = new Map(); // schema fingerprint -> validate function, or null when it does not compile
 
 /** Error text when `args` do not match the tool's inputSchema; null when they do or cannot be checked. */
@@ -297,7 +311,8 @@ export function argsError(def, args) {
   if (!compiled.has(key)) {
     // $schema names a draft Ajv may not bundle; the keywords themselves are what matter.
     const { $schema, ...schema } = def.inputSchema;
-    try { compiled.set(key, ajv.compile(schema)); } catch { compiled.set(key, null); }
+    const validator = ajvInstance(); // outside the try: a missing package must not switch validation off
+    try { compiled.set(key, validator.compile(schema)); } catch { compiled.set(key, null); }
   }
   const check = compiled.get(key);
   if (!check || check(args ?? {})) return null;
