@@ -36,7 +36,7 @@ test('setup --exclusive imports stdio and remote entries, vaults their secrets, 
   write('.claude.json', JSON.stringify({ mcpServers: { odd: { type: 'http', url: 'http://intranet.example.com/mcp' }, db: { command: 'node', args: ['db.js'] } } }));
   write('.codex/config.toml', '[mcp_servers.docs]\nurl = "https://docs.example.com/mcp"\nbearer_token_env_var = "CODEX_TOKEN"\nhttp_headers = { "X-Org" = "o1" }\n');
 
-  cli('setup', '--exclusive');
+  cli('setup', '--exclusive', '--no-db'); // database servers: test/provision.test.mjs
   const cfgText = fs.readFileSync(path.join(DATA, 'config.json'), 'utf8');
   for (const secret of ['db-secret-1', 'web-secret-2', 'codex-bearer-value']) assert.ok(!cfgText.includes(secret), `${secret} stayed in config.json`);
   const c = JSON.parse(cfgText);

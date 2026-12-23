@@ -16,6 +16,21 @@ Windows: double-click **Setup.cmd** instead (also creates a Desktop shortcut).
 
 `setup` imports MCP servers (stdio and remote) from the agents' configs, points those agents at the proxy, and installs the `mcp-manager` skill. Restart the agents afterwards. Keep the folder where it is: agent configs reference `proxy.mjs` by absolute path.
 
+### Database servers on a new machine
+`setup` (without `--no-db`) adds each of these when the config has no server of that name, assigned to the agents it
+sets up, with a 6-minute timeout so approvals fit. An existing entry is never changed.
+
+- `sql-server` (the built-in server, SQL login). The login comes from, in this order: `--db <file>`;
+  `peterguard-db.json` in the PeterGuard folder (only while there is no SQL profile); questions in the terminal
+  (Enter on *Server* skips).
+- `local-sql-server` (Windows only): `servers/local-sql-server/server.py`, run by `uv`, Windows authentication.
+  `LOCAL_SQL_SERVER` is the installed instance (`localhost`, or `localhost\<instance>` without a default one). Missing
+  `uv` or `ODBC Driver 17/18 for SQL Server` is installed with winget (UAC may prompt).
+
+`setup` ends by health-checking both (`SELECT 1`). To move logins: `node dashboard.mjs db export [file]` writes every
+SQL profile with its password, encrypted with a passphrase you choose (same format as `secrets export`); load it with
+`db import [file]` or by running `setup` with the file in place, then delete the file.
+
 It then runs `secrets migrate` once: passwords, tokens and keys the import brought into `config.json` move to the
 vault, and so do the ones left in backups (`<agent config>.bak-*`, `~/.mcp-manager/config.json.bak*`): each value
 goes to the vault (reusing an entry with the same value, else `backups/<file>/<KEY>`) and the backup keeps
@@ -267,7 +282,8 @@ own sysadmin Windows login away from agents where you can.
 | Command | Does |
 |---|---|
 | `open` / `serve` | dashboard + browser / dashboard only |
-| `setup [agent...]` | import + install proxy + install skill |
+| `setup [agent...] [--exclusive] [--db <file>] [--no-db]` | import + add missing database servers + install proxy + install skill |
+| `db export [file]` / `db import [file]` | move SQL profiles and passwords between machines (passphrase-encrypted) |
 | `agents` | list agents, config files, proxied servers |
 | `import [agent...]` | import MCP servers (stdio and remote) |
 | `install <agent...>` / `uninstall <agent...>` | route through proxy / restore original commands |

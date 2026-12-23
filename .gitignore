@@ -1,4 +1,5 @@
 config.json
+peterguard-db.json
 logs/
 dist/
 node_modules/

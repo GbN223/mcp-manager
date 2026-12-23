@@ -469,12 +469,25 @@ function checkBackupPhrase(phrase) {
   if (typeof phrase !== 'string' || phrase.length < MIN_BACKUP_PASSPHRASE) throw new Error(`the backup passphrase needs at least ${MIN_BACKUP_PASSPHRASE} characters`);
 }
 
+/** `data` encrypted under a passphrase (PBKDF2 + AES-256-GCM): the format of vault and database connection backups. */
+export function sealWithPhrase(data, phrase) {
+  checkBackupPhrase(phrase);
+  const kdf = newKdf();
+  return seal(kdfKey(phrase, kdf), data, { kdf });
+}
+
+/** Opens a sealWithPhrase blob; `what` names the expected file in errors. */
+export function openWithPhrase(blob, phrase, what) {
+  if (!blob || typeof blob !== 'object' || blob.v !== 1) throw new Error(`not an ${what}`);
+  try { checkKdf(blob.kdf, MIN_BACKUP_ITERATIONS); } catch (e) { throw new Error(`not an ${what} (${e.message})`); }
+  return unseal(kdfKey(phrase, blob.kdf), blob, 'wrong passphrase or damaged backup');
+}
+
 /** Passphrase-encrypted backup of every secret (the master key is not part of it). */
 export function exportSecrets(phrase) {
   checkBackupPhrase(phrase);
-  const kdf = newKdf();
   const { [CONFIG_HEAD_ID]: _, ...secrets } = readSecrets();
-  const blob = seal(kdfKey(phrase, kdf), secrets, { kdf });
+  const blob = sealWithPhrase(secrets, phrase);
   audit('export');
   return blob;
 }
@@ -485,9 +498,7 @@ export function exportSecrets(phrase) {
  * A passphrase vault must be unlocked first. Returns the number of imported secrets.
  */
 export function importSecrets(blob, phrase) {
-  if (!blob || typeof blob !== 'object' || blob.v !== 1) throw new Error('not an mcp-manager secrets backup');
-  try { checkKdf(blob.kdf, MIN_BACKUP_ITERATIONS); } catch (e) { throw new Error(`not an mcp-manager secrets backup (${e.message})`); }
-  const data = checkMap(unseal(kdfKey(phrase, blob.kdf), blob, 'wrong passphrase or damaged backup'));
+  const data = checkMap(openWithPhrase(blob, phrase, 'mcp-manager secrets backup'));
   delete data[CONFIG_HEAD_ID];
   if (vaultMode() === 'os' && !readCredential(KEY_ACCOUNT, KEY_EXPECTED_WAIT_MS)) fs.renameSync(SECRETS_PATH, `${SECRETS_PATH}.orphan-${Date.now()}`);
   update((m) => Object.assign(m, data), Object.keys(data));

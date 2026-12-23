@@ -23,6 +23,7 @@ import { approveTool, decideApproval, listApprovals, listQuarantine, listSession
 import { pruneLogs, statsCsv, usageStats } from './stats.mjs';
 import { guardInstalled, guardTargets, installGuard, uninstallGuard } from './dbguard.mjs';
 import { accessOf, buildDbServer, dbCatalog, dbTypeOf, profileWithAccess, withAccess } from './databases.mjs';
+import { addDbServers, connectDb, DB_FILE, ensurePrereqs, exportDb, importDb, setupServers } from './provision.mjs';
 import { AGENT_ROOT, BOUNDARY_ACTIVE, BOUNDARY_APPLICABLE, DEPLOYED, boundaryEnabled, currentApp, isElevated, relaunchElevated } from './boundary-meta.mjs';
 import { PASSPHRASE_NEEDED, applyUpdate, boundaryStatus, brokerOptions, disableBoundary, enableBoundary, ensureBroker, hasPassphrase, openDashboardMedium, openProtectedBrowser, openUrlMedium, pruneApps, removeProtected, runInApp, serverPath, spawnApp } from './boundary.mjs';
 import { appOutdated, review } from './boundary-review.mjs';
@@ -885,12 +886,30 @@ function projectCli(cmd, args) {
   console.log(changed.length ? `changed (backups *.bak-<ts>): ${changed.join(', ')}` : 'nothing to change');
 }
 
+/** `setup` on a machine without the database servers: software, server entries and the SQL login. */
+async function setupDatabases(agents, dbFile) {
+  const c = loadConfig();
+  const added = addDbServers(c, agents, ensurePrereqs(c));
+  try { await connectDb(c, dbFile); } catch (e) { console.error(`SQL login not set up: ${e.message}`); }
+  saveConfig(c);
+  if (added.length) console.log(`database servers added: ${added.join(', ')}`);
+}
+
+function printChecks(checks) {
+  const w = Math.max(...checks.map((x) => x.check.length));
+  for (const x of checks) console.log(`${{ pass: '✓', fail: '✗', warn: '!', skip: '-' }[x.status]} ${x.check.padEnd(w)}  ${x.detail}`);
+}
+
 const HELP = `mcp-manager <command>
   open                  start dashboard (http://localhost:4500) and open browser
   serve                 start dashboard only
-  setup [agent...] [--exclusive]
-                        import + install proxy + install skill (default: every detected agent);
+  setup [agent...] [--exclusive] [--db <file>] [--no-db]
+                        import + install proxy + install skill (default: every detected agent), and add the
+                        sql-server / local-sql-server database servers when missing (--no-db: do not);
+                        --db loads SQL logins from a "db export" file (peterguard-db.json here is picked up by itself);
                         --exclusive also removes entries that cannot be imported and turns on exclusive mode "enforce"
+  db export [file]      SQL profiles and their passwords, passphrase-encrypted, for another machine
+  db import [file]      load such a file (default: peterguard-db.json in this folder)
   enforce               bring every agent MCP entry that bypasses MCP Manager under it now (import or remove)
   import [agent...]     import stdio and remote (http/sse) MCP servers from agent configs; secrets go to the vault
   install <agent...>    route agent MCP servers through the proxy
@@ -950,6 +969,22 @@ function printMigration({ config, backups, live }) {
 
 /** CLI commands that touch secrets or run programs; returns the exit code. */
 async function secretCli(cmd, args) {
+  if (cmd === 'db') {
+    const [sub, file = DB_FILE] = args;
+    const c = loadConfig();
+    if (sub === 'export') {
+      writeUserFile(path.resolve(file), JSON.stringify(exportDb(c, await promptNew('File passphrase (min 8 characters)'))), { mode: FILE_MODE });
+      console.log(`wrote ${path.resolve(file)}: copy it into the PeterGuard folder of the other machine, then run Setup.cmd there`);
+      return 0;
+    }
+    if (sub === 'import') {
+      const names = importDb(c, JSON.parse(fs.readFileSync(file, 'utf8')), await readHidden('File passphrase: '));
+      saveConfig(c);
+      console.log(`SQL profiles loaded: ${names.join(', ')}`);
+      return 0;
+    }
+    throw new Error('usage: db export|import [file]');
+  }
   if (cmd === 'run') {
     const sep = args.indexOf('--');
     if (sep < 1 || sep === args.length - 1) throw new Error('usage: run <server> [--profile P] -- <command...>');
@@ -1063,8 +1098,7 @@ async function toolCli(cmd, args) {
     const extra = args.length ? [] : exclusiveChecks(c);
     const checks = [...r.checks, ...extra];
     const ok = r.ok && extra.every((x) => x.status !== 'fail');
-    const w = Math.max(...checks.map((x) => x.check.length));
-    for (const x of checks) console.log(`${{ pass: '✓', fail: '✗', warn: '!', skip: '-' }[x.status]} ${x.check.padEnd(w)}  ${x.detail}`);
+    printChecks(checks);
     return ok ? 0 : 1;
   }
   if (cmd === 'actions') {
@@ -1158,11 +1192,11 @@ if (self && cmd === 'boundary') {
       fail(e);
     }
   } else { console.error('usage: node dashboard.mjs boundary enable|update|disable|remove|status'); process.exit(2); }
-} else if (self && ['run', 'import-env', 'secrets', 'doctor', 'actions', 'action', 'decode', 'enforce'].includes(cmd)) {
+} else if (self && ['run', 'import-env', 'secrets', 'db', 'doctor', 'actions', 'action', 'decode', 'enforce'].includes(cmd)) {
   const needsKey = !(cmd === 'secrets' && ['protect', 'passphrase', 'lock', 'audit'].includes(ids[0])) && cmd !== 'actions';
   (needsKey ? cliUnlock() : Promise.resolve())
     .then(() => {
-      if (cmd !== 'enforce') return (['run', 'import-env', 'secrets'].includes(cmd) ? secretCli : toolCli)(cmd, ids);
+      if (cmd !== 'enforce') return (['run', 'import-env', 'secrets', 'db'].includes(cmd) ? secretCli : toolCli)(cmd, ids);
       const found = enforceExclusive();
       console.log(found.length ? found.map((b) => `${b.agent}/${b.name}: now through MCP Manager`).join('\n') : 'already goes through MCP Manager');
       return 0;
@@ -1188,15 +1222,25 @@ if (self && cmd === 'boundary') {
     process.exit(0);
   }
   if (cmd === 'setup') {
-    const exclusive = ids.includes('--exclusive');
-    const args = ids.filter((id) => id !== '--exclusive');
+    const { values, positionals: args } = parseArgs({ args: ids, allowPositionals: true, options: { exclusive: { type: 'boolean' }, 'no-db': { type: 'boolean' }, db: { type: 'string' } } });
+    const { exclusive } = values;
     const added = importFrom(args.length ? args : undefined);
     const targets = args.length ? args : AGENTS.filter((a) => a.detected()).map((a) => a.id);
+    if (!values['no-db']) {
+      await cliUnlock();
+      await setupDatabases(targets, values.db);
+    }
     for (const id of targets) { install(id, { exclusive }); installSkill(id); if (guardTargets()[id]) installGuard(id); }
     if (exclusive) { const c = loadConfig(); c.exclusive = 'enforce'; saveConfig(c); }
     console.log('imported:', added, '\ninstalled into:', targets.join(', '), '(backups *.bak-<ts>) - restart those agents');
     // Imported servers bring their passwords along in plaintext: move them (and old backups) to the vault once.
     try { printMigration(migrateAll()); } catch (e) { console.error(`secrets not migrated: ${e.message}`); }
+    // Say now whether the database servers work, not at the agent's first query.
+    const probe = values['no-db'] ? [] : setupServers(loadConfig());
+    if (probe.length) {
+      console.log(`checking ${probe.join(', ')} (the first run downloads packages)…`);
+      printChecks((await doctor(loadConfig(), probe)).checks);
+    }
     process.exit(0);
   }
   if (cmd !== 'open' && cmd !== 'serve') { console.log(HELP); process.exit(2); }

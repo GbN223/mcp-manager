@@ -11,6 +11,7 @@ import { projectStatus } from './projects.mjs';
 import { verifyConfig } from './integrity.mjs';
 import { AGENTS, isProxied } from './agents.mjs';
 import { accessOf, dbTypeOf } from './databases.mjs';
+import { LOCAL_SERVER } from './provision.mjs';
 import { layoutProblems } from './boundary.mjs';
 import { appOutdated } from './boundary-review.mjs';
 import { LEVEL_SERVER, runAsUser } from './boundary-run.mjs';
@@ -263,7 +264,7 @@ async function probeServer(cfg, name) {
     send({ method: 'notifications/initialized' });
     const tools = (await request('tools/list', {}))?.tools ?? [];
     let detail = `${tools.length} tools`;
-    if (name === cfg.sql?.server && tools.some((t) => t.name === 'execute_sql_query')) {
+    if ((name === cfg.sql?.server || name === LOCAL_SERVER) && tools.some((t) => t.name === 'execute_sql_query')) {
       const r = await request('tools/call', { name: 'execute_sql_query', arguments: { query: 'SELECT 1 AS ok' } });
       if (r?.isError) return fail(`${detail}; SELECT 1 failed: ${(r.content || []).map((c) => c.text ?? '').join(' ').trim()}`);
       detail += '; SELECT 1 ok';

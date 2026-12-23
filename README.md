@@ -33,10 +33,18 @@ cd ~/mcp-manager
 npm install --omit=dev
 node dashboard.mjs setup        # all detected agents, or: setup omp codex
 ```
-On Windows you can double-click **Setup.cmd** instead.
+On Windows you can double-click **Setup.cmd** instead; it installs Node.js with winget when it is missing.
 
 `setup` imports your existing MCP servers, routes the agents through the proxy and moves secrets into the vault.
 Restart your agents afterwards. Keep the folder in place, because agent configs point to it.
+
+**Database servers.** When missing, `setup` also adds (skip with `--no-db`):
+- `sql-server`: SQL login. `setup` asks for server, database, user and password.
+- `local-sql-server` (Windows): this machine's SQL Server with your Windows account. `setup` installs `uv` and the
+  ODBC driver with winget when missing.
+
+To avoid typing logins again, run `node dashboard.mjs db export` on the old machine and copy `peterguard-db.json`
+into the new machine's folder before `setup`.
 
 Update: `git pull && npm install --omit=dev`. Your data in `~/.mcp-manager/` stays as it is.
 
@@ -46,7 +54,8 @@ Open the dashboard with the **PeterGuard** desktop shortcut or `node dashboard.m
 | Command | Does |
 |---|---|
 | `open` | open the dashboard |
-| `setup [agent...]` | import servers, install proxy and skill |
+| `setup [agent...]` | import servers, add the database servers, install proxy and skill |
+| `db export \| import [file]` | move SQL logins to another machine (passphrase-encrypted) |
 | `doctor` | check vault, servers and configs |
 | `run <server> -- <cmd>` | run a command with the server's env and secrets |
 | `secrets list \| set \| export \| import` | manage the vault |
