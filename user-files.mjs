@@ -10,17 +10,17 @@ import { runAsUser } from './boundary-run.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
 
-function apply({ file, text, backup, mode }) {
-  if (text === null) return fs.rmSync(file, { force: true });
+function apply({ file, text, backup, mode, encoding }) {
+  if (text === null) return fs.rmSync(file, { force: true, recursive: true });
   fs.mkdirSync(path.dirname(file), { recursive: true });
   if (backup && fs.existsSync(file)) fs.copyFileSync(file, `${file}.bak-${Date.now()}`);
   // tmp + rename, so an agent reading its config never sees a half-written file.
   const tmp = `${file}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, text, { mode });
+  fs.writeFileSync(tmp, text, { mode, encoding });
   fs.renameSync(tmp, file);
 }
 
-/** Apply several changes [{ file, text (null = delete), backup, mode }] in order. */
+/** Apply several changes [{ file, text (null = delete, a folder with it), backup, mode, encoding }] in order. */
 export function changeUserFiles(changes) {
   if (!DEPLOYED) return changes.forEach(apply);
   const r = runAsUser(process.execPath, [SELF], { input: JSON.stringify(changes.map((c) => ({ ...c, file: path.resolve(c.file) }))) });

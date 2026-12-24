@@ -22,6 +22,8 @@ agent ─► proxy.mjs <server> ─► real MCP server
 - **One place for MCP servers**: add once, install into any agent (user-level or per repo).
 - **Databases**: SQL Server (built in), PostgreSQL, MySQL, MongoDB, SQLite, with read-only switches.
 - **DB guard**: stops agents from bypassing the proxy with `sqlcmd`, `psql`, inline drivers…
+- **Skills**: import skills (and their guard hooks) from folders, git repos or another agent, and sync them into the
+  agents you tick.
 - **Boundary Mode** (Windows): keeps the vault key, policy and approvals behind UAC so agents cannot read or change them. Your data stays in place.
 
 ## Install
@@ -63,6 +65,24 @@ Open the dashboard with the **PeterGuard** desktop shortcut or `node dashboard.m
 | `boundary enable \| update \| disable \| status` | Windows Boundary Mode |
 
 All commands: `node dashboard.mjs <command>`. Full list and details: [docs/REFERENCE.md](docs/REFERENCE.md).
+
+## Skills
+Dashboard → **Tools** → Skills. **Import** a folder or git URL (or **From omp / Claude Code…** to share what one agent
+already has), tick the agents for each skill, **Sync**, then restart those agents. Unticking removes only copies
+PeterGuard wrote; a hand-made skill with the same name is kept unless you tick **Overwrite own copies**.
+
+A source is a folder with `<name>/SKILL.md` or `skills/<name>/SKILL.md`. A skill may also hold:
+
+| File | Effect on sync |
+|---|---|
+| `guard.mjs` | installed as an omp extension, or a `PreToolUse` hook (`--hook claude` or `--hook codex`) |
+| `omp-agents/*.md` | copied to omp's agent folder |
+| frontmatter `agents: omp` | only those agents may receive it |
+
+`{{SKILLS_DIR}}` and `{{MCP_MANAGER_ROOT}}` in skill files are filled at install.
+
+A guard is code that runs on every tool call of the agent: import only sources you trust. Git sources are not
+available in Boundary Mode.
 
 ## Security notes
 - In normal mode, any program running as your OS user can read the OS credential store and local files.

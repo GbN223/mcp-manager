@@ -28,6 +28,7 @@ import { AGENT_ROOT, BOUNDARY_ACTIVE, BOUNDARY_APPLICABLE, DEPLOYED, boundaryEna
 import { PASSPHRASE_NEEDED, applyUpdate, boundaryStatus, brokerOptions, disableBoundary, enableBoundary, ensureBroker, hasPassphrase, openDashboardMedium, openProtectedBrowser, openUrlMedium, pruneApps, removeProtected, runInApp, serverPath, spawnApp } from './boundary.mjs';
 import { appOutdated, review } from './boundary-review.mjs';
 import { removeUserFile, writeUserFile } from './user-files.mjs';
+import { addSource, guardSupported, listSkills, removeSkill, skillState, skillsIn, syncSkill, updateSources } from './skillhub.mjs';
 
 // The API needs this token: the loopback port is reachable by every local program and user, not only the browser.
 const TOKEN_FILE = path.join(STATE_DIR, 'dashboard.token');
@@ -263,12 +264,37 @@ export function uninstall(id) {
   return Object.keys(set);
 }
 
-/** Copy skills/mcp-manager/SKILL.md into an agent's global skills folder. */
+/** Copy skills/mcp-manager into an agent's global skills folder. */
 export function installSkill(id) {
-  const dir = path.join(agentById(id).skillsDir, 'mcp-manager');
-  const src = fs.readFileSync(path.join(ROOT, 'skills', 'mcp-manager', 'SKILL.md'), 'utf8');
-  writeUserFile(path.join(dir, 'SKILL.md'), src.replaceAll('{{MCP_MANAGER_ROOT}}', AGENT_ROOT.replaceAll('\\', '/')));
-  return dir;
+  syncSkill(skillsIn(ROOT).find((s) => s.name === 'mcp-manager'), id, { force: true });
+  return path.join(agentById(id).skillsDir, 'mcp-manager');
+}
+
+/** Tools tab: skills of the built-in folder and configured sources, with their state in every agent. */
+function skillsOverview(specs) {
+  const { sources, skills } = listSkills(specs, DATA_DIR);
+  const agents = AGENTS.map((a) => ({ id: a.id, name: a.name, detected: a.detected(), guard: guardSupported(a.id) }));
+  const stateOf = (s, id) => { try { return skillState(s, id); } catch (e) { return `error: ${e.message}`; } };
+  return {
+    sources,
+    agents,
+    skills: skills.map((s) => ({ name: s.name, description: s.description, source: s.source, builtin: s.builtin, guard: s.guard,
+      state: Object.fromEntries(agents.map((a) => [a.id, stateOf(s, a.id)])) })),
+  };
+}
+
+/** `want` maps skill name → agent ids that should have it; other agents lose only copies PeterGuard wrote. */
+function applySkills(specs, want, force) {
+  const { skills } = listSkills(specs, DATA_DIR);
+  return Object.entries(want).flatMap(([name, ids]) => {
+    const skill = skills.find((s) => s.name === name);
+    if (!skill) return [{ name, agent: null, state: 'error: no such skill' }];
+    return AGENTS.map((a) => {
+      const wanted = ids.includes(a.id);
+      try { return { name, agent: a.id, wanted, state: wanted ? syncSkill(skill, a.id, { force }) : removeSkill(skill, a.id) }; }
+      catch (e) { return { name, agent: a.id, wanted, state: `error: ${e.message}` }; }
+    });
+  });
 }
 
 const LOG_READ_MAX = 16 * 1024 * 1024; // newest bytes read per request; the UI polls every 2 s
@@ -468,6 +494,27 @@ async function route(req, res) {
     if (!t.config) throw httpError(409, t.state === 'locked' ? LOCKED_MESSAGE : TAMPERED_MESSAGE);
     return t.config;
   };
+  if (a === 'skills') {
+    // Sources and syncs write hooks into agents: only from verified settings.
+    const specs = runnable().skillSources || [];
+    if (m === 'GET' && !b) return json(res, 200, skillsOverview(specs));
+    if (m === 'POST' && b === 'sync') {
+      const { want, force } = await body(req);
+      if (!isObj(want) || !Object.values(want).every((v) => Array.isArray(v) && v.every((id) => AGENTS.some((x) => x.id === id)))) throw httpError(400, 'want must map skill names to agent ids');
+      return json(res, 200, { results: applySkills(specs, want, force === true), ...skillsOverview(specs) });
+    }
+    if (m === 'POST' && b === 'update') return json(res, 200, { updates: updateSources(specs, DATA_DIR), ...skillsOverview(specs) });
+    if (b === 'sources' && (m === 'POST' || m === 'DELETE')) {
+      const { source } = await body(req);
+      if (typeof source !== 'string' || !source.trim()) throw httpError(400, 'source must be a folder or a git URL');
+      const spec = source.trim();
+      if (m === 'POST') try { addSource(spec, DATA_DIR); } catch (e) { throw httpError(400, String(e.stderr || e.message).trim()); }
+      c.skillSources = m === 'POST' ? [...new Set([...specs, spec])] : specs.filter((s) => s !== spec);
+      saveConfig(c);
+      return json(res, 200, skillsOverview(c.skillSources));
+    }
+    return json(res, 404, {});
+  }
   if (m === 'GET' && a === 'doctor') return json(res, 200, maskData(await doctor(runnable()), c.mask));
   if (m === 'GET' && a === 'actions' && !b) return json(res, 200, listActions(runnable()));
   if (m === 'POST' && a === 'integrity' && (b === 'accept' || b === 'revert')) {
@@ -914,7 +961,7 @@ const HELP = `mcp-manager <command>
   import [agent...]     import stdio and remote (http/sse) MCP servers from agent configs; secrets go to the vault
   install <agent...>    route agent MCP servers through the proxy
   uninstall <agent...>  restore original commands
-  skill <agent...>      copy the mcp-manager skill into the agent's skills folder
+  skill <agent...>      copy the mcp-manager skill into the agent's skills folder (more skills: dashboard → Tools)
   guard <agent...>      DB guard: hook the agent's shell/eval tools so databases are reached only through PeterGuard
                         (claude, codex: PreToolUse hook; omp: extension) — restart the agent afterwards
   unguard <agent...>    remove the DB guard hook

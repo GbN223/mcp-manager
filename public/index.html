@@ -151,7 +151,7 @@ const HERO = {
   servers: ["MCP servers.", "Add, edit, enable or disable. Applies to every installed agent."],
   sql: ["SQL profiles.", "Multiple servers, switchable mid-session."],
   mask: ["Data masking.", "Sensitive values are masked before they leave this machine."],
-  tools: ["Tools.", "Health checks and one-click actions, run with each server's env."],
+  tools: ["Tools.", "Skills for your agents, health checks and one-click actions."],
   approvals: ["Approvals.", "Held calls, session approvals, Boundary Mode and the policy that decides them."],
   health: ["Health.", "Calls, errors and latency per tool, from the call log."],
   vault: ["Vault.", "Where secrets are kept, who decrypted them, and when."],
@@ -801,8 +801,8 @@ async function vault() {
 
 // ---------- tools ----------
 async function tools() {
-  const acts = await api('actions');
-  $('#main').innerHTML = `<div class="card">
+  const [acts, hub] = await Promise.all([api('actions'), api('skills')]);
+  $('#main').innerHTML = `<div class="card" id="skills"></div><div class="card">
       <div class="toolbar"><b>Doctor</b><button id="doc" class="primary">Run doctor</button><span class="muted" id="docnote">Starts every enabled server once; may take tens of seconds.</span></div>
       <div id="docres"></div></div>
     <div class="grid">${acts.map((a) => `<div class="card" data-act="${esc(a.name)}">
@@ -813,6 +813,7 @@ async function tools() {
         <datalist id="cwds-${esc(a.name)}">${[...new Set([...recentCwds(a.name), a.cwd].filter(Boolean))].map((d) => `<option value="${esc(d)}">`).join('')}</datalist>
         <button data-pick>Browse…</button></div></div>
       <pre data-out hidden></pre></div>`).join('') || '<p class="muted">No actions. Add them to <code>"actions"</code> in config.json: <code>{ "name": { "label", "server", "cwd", "command", "args" } }</code>.</p>'}</div>`;
+  skillsCard(hub);
   $('#doc').onclick = async (e) => {
     e.target.disabled = true; $('#docnote').textContent = 'Running…';
     try {
@@ -846,6 +847,48 @@ async function tools() {
     }
     catch (err) { out.textContent = 'Error: ' + err.message; }
     e.target.disabled = false;
+  };
+}
+// ---------- skills ----------
+// Skill sources (folders or git repos) on top, then a skill × agent grid: tick where each skill belongs and sync.
+function skillsCard(hub, note = '') {
+  const box = $('#skills');
+  const on = ['installed', 'outdated', 'linked', 'source'];
+  const badge = (st) => (st === 'outdated' ? '<span class="tag warn">update</span>' : st === 'foreign' ? '<span class="tag warn">own copy</span>'
+    : st === 'linked' ? '<span class="tag">linked</span>' : st === 'source' ? '<span class="tag">source</span>' : st.startsWith('error') ? `<span class="tag bad" title="${esc(st)}">error</span>` : '');
+  const imports = hub.agents.filter((a) => a.detected).map((a) => `<button class="ghost" data-from="~/${esc({ omp: '.omp/agent', claude: '.claude', codex: '.codex', antigravity: '.gemini/config' }[a.id])}/skills">From ${esc(a.name)}</button>`).join('');
+  box.innerHTML = `<div class="toolbar"><b>Skills</b><span class="muted">Tick the agents each skill belongs to, then sync. Restart those agents.</span></div>
+    ${hub.sources.map((s) => `<div class="kv"><span>${s.builtin ? 'Built in' : s.git ? 'Git' : 'Folder'}</span><span><code>${esc(s.source)}</code> <span class="muted">${s.skills} skill${s.skills === 1 ? '' : 's'}</span></span>${s.builtin ? '<span></span>' : `<button class="ghost" style="padding:2px 0;min-width:28px" data-remove="${esc(s.source)}" title="Forget this source">✕</button>`}</div>`).join('')}
+    <div class="toolbar" style="margin:12px 0"><input id="srcin" style="flex:1;min-width:240px" placeholder="Folder or git URL, e.g. https://github.com/you/agent-skills"><button id="srcadd" class="primary">Import</button>${imports}${hub.sources.some((s) => s.git) ? '<button class="ghost" id="srcpull">Update git sources</button>' : ''}</div>
+    <div style="overflow-x:auto"><table class="data"><thead><tr><th>Skill</th>${hub.agents.map((a) => `<th>${esc(a.name)}</th>`).join('')}</tr></thead><tbody>${hub.skills.map((s) => `<tr data-skill="${esc(s.name)}">
+      <td title="${esc(s.description)}">${esc(s.name)} ${s.guard ? '<span class="tag acc" title="Installs a guard that runs on every tool call">guard</span>' : ''}</td>
+      ${hub.agents.map((a) => { const st = s.state[a.id]; return st === 'unsupported' ? '<td class="muted">—</td>' : `<td><label><input type="checkbox" data-agent="${a.id}" ${on.includes(st) ? 'checked' : ''} ${st === 'source' || st === 'linked' ? 'disabled' : ''}> ${badge(st)}${s.guard && !a.guard ? '<span class="muted">no guard</span>' : ''}</label></td>`; }).join('')}</tr>`).join('')}</tbody></table></div>
+    <div class="toolbar" style="margin:12px 0 0"><button id="sync" class="primary">Sync</button><label><input type="checkbox" id="force"> Overwrite own copies</label><span class="muted" id="skillnote">${esc(note)}</span></div>`;
+  const run = async (path, method, body, done) => {
+    box.querySelectorAll('button').forEach((x) => { x.disabled = true; });
+    $('#skillnote').textContent = 'Working…';
+    try { const r = await api(path, { method, body }); skillsCard(r, done(r)); }
+    catch (e) { skillsCard(hub, 'Error: ' + e.message); }
+  };
+  const add = (source) => source && run('skills/sources', 'POST', { source }, () => 'Imported.');
+  box.onclick = (e) => {
+    const t = e.target;
+    if (t.id === 'srcadd') return add($('#srcin').value.trim());
+    if (t.dataset.from) return add(t.dataset.from);
+    if (t.dataset.remove) return run('skills/sources', 'DELETE', { source: t.dataset.remove }, () => 'Source removed. Installed copies stay until you untick and sync them.');
+    if (t.id === 'srcpull') return run('skills/update', 'POST', {}, (r) => r.updates.map((u) => `${u.source}: ${u.ok ? 'updated' : u.error}`).join(' · '));
+    if (t.id !== 'sync') return;
+    const want = Object.fromEntries([...box.querySelectorAll('tr[data-skill]')].map((tr) => [tr.dataset.skill,
+      [...tr.querySelectorAll('input[data-agent]')].filter((i) => i.checked && !i.disabled).map((i) => i.dataset.agent)]));
+    // A guard is code that runs on every tool call: name what gets one before writing it.
+    const guards = hub.skills.filter((s) => s.guard && !s.builtin && want[s.name]?.some((id) => s.state[id] !== 'installed')).map((s) => `${s.name} (${s.source})`);
+    if (guards.length && !confirm(`Install or update guard code from:\n${guards.join('\n')}\n\nIt runs on every tool call of the ticked agents.`)) return;
+    run('skills/sync', 'POST', { want, force: $('#force').checked }, (r) => {
+      const why = (x) => (x.state.startsWith('error') ? x.state : x.wanted && x.state === 'foreign' ? 'own copy kept (tick Overwrite)'
+        : !x.wanted && (x.state === 'installed' || x.state === 'outdated') ? 'kept: not written by PeterGuard' : '');
+      const bad = r.results.filter(why);
+      return bad.length ? bad.map((x) => `${x.name}/${x.agent}: ${why(x)}`).join(' · ') : 'Synced. Restart the changed agents.';
+    });
   };
 }
 // Folders an action last ran in (this browser only), most recent first.
