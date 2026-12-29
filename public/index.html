@@ -47,6 +47,8 @@
   button.ghost { background:transparent; color:var(--primary); border:1px solid var(--primary); border-radius:var(--pill); padding:8px 18px; }
   button.danger { background:transparent; border:0; color:var(--ink-48); }
   button.danger:hover { color:var(--ink); }
+  button:disabled { opacity:.4; cursor:default; transform:none; }
+  .pager { margin:16px 0 0; }
   input, select, textarea { font:400 14px/1.43 var(--mono); letter-spacing:0; color:var(--ink); background:var(--canvas); border:1px solid var(--hairline-a); border-radius:var(--r-sm); padding:8px 12px; }
   input:focus, select:focus, textarea:focus { outline:2px solid var(--primary-focus); outline-offset:-1px; }
   .toolbar input#q { border-radius:var(--pill); padding:10px 20px; min-width:280px; font-family:var(--text); }
@@ -339,13 +341,24 @@ async function logs() {
       <label><input type="checkbox" id="live" checked> auto-refresh</label>
     </div>
     <div class="table-card"><table class="log"><colgroup><col style="width:104px"><col style="width:120px"><col style="width:140px"><col style="width:170px"><col><col style="width:72px"><col style="width:170px"></colgroup>
-      <thead><tr><th>Time</th><th>Server</th><th>Profile</th><th>Tool</th><th>Arguments / Query</th><th>ms</th><th>Status</th></tr></thead><tbody id="rows"></tbody></table></div>`;
-  let last = '';
+      <thead><tr><th>Time</th><th>Server</th><th>Profile</th><th>Tool</th><th>Arguments / Query</th><th>ms</th><th>Status</th></tr></thead><tbody id="rows"></tbody></table></div>
+    <div class="toolbar pager">
+      <button id="prev">‹ Newer</button><span class="muted" id="pos"></span><button id="next">Older ›</button>
+      <button id="all" class="ghost"></button><span class="muted" id="note"></span>
+    </div>`;
+  let last = '', page = 1, all = false, seq = 0, found = { rows: [], more: false };
   const open = new Set();
-  const load = async () => {
-    const params = new URLSearchParams({ date: $('#date').value || '', server: $('#srv').value, q: $('#q').value });
-    let rs = await api('logs?' + params);
-    if ($('#calls').checked) rs = rs.filter((r) => r.dir === 'call');
+  const draw = () => {
+    const rs = found.rows;
+    $('#prev').hidden = $('#next').hidden = all;
+    $('#prev').disabled = page === 1;
+    $('#next').disabled = !found.more;
+    $('#pos').textContent = all ? `All ${rs.length} rows` : `Page ${page}`;
+    $('#all').textContent = all ? 'Show 10 per page' : 'Load all';
+    $('#note').textContent = [
+      (all || page > 1) && 'Auto-refresh runs on page 1 only.',
+      found.truncated && !found.more && 'Older records of this day are too large to show here.',
+    ].filter(Boolean).join(' ');
     const html = rs.map((r) => {
       const key = r.session + ':' + r.id + ':' + r.ts;
       const st = r.dir === 'event' ? `<span class="tag">${esc(r.event)}</span>` : r.blocked ? `<span class="tag warn">${esc(r.blocked)}</span>` : r.error || r.result?.isError ? '<span class="tag bad">error</span>' : r.dir === 'req' ? '<span class="tag warn">running</span>' : '<span class="tag ok">ok</span>';
@@ -363,11 +376,23 @@ async function logs() {
     if (html === last) return; // keep scroll position / text selection when nothing changed
     last = html; $('#rows').innerHTML = html;
   };
-  $('#rows').onclick = (e) => { const tr = e.target.closest('tr.row'); if (!tr) return; const k = tr.dataset.k; open.has(k) ? open.delete(k) : open.add(k); load(); };
-  for (const id of ['date', 'srv', 'calls']) $('#' + id).onchange = load;
-  $('#q').oninput = load;
+  const load = async () => {
+    const mine = ++seq;
+    const params = new URLSearchParams({ date: $('#date').value || '', server: $('#srv').value, q: $('#q').value, calls: $('#calls').checked ? '1' : '', page, all: all ? '1' : '' });
+    const got = await api('logs?' + params);
+    if (mine !== seq) return; // a newer page or filter was asked for meanwhile
+    found = got;
+    draw();
+  };
+  const restart = () => { page = 1; load(); };
+  $('#rows').onclick = (e) => { const tr = e.target.closest('tr.row'); if (!tr) return; const k = tr.dataset.k; open.has(k) ? open.delete(k) : open.add(k); draw(); };
+  for (const id of ['date', 'srv', 'calls']) $('#' + id).onchange = restart;
+  $('#q').oninput = restart;
+  $('#prev').onclick = () => { page--; load(); };
+  $('#next').onclick = () => { page++; load(); };
+  $('#all').onclick = () => { all = !all; restart(); };
   await load();
-  timer = setInterval(() => $('#live').checked && load(), 2000);
+  timer = setInterval(() => $('#live').checked && page === 1 && !all && load(), 2000);
 }
 
 // ---------- servers ----------

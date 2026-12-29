@@ -49,7 +49,7 @@ Still run `setup` from the cloned folder so the proxy path stays stable across p
 
 ## Daily use
 - Dashboard: Desktop shortcut **PeterGuard**, `Open PeterGuard.cmd`, `./open.sh` or `node dashboard.mjs open`. Each run creates a new access code (stored in `~/.mcp-manager/dashboard.token`) and opens the link that carries it; `serve` prints that link instead. Other programs and users on the machine cannot use the dashboard API without it.
-- Tabs: **Call log** (arguments / sent to AI, results shown as tables), **Agents** (install/uninstall per agent; per-repo **Projects**), **MCP servers**, **SQL profiles**, **Data masking**, **Tools** (doctor, actions).
+- Tabs: **Call log** (arguments / sent to AI, results shown as tables; 10 per page or *Load all*), **Agents** (install/uninstall per agent; per-repo **Projects**), **MCP servers**, **SQL profiles**, **Data masking**, **Tools** (doctor, actions).
 
 ## Databases and access
 **MCP servers → + Add database** picks a type (SQL Server/Azure SQL, PostgreSQL, MySQL/MariaDB, MongoDB, SQLite),
@@ -174,7 +174,9 @@ database login's permissions stop that.
 **Hidden schema names** (Data masking tab, `mask.hide`): listed tables and columns reach the AI as keyed aliases
 — `Customer.Salary` → `t_3fa1c2d4e5.c_money_91bc07a1b2` — in results, keys, errors and definitions (tools,
 prompts, resources); the AI's tool calls are mapped back to the real names before the server, the guard and the
-call log see them. Lines: `Table`, `Table.Column`, `.Column` (any table), optional `:hint` (`date`, `money`, `id`,
+call log see them. An error message keeps the names the AI itself typed in that call (`Invalid object name
+'Customer'`, not its alias); every other hidden name in it is still aliased.
+Lines: `Table`, `Table.Column`, `.Column` (any table), optional `:hint` (`date`, `money`, `id`,
 `flag`, `text`; guessed from the name otherwise). Names may contain spaces (`.Họ tên`). Hidden names are a
 precaution of your own: the Law protects personal data, not schema names. Aliases are 40-bit HMAC-derived (collisions extend the digest);
 SQL literals, comments and parameter values are not rewritten. Schema metadata (column names in tool output,

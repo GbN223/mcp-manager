@@ -120,12 +120,10 @@ export function renamerFor(mask) {
     toReal.set(alias.toLowerCase(), n.real);
   }
   const rx = (words) => new RegExp(`(?<!${WORD})(${[...words].sort((x, y) => y.length - x.length).map(escape).join('|')})(?!${WORD})`, 'giu');
-  const makeSwap = (map) => {
-    const re = rx(map.keys());
-    return (s) => (typeof s === 'string' ? s.replace(re, (m) => map.get(m.toLowerCase()) ?? m) : s);
-  };
-  const hideWord = makeSwap(toAlias);
-  const revealWord = makeSwap(toReal);
+  const realRe = rx(toAlias.keys());
+  const makeSwap = (map, re, kept) => (s) => (typeof s === 'string' ? s.replace(re, (m) => (kept?.has(m.toLowerCase()) ? m : map.get(m.toLowerCase()) ?? m)) : s);
+  const hideWord = makeSwap(toAlias, realRe);
+  const revealWord = makeSwap(toReal, rx(toReal.keys()));
   const revealRe = rx(toReal.keys());
   const revealSql = (s) => s.replace(revealRe, (m, _, at) => {
     const real = toReal.get(m.toLowerCase());
@@ -144,13 +142,21 @@ export function renamerFor(mask) {
   };
   const hideAll = swapValue(hideWord);
   const revealAll = swapValue(revealWord);
+  // Each string on its own: in JSON text "FROM\nCustomer" reads as the one word "nCustomer".
   const find = (v) => {
     const out = new Set();
-    JSON.stringify(v ?? '').replace(rx(toAlias.keys()), (m) => {
-      const a = toAlias.get(m.toLowerCase());
-      if (a) out.add(toReal.get(a.toLowerCase()));
-      return m;
-    });
+    const scan = (s) => {
+      for (const [m] of s.matchAll(realRe)) {
+        const a = toAlias.get(m.toLowerCase());
+        if (a) out.add(toReal.get(a.toLowerCase()));
+      }
+    };
+    const walk = (x) => {
+      if (typeof x === 'string') scan(x);
+      else if (Array.isArray(x)) x.forEach(walk);
+      else if (x && typeof x === 'object') for (const [k, y] of Object.entries(x)) { scan(k); walk(y); }
+    };
+    walk(v);
     return [...out];
   };
   // AI's tool arguments: object keys and identifier/SQL values change, literal containers (params/arguments) keep values.
@@ -170,7 +176,7 @@ export function renamerFor(mask) {
   };
   const r = {
     find,
-    hide: hideAll,
+    hide: (v, keep) => (keep?.length ? swapValue(makeSwap(toAlias, realRe, new Set(keep.map((n) => n.toLowerCase()))))(v) : hideAll(v)),
     reveal: revealAll,
     revealArgs: (v) => revealArgs(v, false),
     names: [...toAlias].map(([, a]) => [toReal.get(a.toLowerCase()), a]),
@@ -179,8 +185,8 @@ export function renamerFor(mask) {
   return r;
 }
 
-/** Real names into aliases (data heading to the AI); the value itself when nothing is hidden. */
-export const hideNames = (value, mask) => renamerFor(mask)?.hide(value) ?? value;
+/** Real names into aliases (data heading to the AI), except those in `keep`; the value itself when nothing is hidden. */
+export const hideNames = (value, mask, keep) => renamerFor(mask)?.hide(value, keep) ?? value;
 /** Aliases back into real names (text the AI wrote, results shown to the owner). */
 export const revealNames = (value, mask) => renamerFor(mask)?.reveal(value) ?? value;
 /** Aliases in tool arguments back into real names, leaving SQL literals and params values alone. */

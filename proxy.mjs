@@ -440,8 +440,11 @@ async function prepareNames() {
 
 const HIDE_RESULT_METHODS = new Set(['tools/call', 'tools/list', 'prompts/list', 'prompts/get', 'resources/list', 'resources/templates/list', 'resources/read']);
 /** Rename hidden schema names in results, definitions, errors and resource/prompt content; keep protocol names callable. */
-function hideForAi(msg, mask, method) {
+function hideForAi(msg, mask, method, written) {
   const r = msg.result;
+  // An error keeps the names the AI wrote itself: "Invalid object name 't_…'" for a name it typed reads as if
+  // PeterGuard had rewritten its SQL, and would tell it which alias that name has.
+  const keep = msg.error || r?.isError ? written : undefined;
   if (r !== undefined && HIDE_RESULT_METHODS.has(method)) {
     if (method === 'tools/list' && r && typeof r === 'object' && Array.isArray(r.tools)) {
       const { tools, nextCursor, ...rest } = r;
@@ -476,10 +479,10 @@ function hideForAi(msg, mask, method) {
         }),
       };
     } else {
-      msg.result = hideNames(r, mask);
+      msg.result = hideNames(r, mask, keep);
     }
   }
-  if (typeof msg.error?.message === 'string') msg.error = { ...msg.error, message: hideNames(msg.error.message, mask) };
+  if (typeof msg.error?.message === 'string') msg.error = { ...msg.error, message: hideNames(msg.error.message, mask, keep) };
 }
 
 /** Mask config the renamer uses: mask.hide plus, for a "hide all" profile, every name of its database. */
@@ -600,7 +603,7 @@ function onChildMessage(msg) {
     if (isSql) msg.result.tools = [...SQL_TOOLS, ...msg.result.tools];
   }
   // The log keeps what the AI got (masked, aliased); the arguments stay in real names.
-  if ((p?.method && HIDE_RESULT_METHODS.has(p.method)) || typeof msg.error?.message === 'string') hideForAi(msg, renameMask(), p?.method);
+  if ((p?.method && HIDE_RESULT_METHODS.has(p.method)) || typeof msg.error?.message === 'string') hideForAi(msg, renameMask(), p?.method, p?.leaked);
   if (p?.method === 'tools/call') log({ dir: 'call', id: msg.id, method: p.method, tool: p.tool, args: p.args, aiArgs: p.aiArgs, leaked: p.leaked, result: msg.result, error: msg.error, masked: JSON.stringify(msg) !== before, ms: Date.now() - p.t0 });
   send(msg);
 }

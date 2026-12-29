@@ -167,7 +167,12 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   const m = JSON.parse(l);
   if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'f', version: '1' } } });
   else if (m.method === 'tools/list') send({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'q', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } }] } });
-  else if (m.method === 'tools/call') send({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: JSON.stringify({ got: m.params.arguments.sql, rows: [{ Salary: 9 }] }) }] } });
+  else if (m.method === 'tools/call') {
+    const sql = m.params.arguments.sql, message = "Invalid object name 'customer'. Column Salary.";
+    if (sql.includes('broken')) send({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: message }], isError: true } });
+    else if (sql.includes('crash')) send({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message } });
+    else send({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: JSON.stringify({ got: sql, rows: [{ Salary: 9 }] }) }] } });
+  }
 });`);
   fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({ servers: { f: { command: process.execPath, args: [server] } }, mask, policy: { writes: 'allow', rules: [], quarantine: false, validate: false } }));
   const alias = Object.fromEntries(r.renamerFor(mask).names);
@@ -180,12 +185,20 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   await rpc('tools/list');
   const res = await rpc('tools/call', { name: 'q', arguments: { sql: `SELECT ${alias.Salary} FROM ${alias.Customer}` } });
   const out = JSON.parse(res.result.content[0].text);
+  // The AI types a real name right after a line break.
+  const failed = await rpc('tools/call', { name: 'q', arguments: { sql: 'SELECT broken FROM\nCustomer' } });
+  const crashed = await rpc('tools/call', { name: 'q', arguments: { sql: 'SELECT crash FROM\nCustomer' } });
+  const succeeded = await rpc('tools/call', { name: 'q', arguments: { sql: 'SELECT Salary FROM Customer' } });
   await new Promise((ok) => { p.on('exit', ok); p.stdin.end(); });
+  const kept = `Invalid object name 'customer'. Column ${alias.Salary}.`;
+  assert.equal(failed.result.content[0].text, kept, 'an error keeps the name the AI wrote, and only that one');
+  assert.equal(crashed.error.message, kept);
+  assert.deepEqual(JSON.parse(succeeded.result.content[0].text).rows, [{ [alias.Salary]: 9 }], 'a successful result stays aliased');
   assert.equal(out.got, `SELECT ${alias.Salary} FROM ${alias.Customer}`, 'echo of the real SQL is re-aliased for the AI');
   assert.deepEqual(out.rows, [{ [alias.Salary]: 9 }]);
   const logged = fs.readFileSync(path.join(HOME, 'logs', `${new Date().toISOString().slice(0, 10)}.jsonl`), 'utf8');
   assert.match(logged, /SELECT Salary FROM Customer/);
-  const call = logged.split('\n').filter(Boolean).map((l) => JSON.parse(l)).findLast((x) => x.dir === 'call' && x.server === 'f');
+  const call = logged.split('\n').filter(Boolean).map((l) => JSON.parse(l)).find((x) => x.dir === 'call' && x.server === 'f');
   assert.equal(call.args.sql, 'SELECT Salary FROM Customer', 'the log shows the arguments in real names');
   assert.equal(call.aiArgs.sql, `SELECT ${alias.Salary} FROM ${alias.Customer}`, 'and what the AI wrote');
   assert.equal(call.leaked, undefined);

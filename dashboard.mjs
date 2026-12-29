@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs, parseEnv } from 'node:util';
 import { loadConfig, serverSpec, redactEnv, spawnCommand, readHidden, SECRET_RE, UNSAFE_KEYS, DIR_MODE, FILE_MODE, ROOT, DATA_DIR, STATE_DIR, CONFIG_PATH } from './lib.mjs';
 import { LOG_DIR, LOG_KEY_ID, logDay, logFile, openLine } from './logs.mjs';
+import { pageRecords } from './log-page.mjs';
 import { acceptConfig, adoptUnsigned, configChanges, revertConfig, saveConfig, trustedConfig, verifyConfig, CONFIG_KEY_ID, TAMPERED_MESSAGE } from './integrity.mjs';
 import { AGENTS, agentById, isProxied } from './agents.mjs';
 import { detectProjectHosts, installProject, projectKey, projectStatus, uninstallProject, PROJECT_HOST_IDS } from './projects.mjs';
@@ -298,12 +299,13 @@ function applySkills(specs, want, force) {
 }
 
 const LOG_READ_MAX = 16 * 1024 * 1024; // newest bytes read per request; the UI polls every 2 s
-function readLogs({ date, server, limit = 300, q }) {
+/** One day's records as `pageRecords` picks them. `truncated`: the oldest of the day were not read. */
+function readLogs({ date, ...query }) {
   // date names a file inside LOG_DIR; anything else could walk out of it.
   if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw httpError(400, 'date must be YYYY-MM-DD');
   const day = date || logDay();
   const f = logFile(day);
-  if (!fs.existsSync(f)) return [];
+  if (!fs.existsSync(f)) return { rows: [], more: false, truncated: false };
   const size = fs.statSync(f).size;
   const start = Math.max(0, size - LOG_READ_MAX);
   const buf = Buffer.alloc(size - start);
@@ -312,15 +314,7 @@ function readLogs({ date, server, limit = 300, q }) {
   let text = buf.toString('utf8');
   if (start) text = text.slice(text.indexOf('\n') + 1); // drop the partial first line
   const lines = text.split('\n').filter(Boolean);
-  limit = Math.min(Math.max(Number(limit) || 300, 1), 5000);
-  const out = [];
-  for (let i = lines.length - 1; i >= 0 && out.length < limit; i--) {
-    const line = openLine(lines[i], day);
-    if (!line || (server && !line.includes(`"server":"${server}"`))) continue;
-    if (q && !line.toLowerCase().includes(q.toLowerCase())) continue;
-    try { out.push(JSON.parse(line)); } catch {}
-  }
-  return out;
+  return { ...pageRecords(lines, (l) => openLine(l, day), query), truncated: start > 0 };
 }
 
 const BODY_MAX = 1024 * 1024;
@@ -479,13 +473,14 @@ async function route(req, res) {
   if (m === 'GET' && a === 'logs') {
     // The log stores results as the AI got them (aliased column/table names); the owner sees real names.
     const dm = decodeMask(c.mask);
-    const rows = readLogs(Object.fromEntries(u.searchParams)).map((r) => ({
+    const found = readLogs(Object.fromEntries(u.searchParams));
+    const rows = found.rows.map((r) => ({
       ...r,
       args: revealNames(r.args, dm),
       result: revealNames(r.result, dm),
       error: revealNames(r.error, dm),
     }));
-    return json(res, 200, rows);
+    return json(res, 200, { ...found, rows });
   }
   if (m === 'GET' && a === 'log-dates') return json(res, 200, fs.existsSync(LOG_DIR) ? fs.readdirSync(LOG_DIR).filter((f) => f.endsWith('.jsonl')).map((f) => f.slice(0, -6)).sort().reverse() : []);
   // Doctor and actions start programs: only from verified settings, never from an outside edit.
