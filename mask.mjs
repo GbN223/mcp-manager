@@ -103,9 +103,28 @@ const DOB_RULE = /^dob$|birth_?(date|day)|date_?of_?birth/i;
 const SECRET_CODE_RULE = /(password|passwd|secret|token|otp)\w*code$/i;
 // Keys, flags and metadata about a sensitive field rather than the field itself.
 const ID_COLUMN = /(?:Id|ID)$|_id$|^id$/;
-const META_COLUMN = /(type|status|count|date|time|flag|sent|verified|valid|template|enabled|consent|opt_?in|opt_?out|format|source|code|length)$/i;
+// `(?<!ac)`: a `BankAccount` is not a count.
+const META_COLUMN = /(type|status|(?<!ac)count|date|time|flag|sent|verified|valid|template|enabled|consent|opt_?in|opt_?out|format|source|code|length)$/i;
 const FLAG_COLUMN = /^(is|has|Is|Has)(_|[A-Z])/;
 const isMeta = (c) => ID_COLUMN.test(c) || META_COLUMN.test(c) || FLAG_COLUMN.test(c);
+
+/** Column names the dashboard shows for each built-in kind (a test keeps them true to the rules). */
+export const COLUMN_EXAMPLES = {
+  email: ['Email', 'CustEmail', 'ThuDienTu'],
+  phone: ['Phone', 'Mobile', 'MobNo', 'SDT', 'SoDienThoai'],
+  name: ['CustomerName', 'CustName', 'FirstName', 'HoTen', 'TenKhachHang'],
+  address: ['Address', 'Suburb', 'Postcode', 'DiaChi'],
+  dob: ['DOB', 'DateOfBirth', 'NgaySinh'],
+  idno: ['TFN', 'ABN', 'Medicare_ID', 'Passport', 'CCCD', 'MaSoThue'],
+  bank: ['BankAccount', 'SoTK', 'STK'],
+  card: ['CardNumber', 'CreditCard', 'SoThe'],
+  plate: ['Rego', 'LicensePlate', 'BienSoXe'],
+  vin: ['VIN', 'SoKhung'],
+  account: ['UserName', 'TenDangNhap'],
+  sensitive: ['Salary', 'Religion', 'Latitude', 'NhomMau'],
+  pii: ['Gender', 'MaritalStatus', 'GioiTinh'],
+  secret: ['Password', 'ApiKey', 'Token'],
+};
 
 /** Plan of a key/flag/metadata column in strict mode: its name is no proof, so each value has to be harmless. */
 const GUARDED = 'guarded';
@@ -127,10 +146,11 @@ function harmless(v) {
 }
 const COLUMN_RULES = [
   ['secret', /password|passwd|^pwd$|secret|token|api_?key|private_?key|salt$/i],
-  ['email', /e_?mail/i],
-  ['phone', /phone|mobile|^tel$|telephone|^fax$|fax_?(no|number)$/i],
+  // Settings about mail and devices are left alone; subjects, bodies and domains can name a person and are not.
+  ['email', /e_?mail(?!_?(?:(?:enable|confirmed|notification|preference|frequency|priority)s?|template(?:_?(?:id|url|name))?)$)/i],
+  ['phone', /(?<!micro|head|ear)phone(?!_?(?:model|brand)$)|mobile(?!_?(?:platform|os|app_?version)$)|^tel$|^fax$|fax_?(no|number)$/i],
   ['card', /card_?(no|num|number)|credit_?card|^pan$|cc_?num/i],
-  ['idno', /ssn|tax_?file|^tfn$|^abn$|tax_?id|national_?id|passport|driver_?licen[cs]e|licen[cs]e_?(no|num|number)|medicare|bank_?account|^bsb$|iban|account_?(no|number)/i],
+  ['idno', /tax_?file|^tfn$|^abn$|tax_?id|national_?id|passport|driver_?licen[cs]e|licen[cs]e_?(no|num|number)|medicare|bank_?account|^bsb$|iban|account_?(no|number)/i],
   ['vin', /vin(_?no|_?number)?$/i],
   ['name', /(first|last|middle|full|given|family|preferred|nick|maiden|sur)_?name$|^(customer|contact|owner|driver|person|cardholder|holder|recipient|sender|guardian|beneficiary|insured|patient|employee)_?name$/i],
   ['address', /address|street|addr_?line|^addr\d*$/i],
@@ -196,9 +216,9 @@ const unquote = (s) => s.trim().replace(/^"(.*)"$/, '$1');
 const MD_SEP = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
 
 export class Masker {
-  /** @param {{ key: string|Buffer, columns?: string[], keep?: string[], patterns?: {regex: string, replace: string}[], strict?: boolean, tokens?: 'stable'|'session'|'redact' }} o */
+  /** @param {{ key: string|Buffer, columns?: string[], keep?: string[], unmask?: string[], patterns?: {regex: string, replace: string}[], strict?: boolean, tokens?: 'stable'|'session'|'redact' }} o */
   constructor(o) {
-    const { key, columns, keep, patterns, strict, tokens = 'stable', remember } = o;
+    const { key, columns, keep, unmask, patterns, strict, tokens = 'stable', remember } = o;
     this.tokens = tokens;
     this.remember = remember; // (masked, raw): keeps the way back, when asked to
     this.options = o;
@@ -206,6 +226,7 @@ export class Masker {
     this.key = Buffer.isBuffer(key) ? key : Buffer.from(key, 'utf8');
     this.columns = words(columns);
     this.keep = words(keep);
+    this.unmask = new Set(words(unmask)); // whole column names the owner unticked: values still scanned
     this.strict = strict === true;
     this.patterns = (patterns || []).map((p) => {
       const re = new RegExp(p.regex, 'g');
@@ -237,6 +258,12 @@ export class Masker {
     const alias = this.aliases?.get(lower);
     if (alias) return alias;
     if (!column) return null;
+    const kind = this.#ruleKind(column, lower);
+    // A secret stays redacted whatever was unticked.
+    return kind !== 'secret' && this.unmask.has(lower) ? null : kind;
+  }
+
+  #ruleKind(column, lower) {
     const words = columnWords(column);
     if (DOB_RULE.test(column) || BIRTH_WORDS.test(words)) return 'dob';
     if (SECRET_CODE_RULE.test(column)) return 'secret';
@@ -249,6 +276,11 @@ export class Masker {
     return this.columns.some((w) => lower.includes(w)) ? 'pii' : null;
   }
 
+  /** What happens to a result column of this name: a kind, `'guarded'` (strict: plain values only) or null. */
+  columnPlan(column) {
+    return this.#plan(String(column));
+  }
+
   /** The owner's `keep` words: the only columns whose values are not looked at. */
   #kept(column) {
     const c = String(column).trim().toLowerCase();
@@ -258,7 +290,7 @@ export class Masker {
   /** `classify` for a table column, where strict mode covers the names no rule knows (or that are missing). */
   #plan(column) {
     const kind = this.classify(column);
-    if (kind || !this.strict || this.#kept(column)) return kind;
+    if (kind || !this.strict || this.#kept(column) || this.unmask.has(String(column).trim().toLowerCase())) return kind;
     return isMeta(String(column).trim()) ? GUARDED : 'pii';
   }
 
@@ -382,7 +414,7 @@ export class Masker {
     if ((t.startsWith('{') || t.startsWith('[')) && t.length > 1 && t.length <= MAX_JSON_PARSE) {
       try {
         const parsed = JSON.parse(t);
-        const masked = this.maskData(parsed);
+        const masked = this.maskData(parsed, undefined, false, Array.isArray(parsed));
         if (JSON.stringify(masked) !== JSON.stringify(parsed)) return JSON.stringify(masked, null, 2);
       } catch {}
     }
@@ -393,25 +425,31 @@ export class Masker {
    * Any JSON value into a masked copy: keys pick kinds, every nested string is scanned. A sensitive
    * key passes its kind down through nested objects and arrays, so `{customer_name: {first: ...}}`
    * and arrays of PII values are masked leaf by leaf. `id`: `v` is the value of a key like `customerId`.
+   * `rows`: objects in `v` are result rows, whose unknown columns strict mode masks.
    */
-  maskData(v, inheritedKind, id = false) {
+  maskData(v, inheritedKind, id = false, rows = false) {
     if (typeof v === 'string') return inheritedKind ? this.#maskKind(v, inheritedKind) : this.#maskString(v, id);
-    if (Array.isArray(v)) return inheritedKind ? v.map((x) => this.#maskKind(x, inheritedKind)) : v.map((x) => this.maskData(x, undefined, id));
+    if (Array.isArray(v)) return inheritedKind ? v.map((x) => this.#maskKind(x, inheritedKind)) : v.map((x) => this.maskData(x, undefined, id, rows));
     if (v === null || v === undefined) return v;
     if (typeof v !== 'object') return inheritedKind ? this.#maskKind(v, inheritedKind) : typeof v === 'number' ? this.#maskNumber(v) : v;
     if (v instanceof Date || Buffer.isBuffer(v)) return inheritedKind ? this.#maskKind(v, inheritedKind) : v;
     // fromEntries defines own properties, so a "__proto__" key from server JSON stays data.
+    // `recordsets: [{ columns, rows }]`: a wrapper of rows is not a row itself.
+    const record = rows && !Array.isArray(v.rows);
     return Object.fromEntries(Object.entries(v).map(([k, x]) => {
-      const kind = inheritedKind ?? this.classify(k);
+      const kind = inheritedKind ?? (record ? this.#plan(k) : this.classify(k));
       if (kind) {
         if (x === null || x === undefined || typeof x !== 'object' || x instanceof Date || Buffer.isBuffer(x) || (Array.isArray(x) && x.every((e) => e === null || typeof e !== 'object'))) return [k, this.#maskKind(x, kind)];
         return [k, this.maskData(x, kind)];
       }
       if (this.#kept(k) && (x === null || typeof x !== 'object')) return [k, x];
-      return [k, this.maskData(x, undefined, ID_COLUMN.test(k.trim()))];
+      return [k, this.maskData(x, undefined, ID_COLUMN.test(k.trim()), Array.isArray(x) && ROWS_KEY.test(k))];
     }));
   }
 }
+
+// Arrays under these keys hold result rows, so strict mode covers their columns in JSON too.
+const ROWS_KEY = /^(rows|records|recordsets?|data)$/i;
 
 /** One-line summary for the agent, or '' when nothing was masked. */
 export function describeReport(report, tokens = 'stable') {
@@ -422,7 +460,8 @@ export function describeReport(report, tokens = 'stable') {
   if (report.valueHits) parts.push(`${report.valueHits} value(s) in free text`);
   const hint = tokens === 'redact' ? 'The values are removed: count, group, join and filter on them in SQL.'
     : `Equal input gives an equal token${tokens === 'session' ? ' until this session ends' : ''}; filter on raw values in SQL.`;
-  return `Masked ${parts.join('; ')}. ${hint}`;
+  const lengths = columns.length ? ' LEN(column) under a neutral alias (AS n) comes back unmasked.' : '';
+  return `Masked ${parts.join('; ')}. ${hint}${lengths}`;
 }
 
 /** Throws when mask rules are malformed; a bad rule must not be saved, because every proxy compiles it. */
@@ -431,6 +470,7 @@ export function validateMask(mask) {
   if (typeof mask?.enabled !== 'boolean') throw new Error('mask.enabled must be true or false');
   if (!wordList(mask.columns)) throw new Error('mask.columns must be a list of words');
   if (!wordList(mask.keep)) throw new Error('mask.keep must be a list of words');
+  if (!wordList(mask.unmask)) throw new Error('mask.unmask must be a list of column names');
   if (mask.strict !== undefined && typeof mask.strict !== 'boolean') throw new Error('mask.strict must be true or false');
   if (mask.tokens !== undefined && !TOKEN_MODES.includes(mask.tokens)) throw new Error(`mask.tokens must be one of ${TOKEN_MODES.join(', ')}`);
   if (mask.reveal !== undefined && typeof mask.reveal !== 'boolean') throw new Error('mask.reveal must be true or false');
@@ -488,7 +528,7 @@ export function maskerFor(mask) {
   if (cached.json !== json) {
     const key = mask.tokens === 'session' ? crypto.createHmac('sha256', maskKey()).update(maskSession()).digest('hex') : maskKey();
     resetSeenTokens();
-    const options = { key, columns: mask.columns, keep: mask.keep, patterns: mask.patterns, strict: mask.strict, tokens: mask.tokens };
+    const options = { key, columns: mask.columns, keep: mask.keep, unmask: mask.unmask, patterns: mask.patterns, strict: mask.strict, tokens: mask.tokens };
     if (mask.reveal === true) options.remember = rememberToken;
     cached = { json, masker: new Masker(options) };
   }

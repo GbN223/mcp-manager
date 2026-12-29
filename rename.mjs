@@ -183,10 +183,26 @@ export function hideAllLines(tables, columns) {
   return [...new Set(tables.filter(ok))].concat([...new Set(columns.filter(ok))].map((c) => '.' + c));
 }
 const namesFile = (profile) => path.join(NAMES_DIR, `${encodeURIComponent(profile)}.json`);
-/** Keep a "hide all" profile's lines so the dashboard can decode its aliases. */
-export function saveProfileNames(profile, lines) {
+// Column lists the owner loaded from the dashboard: only shown there, so turning "hide all" off keeps them.
+const COLUMNS_DIR = path.join(STATE_DIR, 'column-names');
+const columnsFile = (profile) => path.join(COLUMNS_DIR, `${encodeURIComponent(profile)}.json`);
+export function saveProfileColumns(profile, columns, databases) {
+  fs.mkdirSync(COLUMNS_DIR, { recursive: true, mode: DIR_MODE });
+  fs.writeFileSync(columnsFile(profile), JSON.stringify({ columns, databases }), { mode: FILE_MODE });
+}
+/** Forget a loaded column list (profile deleted or its connection changed). */
+export function removeProfileColumns(profile) {
+  try { fs.unlinkSync(columnsFile(profile)); } catch {}
+}
+/** Keep a "hide all" profile's lines (and the databases they came from) so the dashboard can decode and list them. */
+export function saveProfileNames(profile, lines, databases = []) {
   fs.mkdirSync(NAMES_DIR, { recursive: true, mode: DIR_MODE });
-  fs.writeFileSync(namesFile(profile), JSON.stringify(lines), { mode: FILE_MODE });
+  fs.writeFileSync(namesFile(profile), JSON.stringify({ lines, databases }), { mode: FILE_MODE });
+}
+/** A names file; older ones hold the bare list of lines. */
+function readNames(file) {
+  const saved = JSON.parse(fs.readFileSync(path.join(NAMES_DIR, file), 'utf8'));
+  return Array.isArray(saved) ? { lines: saved, databases: [] } : saved;
 }
 /** Remove one profile's persisted hidden names (profile deleted, hide-all off, connection changed). */
 export function removeProfileNames(profile) {
@@ -204,19 +220,64 @@ export function pruneProfileNames(keep) {
     if (!allowed.has(name)) try { fs.unlinkSync(path.join(NAMES_DIR, f)); } catch {}
   }
 }
+const jsonFiles = (dir) => { try { return fs.readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { return []; } };
+/**
+ * The column names known for each SQL profile: every one, when loaded on request; else what "hide all" cached
+ * (no keywords or names under 3 characters).
+ */
+export function profileColumns() {
+  const out = new Map();
+  const add = (file, columns, databases) => out.set(decodeURIComponent(file.slice(0, -5)), { columns, databases });
+  for (const f of jsonFiles(NAMES_DIR)) {
+    try {
+      const { lines, databases } = readNames(f);
+      add(f, lines.filter((l) => l.startsWith('.')).map((l) => l.slice(1)).sort(), databases);
+    } catch {}
+  }
+  for (const f of jsonFiles(COLUMNS_DIR)) {
+    try {
+      const { columns, databases } = JSON.parse(fs.readFileSync(path.join(COLUMNS_DIR, f), 'utf8'));
+      add(f, columns, databases);
+    } catch {}
+  }
+  return [...out].map(([profile, p]) => ({ profile, ...p }));
+}
 /** `mask` plus the names of every "hide all" profile seen so far (for decoding on the dashboard). */
 export function decodeMask(mask) {
   let extra = [];
   try {
     for (const f of fs.readdirSync(NAMES_DIR)) {
       if (!f.endsWith('.json')) continue;
-      try { extra = extra.concat(JSON.parse(fs.readFileSync(path.join(NAMES_DIR, f), 'utf8'))); } catch {}
+      try { extra = extra.concat(readNames(f).lines); } catch {}
     }
   } catch {}
   return extra.length ? { ...mask, hide: [...(mask.hide ?? []), ...extra] } : mask;
 }
 /** SQL listing the databases the login can open (one row each, column `name`). */
 export const DATABASES_SQL = 'SELECT name FROM sys.databases WHERE database_id > 4 AND state = 0 AND HAS_DBACCESS(name) = 1';
+/**
+ * Table and column names the SQL server's query `tool` can see, over the `allowed` databases (comma separated) or,
+ * without one, every database the login can open. `run(args)` calls the tool and resolves with its result.
+ */
+export async function readSchema(tool, run, allowed) {
+  // Each SQL server tool has its own schema: the built-in execute_sql_query takes `limit`/`format`,
+  // the mssql plugin takes `maxRows`/`response_format`. Send only the fields the tool actually declares.
+  const props = tool?.inputSchema?.properties ?? {};
+  const rows = async (query) => {
+    const args = { query };
+    if (Object.hasOwn(props, 'limit')) args.limit = 1000; else args.maxRows = 1000;
+    if (Object.hasOwn(props, 'format')) args.format = 'json'; else args.response_format = 'json';
+    const r = await run(args);
+    if (r?.isError) throw new Error(r.content?.[0]?.text ?? 'query failed');
+    const data = JSON.parse(r.content.find((x) => x.type === 'text').text);
+    return data.rows ?? data.recordset ?? data;
+  };
+  const list = String(allowed ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  const databases = list.length ? list : (await rows(DATABASES_SQL)).map((x) => x.name).filter(Boolean);
+  const row = (await rows(schemaNamesSql(databases)))[0] ?? {};
+  const split = (s) => String(s ?? '').split('|').filter(Boolean);
+  return { tables: split(row.t), columns: split(row.c), databases };
+}
 /** SQL returning every table and column name of `dbs` (all of them) in one row (t, c: '|'-joined). */
 export function schemaNamesSql(dbs) {
   const q = (d) => `[${d.replace(/]/g, ']]')}]`;

@@ -251,6 +251,60 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   assert.match(broken.error.message, /cannot start: API_TOKEN: secret "servers\/broken\/API_TOKEN" is not in the vault/);
 });
 
+test('dashboard: Load columns reads every column name of a profile without hide-all; deleting the profile forgets them', async () => {
+  const home = newHome();
+  const port = 45000 + Math.floor(Math.random() * 5000);
+  const server = path.join(home, 'sql-fake.mjs');
+  fs.writeFileSync(server, `import readline from 'node:readline';
+readline.createInterface({ input: process.stdin }).on('line', (l) => {
+  const m = JSON.parse(l);
+  if (m.id === undefined) return;
+  const rows = () => (m.params.arguments.query.includes('sys.databases') ? [{ name: 'Db1' }] : [{ t: 'Customer', c: 'name|CustName|OrderNo' }]);
+  const result = m.method === 'initialize' ? { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'fake', version: '0' } }
+    : m.method === 'tools/list' ? { tools: [{ name: 'mssql_query', inputSchema: { type: 'object' } }] }
+    : { content: [{ type: 'text', text: JSON.stringify({ rows: rows() }) }] };
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result }) + '\\n');
+});`);
+  writeConfig(home, { dashboardPort: port, servers: { db: { command: 'node', args: [server], env: {} } }, sql: { server: 'db', active: 'dev', profiles: { dev: {} }, hideAll: [] } });
+  const srv = spawn(process.execPath, [path.join(ROOT, 'dashboard.mjs'), 'serve'], { env: isolated(home) });
+  try {
+    await new Promise((ok, fail) => { srv.stdout.once('data', ok); srv.once('exit', (code) => fail(new Error(`dashboard exited (${code})`))); });
+    const token = fs.readFileSync(path.join(home, 'dashboard.token'), 'utf8').trim();
+    const call = (p, method, body) => fetch(`http://127.0.0.1:${port}/api/${p}`, {
+      method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: body && JSON.stringify(body),
+    }).then((x) => x.json());
+    assert.deepEqual(await call('sql/columns', 'POST', { profile: 'dev' }), { columns: 3, databases: ['Db1'] });
+    const listed = async () => (await call('mask-columns', 'POST', { columns: [], keep: [], strict: false })).profiles;
+    assert.deepEqual((await listed())[0].columns.map(([c]) => c), ['CustName', 'OrderNo', 'name']);
+    await call('sql/profiles/dev', 'DELETE');
+    assert.deepEqual(await listed(), []);
+  } finally {
+    srv.kill();
+  }
+});
+
+test('dashboard: mask-columns classifies typed and cached column names with unsaved settings', async () => {
+  const home = newHome();
+  const port = 45000 + Math.floor(Math.random() * 5000);
+  writeConfig(home, { dashboardPort: port, servers: {} });
+  fs.mkdirSync(path.join(home, 'schema-names'));
+  fs.writeFileSync(path.join(home, 'schema-names', 'Sales%20DB.json'), JSON.stringify(['Customer', '.CustName', '.OrderNo']));
+  const srv = spawn(process.execPath, [path.join(ROOT, 'dashboard.mjs'), 'serve'], { env: isolated(home) });
+  try {
+    await new Promise((ok, fail) => { srv.stdout.once('data', ok); srv.once('exit', (code) => fail(new Error(`dashboard exited (${code})`))); });
+    const token = fs.readFileSync(path.join(home, 'dashboard.token'), 'utf8').trim();
+    const r = await fetch(`http://127.0.0.1:${port}/api/mask-columns`, {
+      method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ columns: ['orderno'], keep: [], strict: false, names: ['Notes', 'BankAccount'] }),
+    }).then((x) => x.json());
+    assert.deepEqual(r.checked, [['Notes', null], ['BankAccount', 'bank']]);
+    assert.deepEqual(r.profiles, [{ profile: 'Sales DB', databases: [], columns: [['CustName', 'name', 'name'], ['OrderNo', 'pii', null]] }]);
+    assert.ok(r.builtIn.some(([kind, list]) => kind === 'bank' && list.includes('SoTK')));
+  } finally {
+    srv.kill();
+  }
+});
+
 test('dashboard: a typed secret goes to the vault, *** keeps it, removing the key deletes it', async () => {
   const home = newHome();
   const port = 45000 + Math.floor(Math.random() * 5000);

@@ -12,7 +12,7 @@ import { accessOf, dbTypeOf } from './databases.mjs';
 import { writeLog } from './logs.mjs';
 import { trustedConfig, TAMPERED_MESSAGE } from './integrity.mjs';
 import { MASK_SESSION_ENV, maskData, maskResult, newMaskSession } from './mask.mjs';
-import { DATABASES_SQL, hideAllLines, hideNames, pruneProfileNames, realNamesIn, redactSqlLiterals, removeProfileNames, revealArgs, revealNames, saveProfileNames, schemaNamesSql } from './rename.mjs';
+import { hideAllLines, hideNames, pruneProfileNames, readSchema, realNamesIn, redactSqlLiterals, removeProfileNames, revealArgs, revealNames, saveProfileNames } from './rename.mjs';
 import { approvalState, argsError, callKind, checkApproval, decide, decideApproval, fingerprint, offerInAgent, sessionGrants, withdrawApproval } from './guard.mjs';
 import { askNative } from './approval-dialog.mjs';
 import { agentUiOpen, approvalText, fitsInAgent } from './omp-approval.mjs';
@@ -208,12 +208,13 @@ const SQL_TOOLS = [
   },
   {
     name: SWITCH_TOOL,
-    description: 'PeterGuard: switch the SQL Server connection (server/database) used by all SQL tools in this session; the user may have to approve it. Call mgr_list_sql_servers first for profile names.',
+    description: 'PeterGuard: switch the SQL Server connection profile used by all SQL tools in this session; the user may have to approve it. Call mgr_list_sql_servers first for profile names.',
     inputSchema: { type: 'object', properties: { profile: { type: 'string', description: 'profile name' } }, required: ['profile'] },
   },
 ];
 const profileList = () =>
-  Object.entries(cfg.sql.profiles).map(([name, p]) => ({ name, server: p.MSSQL_SERVER ?? p.DB_SERVER, database: p.MSSQL_DATABASE ?? p.DB_DATABASE_NAME, readOnly: p.MSSQL_READ_ONLY, active: name === active }));
+  // No host or database name: the AI picks a profile by name, the rest stays on this machine.
+  Object.entries(cfg.sql.profiles).map(([name, p]) => ({ name, readOnly: p.MSSQL_READ_ONLY, active: name === active }));
 const textResult = (obj) => ({ content: [{ type: 'text', text: JSON.stringify(obj, null, 2) }] });
 
 async function handleSqlTool(msg) {
@@ -398,28 +399,15 @@ async function loadSchemaLines() {
   const known = () => (toolDefs.has('execute_sql_query') ? 'execute_sql_query' : toolDefs.has('mssql_query') ? 'mssql_query' : null);
   const tool = known() ?? ((await discoverSqlTool()), known());
   if (!tool) throw new Error('the server exposes neither execute_sql_query nor mssql_query');
-  // Each SQL server tool has its own schema: the built-in execute_sql_query takes `limit`/`format`,
-  // the mssql plugin takes `maxRows`/`response_format`. Send only the fields the tool actually declares.
-  const props = toolDefs.get(tool)?.inputSchema?.properties ?? {};
-  const schemaArgs = (query) => {
-    const args = { query };
-    if (Object.hasOwn(props, 'limit')) args.limit = 1000; else args.maxRows = 1000;
-    if (Object.hasOwn(props, 'format')) args.format = 'json'; else args.response_format = 'json';
-    return args;
+  const run = async (args) => {
+    const r = await internalCall('tools/call', { name: tool, arguments: args });
+    if (r.error) throw new Error(r.error.message ?? 'query failed');
+    return r.result;
   };
-  const rows = async (query) => {
-    const r = await internalCall('tools/call', { name: tool, arguments: schemaArgs(query) });
-    if (r.error || r.result?.isError) throw new Error(r.error?.message ?? r.result?.content?.[0]?.text ?? 'query failed');
-    const data = JSON.parse(r.result.content.find((x) => x.type === 'text').text);
-    return data.rows ?? data.recordset ?? data;
-  };
-  // Every database the profile may reach: its allowed list, else every database the login can open.
-  const allowed = String(cfg.sql.profiles[active]?.MSSQL_ALLOWED_DATABASES ?? '').split(',').map((s) => s.trim()).filter(Boolean);
-  const dbs = allowed.length ? allowed : (await rows(DATABASES_SQL)).map((x) => x.name).filter(Boolean);
-  const row = (await rows(schemaNamesSql(dbs)))[0] ?? {};
-  const lines = hideAllLines(String(row.t ?? '').split('|'), String(row.c ?? '').split('|'));
+  const { tables, columns, databases: dbs } = await readSchema(toolDefs.get(tool), run, cfg.sql.profiles[active]?.MSSQL_ALLOWED_DATABASES);
+  const lines = hideAllLines(tables, columns);
   if (!lines.length) throw new Error('no table or column names came back');
-  try { saveProfileNames(active, lines); } catch (e) { process.stderr.write(`[proxy] cannot save schema names: ${e.message}\n`); }
+  try { saveProfileNames(active, lines, dbs); } catch (e) { process.stderr.write(`[proxy] cannot save schema names: ${e.message}\n`); }
   log({ dir: 'event', event: 'schema-names-hidden', count: lines.length, databases: dbs.length || 1 });
   return lines;
 }

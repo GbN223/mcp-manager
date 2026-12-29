@@ -18,6 +18,10 @@ export const IDENTIFIER_RULES = [
   // A lookup key (MaritalStatusId, ReligionId) stays; its code or text says which one.
   identifier('sensitive', 'ethnic(?:ity)?|religion|dan toc|ton giao|blood (?:type|group)|nhom mau|(?:health|medical) status|tinh trang suc khoe|face ?id|finger ?print', 'code'),
   identifier('pii', 'marital status|tinh trang hon nhan'),
+  identifier('idno', 'medicare|tfn|ird|nhi', 'id|no|number|num'),
+  // Listed here because `Postcode` ends like a code and `BankAccount` once read as a count.
+  identifier('bank', 'bank (?:account|acc|acct)|so ?tk', 'no|number|num'),
+  identifier('address', 'suburb|post ?code|postal code|zip ?code', 'name'),
 ];
 
 /** Checked after keys and metadata were left out; the first match wins. */
@@ -47,6 +51,10 @@ export const WORD_RULES = [
     'nguoi (?:lien he|than|dai dien|nhan|gui|mua|phu trach)',
   ].join('|')),
   rule('address', 'dia ?chi|noi ?sinh|noi (?:dang ky )?(?:khai sinh|thuong tru|tam tru)|noi o|thuong ?tru|tam ?tru|que ?quan|nguyen quan|ho khau|hktt|birth ?place|place of birth|home ?town'),
+  rule('name', '(?:cust|client|member) ?name'),
+  // A whole word, so BusinessName, ClassName and AddressNo (…ss|N…) are not social security numbers.
+  rule('idno', 'ssn\\w*|\\w*ssn|social security \\w+'),
+  rule('phone', 'mob(?: (?:no|num|number))?$'),
   rule('account', 'user ?name|ten dang nhap|tai khoan dang nhap|zalo|facebook'),
   rule('pii', 'gioi ?tinh|gender|sex|quoc ?tich|nationality|hon nhan|marital|spouse|nguoi than|avatar|selfie|portrait|anh (?:the|chan dung|dai dien|cccd|cmnd|can cuoc)|(?:id card|passport|face) (?:image|photo|scan|picture)'),
 ];

@@ -12,6 +12,7 @@ import { verifyConfig } from './integrity.mjs';
 import { AGENTS, isProxied } from './agents.mjs';
 import { accessOf, dbTypeOf } from './databases.mjs';
 import { LOCAL_SERVER } from './provision.mjs';
+import { readSchema } from './rename.mjs';
 import { layoutProblems } from './boundary.mjs';
 import { appOutdated } from './boundary-review.mjs';
 import { LEVEL_SERVER, runAsUser } from './boundary-run.mjs';
@@ -220,20 +221,12 @@ const WRITE_PERMS_SQL = `SELECT CASE WHEN HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE
  * Start a server, run the MCP handshake and tools/list (plus `SELECT 1` through execute_sql_query
  * for the SQL server) within its timeout; the child is always killed. Row data is never reported.
  */
-async function probeServer(cfg, name) {
-  const check = `server ${name}`;
-  const fail = (detail) => ({ check, status: 'fail', detail: clip(detail) });
-  if (!Object.hasOwn(cfg.servers || {}, name)) return fail('not configured');
-  let spec, env;
-  try {
-    spec = serverSpec(cfg, name);
-    env = serverEnv(cfg, name);
-  } catch (e) { return fail(e.message); }
+/** Start a server, do the MCP handshake and tools/list, run `use` within the server's timeout; the child is always killed. */
+async function withServer(cfg, name, profile, use) {
+  const spec = serverSpec(cfg, name, profile);
+  const env = serverEnv(cfg, name, profile);
   const timeout = spec.timeout || DEFAULT_TIMEOUT;
-  let child;
-  try {
-    child = spawnCommand(spec.command, spec.args || [], { cwd: spec.cwd || undefined, env: { ...process.env, MCP_MANAGER_ROOT: ROOT, ...env }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-  } catch (e) { return fail(e.message); }
+  const child = spawnCommand(spec.command, spec.args || [], { cwd: spec.cwd || undefined, env: { ...process.env, MCP_MANAGER_ROOT: ROOT, ...env }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   const { promise: ended, reject: end } = Promise.withResolvers();
   ended.catch(() => {});
   let lastErr = '';
@@ -263,6 +256,39 @@ async function probeServer(cfg, name) {
     await request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'mcp-manager-doctor', version: '1' } });
     send({ method: 'notifications/initialized' });
     const tools = (await request('tools/list', {}))?.tools ?? [];
+    return await use({ spec, tools, request });
+  } finally {
+    clearTimeout(timer);
+    child.stdin.end();
+    killTree(child);
+  }
+}
+
+/** Every column name the SQL server's `profile` reaches, for the dashboard's masking tab. */
+export async function columnNames(cfg, profile) {
+  const name = cfg.sql.server;
+  if (!Object.hasOwn(cfg.servers || {}, name)) throw new Error(`SQL server "${name}" is not configured`);
+  return withServer(cfg, name, profile, async ({ tools, request }) => {
+    const tool = tools.find((t) => t.name === 'execute_sql_query') ?? tools.find((t) => t.name === 'mssql_query');
+    if (!tool) throw new Error('the server exposes neither execute_sql_query nor mssql_query');
+    const run = (args) => request('tools/call', { name: tool.name, arguments: args });
+    const schema = await readSchema(tool, run, cfg.sql.profiles[profile]?.MSSQL_ALLOWED_DATABASES);
+    const columns = [...new Set(schema.columns)].sort();
+    if (!columns.length) throw new Error('no column names came back');
+    return { columns, databases: schema.databases };
+  });
+}
+
+/**
+ * Start a server and list its tools (plus `SELECT 1` through execute_sql_query for the SQL server).
+ * Row data is never reported.
+ */
+async function probeServer(cfg, name) {
+  const check = `server ${name}`;
+  const fail = (detail) => ({ check, status: 'fail', detail: clip(detail) });
+  if (!Object.hasOwn(cfg.servers || {}, name)) return fail('not configured');
+  try {
+    return await withServer(cfg, name, undefined, async ({ spec, tools, request }) => {
     let detail = `${tools.length} tools`;
     if ((name === cfg.sql?.server || name === LOCAL_SERVER) && tools.some((t) => t.name === 'execute_sql_query')) {
       const r = await request('tools/call', { name: 'execute_sql_query', arguments: { query: 'SELECT 1 AS ok' } });
@@ -279,12 +305,9 @@ async function probeServer(cfg, name) {
       detail += text.includes('CAN_WRITE_NO') ? '; login is read-only' : '; write permissions could not be checked';
     }
     return { check, status: 'pass', detail };
+    });
   } catch (e) {
     return fail(e.message);
-  } finally {
-    clearTimeout(timer);
-    child.stdin.end();
-    killTree(child);
   }
 }
 

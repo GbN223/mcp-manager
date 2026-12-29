@@ -58,17 +58,81 @@ function aliasOf(item) {
   return ['', item]; // an unnamed expression
 }
 
-/** The kind the columns in `expr` give its result, or null. Counts and CASE conditions output no value of theirs. */
-function kindOfExpr(expr, classify) {
+// XQuery inside a string literal reads a T-SQL column or variable: `sql:column("c.Email")`, `sql:variable("@e")`.
+const XQUERY_REF = /sql:(?:column|variable)\s*\(\s*(?:"|'')?([^"')]+)/gi;
+const XQUERY_COMMENT = /\(:(?:(?!\(:|:\))[\s\S])*:\)/g;
+
+/** XQuery comments nest, so the innermost ones go first. */
+function withoutComments(xquery) {
+  for (let before; before !== xquery;) xquery = (before = xquery).replace(XQUERY_COMMENT, ' ');
+  return xquery;
+}
+
+/** The names one token of an expression reads: itself, or those an XQuery literal refers to. */
+function namesOf(tk, next) {
+  if (tk.name !== null) return next?.t === '(' ? [] : [tk.name];
+  if (tk.text === null) return [];
+  return Array.from(withoutComments(tk.text).matchAll(XQUERY_REF), (m) => m[1].split('.').pop().replace(/[[\]]/g, '').trim());
+}
+
+/**
+ * `SET @v = expr` and `DECLARE @v type = expr` name a value like an alias does (`SELECT @v = col` is a select item).
+ * A comparison `@v = col` reads the same and only masks more.
+ */
+function assignments(tokens) {
+  const out = [];
+  tokens.forEach((tk, i) => {
+    if (!tk.name?.startsWith('@')) return;
+    let j = i + 1;
+    if (tokens[j]?.word === 'as') j++;
+    if (tokens[j]?.name) j++; // the declared type
+    if (tokens[j]?.t === '(') { while (j < tokens.length && tokens[j].t !== ')') j++; j++; }
+    if (tokens[j]?.t === '+') j++;
+    if (tokens[j]?.t !== '=') return;
+    const expr = [];
+    for (let depth = 0; ++j < tokens.length;) {
+      const next = tokens[j];
+      if (next.t === '(') depth++;
+      else if (next.t === ')') { if (!depth) break; depth--; }
+      else if (!depth && (next.t === ',' || next.t === ';' || LIST_END.has(next.word))) break;
+      expr.push(next);
+    }
+    out.push([tk.name, expr]);
+  });
+  return out;
+}
+
+const LENGTH_OF = new Set(['len', 'datalength']);
+
+/**
+ * Index of the `)` closing LEN(column) / DATALENGTH(column) at `i`, else 0. A length is not the value, but only of a
+ * stored column: one the SQL itself `derived` (REPLICATE('a', Phone)) can carry the value as its length.
+ */
+function lengthEnd(expr, i, classify, derived) {
+  if (!LENGTH_OF.has(expr[i].word) || expr[i - 1]?.t === '.' || expr[i + 1]?.t !== '(') return 0;
+  let j = i + 2;
+  while (expr[j + 1]?.t === '.') j += 2;
+  const name = expr[j]?.name;
+  if (!name || expr[j + 1]?.t !== ')' || name.startsWith('@') || derived.has(name.toLowerCase())) return 0;
+  return classify(name) === 'secret' ? 0 : j + 1;
+}
+
+/** The kind the columns in `expr` give its result, or null. Counts, lengths and CASE conditions output no value of theirs. */
+function kindOfExpr(expr, classify, derived) {
   if ((expr[0].word === 'count' || expr[0].word === 'count_big') && expr[1]?.t === '(') return null;
   const kinds = new Set();
   let condition = false;
+  let skip = 0;
   expr.forEach((tk, i) => {
+    if (i <= skip && skip) return;
+    if ((skip = lengthEnd(expr, i, classify, derived))) return;
     if (tk.word === 'when') condition = true;
     else if (tk.word === 'then') condition = false;
-    if (condition || tk.name === null || expr[i + 1]?.t === '(') return;
-    const kind = classify(tk.name);
-    if (kind) kinds.add(kind);
+    if (condition) return;
+    for (const name of namesOf(tk, expr[i + 1])) {
+      const kind = classify(name);
+      if (kind) kinds.add(kind);
+    }
   });
   if (kinds.has('secret')) return 'secret';
   return kinds.size > 1 ? 'pii' : (kinds.values().next().value ?? null);
@@ -81,14 +145,15 @@ function kindOfExpr(expr, classify) {
 export function aliasKinds(sql, classify) {
   const tokens = tokenize(sql);
   const items = tokens.flatMap((tk, i) => (tk.word === 'select' ? selectItems(tokens, i) : []));
-  const aliases = items.map(aliasOf).filter(Boolean);
+  const aliases = [...items.map(aliasOf).filter(Boolean), ...assignments(tokens)];
   const out = new Map();
+  const derived = new Set(aliases.map(([alias]) => alias.trim().toLowerCase()));
   const known = (name) => out.get(name.toLowerCase()) ?? classify(name);
   for (let pass = 0, grew = true; grew && pass < 5; pass++) {
     grew = false;
     for (const [alias, expr] of aliases) {
       const key = alias.trim().toLowerCase();
-      const kind = !out.has(key) && expr.length && kindOfExpr(expr, known);
+      const kind = !out.has(key) && expr.length && kindOfExpr(expr, known, derived);
       if (kind) { out.set(key, kind); grew = true; }
     }
   }

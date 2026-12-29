@@ -21,10 +21,10 @@ import { detectProjectHosts, installProject, projectKey, projectStatus, uninstal
 import { changePassphrase, deleteSecret, exportSecrets, importSecrets, lockVault, protectVault, readAudit, readSecrets, refId, serverEnv, setSecret, setVaultActor, unlockVault, vaultStatus, CONFIG_HEAD_ID, REF_PREFIX, SECRETS_PATH, LOCKED_MESSAGE } from './vault.mjs';
 import { auth as oauthFlow } from '@modelcontextprotocol/sdk/client/auth.js';
 import { checkRemoteUrl, oauthIds, VaultOAuthProvider } from './oauth.mjs';
-import { checkFolder, doctor, listActions, runAction } from './actions.mjs';
+import { checkFolder, columnNames, doctor, listActions, runAction } from './actions.mjs';
 import { migrateAll, plainSecrets } from './secrets-migrate.mjs';
-import { maskData, validateMask, MASK_KEY_ID } from './mask.mjs';
-import { decodeMask, removeProfileNames, renamerFor, revealNames } from './rename.mjs';
+import { COLUMN_EXAMPLES, Masker, maskData, validateMask, MASK_KEY_ID } from './mask.mjs';
+import { decodeMask, profileColumns, removeProfileColumns, removeProfileNames, renamerFor, revealNames, saveProfileColumns } from './rename.mjs';
 import { approveTool, decideApproval, listApprovals, listQuarantine, listSessionGrants, revokeSessionGrant, validatePolicy } from './guard.mjs';
 import { pruneLogs, statsCsv, usageStats } from './stats.mjs';
 import { guardInstalled, guardTargets, installGuard, uninstallGuard } from './dbguard.mjs';
@@ -765,12 +765,12 @@ async function route(req, res) {
     if (b === 'profiles' && n) {
       checkName(n);
       const prev = Object.hasOwn(c.sql.profiles, n) ? c.sql.profiles[n] : undefined;
-      if (m === 'DELETE') { delete c.sql.profiles[n]; c.sql.hideAll = (c.sql.hideAll ?? []).filter((p) => p !== n); if (c.sql.active === n) c.sql.active = Object.keys(c.sql.profiles)[0] || ''; removeProfileNames(n); }
+      if (m === 'DELETE') { delete c.sql.profiles[n]; c.sql.hideAll = (c.sql.hideAll ?? []).filter((p) => p !== n); if (c.sql.active === n) c.sql.active = Object.keys(c.sql.profiles)[0] || ''; removeProfileNames(n); removeProfileColumns(n); }
       else if (m === 'PUT') {
         const pr = await body(req);
         if (!strMap(pr)) throw httpError(400, 'profile values must be strings');
         c.sql.profiles[n] = mergeSecrets(pr, prev, `profiles/${n}`);
-        if (prev && JSON.stringify(pr) !== JSON.stringify(prev)) removeProfileNames(n);
+        if (prev && JSON.stringify(pr) !== JSON.stringify(prev)) { removeProfileNames(n); removeProfileColumns(n); }
       } else return json(res, 405, {});
       saveConfig(c);
       dropUnused(prev, c);
@@ -779,6 +779,13 @@ async function route(req, res) {
       const { profile } = await body(req);
       if (typeof profile !== 'string' || !Object.hasOwn(c.sql.profiles, profile)) return json(res, 400, { error: 'unknown profile' });
       c.sql.active = profile;
+    } else if (b === 'columns' && m === 'POST') {
+      const { profile } = await body(req);
+      if (typeof profile !== 'string' || !Object.hasOwn(c.sql.profiles, profile)) return json(res, 400, { error: 'unknown profile' });
+      let found;
+      try { found = await columnNames(c, profile); } catch (e) { throw httpError(502, `could not read the columns: ${e.message}`); }
+      saveProfileColumns(profile, found.columns, found.databases);
+      return json(res, 200, { columns: found.columns.length, databases: found.databases });
     } else if (b === 'hide-all' && m === 'PUT') {
       const { profile, on } = await body(req);
       if (typeof profile !== 'string' || !Object.hasOwn(c.sql.profiles, profile)) return json(res, 400, { error: 'unknown profile' });
@@ -816,6 +823,19 @@ async function route(req, res) {
   }
   if (a === 'replies' && m === 'GET') return json(res, 200, decodedReplies(c.mask));
   if (a === 'hidden-names' && m === 'GET') return json(res, 200, { names: renamerFor(decodeMask(c.mask))?.names ?? [] });
+  // What the masking tab's settings, saved or not, do to column names. Only kinds are decided here, so any key will do.
+  if (a === 'mask-columns' && m === 'POST') {
+    const { columns, keep, unmask, strict, names = [] } = await body(req);
+    const mk = { enabled: true, columns, keep, unmask, strict, patterns: [] };
+    try { validateMask(mk); } catch (e) { throw httpError(400, e.message); }
+    const masker = new Masker({ key: 'preview', columns, keep, unmask, strict });
+    const rules = new Masker({ key: 'preview' }); // without settings: only these can be unticked
+    return json(res, 200, {
+      builtIn: Object.entries(COLUMN_EXAMPLES),
+      checked: names.map((name) => [String(name), masker.columnPlan(name)]),
+      profiles: profileColumns().map((p) => ({ profile: p.profile, databases: p.databases, columns: p.columns.map((name) => [name, masker.columnPlan(name), rules.classify(name)]) })),
+    });
+  }
   if (a === 'mask' && m === 'PUT') {
     const mk = await body(req);
     try { validateMask(mk); } catch (e) { throw httpError(400, e.message); }

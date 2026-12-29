@@ -110,9 +110,10 @@ numbers, number plates and Vietnamese full names (`Nguyễn Văn …`, or after 
 tokens, and so do CMND, passport, tax, social insurance, bank account numbers and birth dates written after their
 label (`STK …`, `sinh ngày …`). `…Id`, `Is…`/`Has…` and metadata columns (`…Type`, `…Status`, `…Date`, `…Code`, …)
 get only that text scan, because the query chooses the name (`SELECT Email AS xId`), unless the name itself says
-what it holds (`NationalID`, `MaritalStatus`) or is listed in full under *Extra columns*.
+what it holds (`NationalID`, `MaritalStatus`, `Postcode`, `Medicare_ID`) or is listed in full under *Extra columns*.
 
-**Aliases.** `SELECT CCCD AS x`, `x = HoTen`, `CONCAT(HoDem, Ten) AS x`, also through CTEs, subqueries and variables:
+**Aliases.** `SELECT CCCD AS x`, `x = HoTen`, `CONCAT(HoDem, Ten) AS x`, `sql:column("CCCD")` inside XQuery, also
+through CTEs, subqueries and variables:
 the output column is masked like its source (`mask-sql.mjs` reads the `query` argument of the call). `COUNT` and
 `CASE` conditions are left readable. Not traced: names a stored procedure or view gives its columns, CTE column lists
 (`WITH c (a) AS …`), the later branches of a `UNION`, and `SELECT INTO` a table queried in a later call. Strict mode
@@ -182,12 +183,23 @@ are 64-bit deterministic pseudonyms, not encryption: they are stable while the k
 for low-entropy values, and a value that already looks like a token is passed through. Old 10-hex tokens are still
 recognised and left untouched.
 
-*Strict mode* covers result columns of the built-in SQL server and markdown/CSV tables of any server: unknown columns,
+*Strict mode* covers result columns of the built-in SQL server, markdown/CSV tables of any server and JSON rows (a
+top-level array, or the array under `rows`, `records`, `recordset(s)` or `data`; a top-level list of schema objects is
+masked too): unknown columns,
 aliases and expressions become `PII_…` tokens, and a column named like an ID or metadata shows only values that say
 nothing by themselves (booleans, dates, GUIDs, integers up to 8 digits, common status words); the rest become tokens.
-Not covered: JSON of other servers (value scan only) and an alias that contains a keep word, so keep those words
+Not covered: other JSON shapes (column rules and value scan only) and an alias that contains a keep word, so keep those words
 specific. An agent can also probe with `WHERE` conditions; only the
 database login's permissions stop that.
+
+**Which columns are masked** (Data masking tab) lists the built-in kinds with example names, checks any column names
+you type against the settings on screen, and shows the cached column names of each *Hide all* profile, gathered from
+every database the profile can reach. **Load columns** reads them on demand for a profile without *Hide all*
+(names only, kept in `column-names/` in the data folder). Untick a column a built-in rule caught to stop masking that exact name
+(`mask.unmask`, all databases; its values are still scanned, and secrets stay redacted).
+
+`LEN(column)` / `DATALENGTH(column)` of a stored, non-secret column is not masked when given a neutral alias (`AS n`):
+the AI can check for malformed values without seeing them.
 
 **Hidden schema names** (Data masking tab, `mask.hide`): listed tables and columns reach the AI as keyed aliases
 — `Customer.Salary` → `t_3fa1c2d4e5.c_money_91bc07a1b2` — in results, keys, errors and definitions (tools,
