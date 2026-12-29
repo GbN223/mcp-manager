@@ -61,7 +61,7 @@ test('logged SQL arguments hide string literals and bound values; other text sta
   assert.deepEqual(r.redactSqlLiterals({ params: { x: 'plain' }, path: 'a' }), { params: { x: 'plain' }, path: 'a' }, 'no query: not bound values');
 });
 
-test('SQL-aware rename leaves literals, comments and params values alone; every alias is unique', () => {
+test('SQL-aware rename: results keep literals, the AI\'s calls get real names in literals and params too; every alias is unique', () => {
   const many = { hide: Array.from({ length: 400 }, (_, i) => `Table_${i}`), columns: [], keep: [], patterns: [] };
   const aliases = r.renamerFor(many).names.map(([, a]) => a);
   assert.equal(new Set(aliases).size, aliases.length, 'no alias overwrites another');
@@ -69,18 +69,23 @@ test('SQL-aware rename leaves literals, comments and params values alone; every 
   const alias = Object.fromEntries(n.names);
   const sql = `SELECT ${alias.Salary} FROM ${alias.Customer} WHERE Note = '${alias.Customer}' -- ${alias.Salary}\n/* ${alias.Customer} */`;
   assert.equal(r.revealNames(sql, mask), `SELECT Salary FROM Customer WHERE Note = '${alias.Customer}' -- ${alias.Salary}\n/* ${alias.Customer} */`);
-  assert.equal(r.hideNames('SELECT Salary FROM Customer WHERE Note = \'Customer\'', mask), `SELECT ${alias.Salary} FROM ${alias.Customer} WHERE Note = 'Customer'`);
+  assert.equal(r.hideNames('SELECT Salary FROM Customer WHERE Note = \'Customer\'', mask), `SELECT ${alias.Salary} FROM ${alias.Customer} WHERE Note = '${alias.Customer}'`);
   assert.deepEqual(r.revealArgs({
     query: sql,
     params: { note: alias.Customer, Customer: alias.Salary },
     tableName: alias.Customer,
     nested: { [alias.Salary]: 'value' },
   }, mask), {
-    query: `SELECT Salary FROM Customer WHERE Note = '${alias.Customer}' -- ${alias.Salary}\n/* ${alias.Customer} */`,
-    params: { note: alias.Customer, Customer: alias.Salary },
+    query: `SELECT Salary FROM Customer WHERE Note = 'Customer' -- Salary\n/* Customer */`,
+    params: { note: 'Customer', Customer: 'Salary' },
     tableName: 'Customer',
     nested: { Salary: 'value' },
   });
+  // A hidden name in a literal gets no brackets and cannot end the literal; masked values are never turned back.
+  const odd = { ...mask, hide: ["O'Brien Sales"] };
+  const word = r.renamerFor(odd).names[0][1];
+  assert.equal(r.revealArgs({ query: `SELECT ${word} FROM x WHERE s = N'${word}' AND n = 'NAME_0123456789abcdef'` }, odd).query,
+    `SELECT [O'Brien Sales] FROM x WHERE s = N'O''Brien Sales' AND n = 'NAME_0123456789abcdef'`);
 });
 
 test('proxy: a "hide all" SQL profile hides every table/column name, read from the database once', async () => {
@@ -297,13 +302,13 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   assert.ok(!hidden.test(JSON.stringify(pg.result)), 'prompt content must not leak hidden names');
   const qa = await rpc('tools/call', { name: 'q', arguments: { sql: `SELECT ${alias.Salary} FROM ${alias.Customer} WHERE x = '${alias.Customer}'` } });
   const qout = JSON.parse(qa.result.content[0].text);
-  assert.equal(qout.got, `SELECT ${alias.Salary} FROM ${alias.Customer} WHERE x = '${alias.Customer}'`, 'echo is aliased again, literal untouched');
+  assert.equal(qout.got, `SELECT ${alias.Salary} FROM ${alias.Customer} WHERE x = '${alias.Customer}'`, 'echo is aliased again, the literal too');
   const err = await rpc('tools/call', { name: 'q', arguments: { sql: 'boom' } });
   assert.ok(!hidden.test(JSON.stringify(err.error)), 'error text must not leak hidden names');
   await new Promise((ok) => { p.on('exit', ok); p.stdin.end(); });
   const lines = fs.readFileSync(received, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   const toolCall = lines.find((l) => l.kind === 'tool');
-  assert.equal(toolCall.v.sql, `SELECT Salary FROM Customer WHERE x = '${alias.Customer}'`, 'SQL identifiers revealed, string literal left as the AI wrote it');
+  assert.equal(toolCall.v.sql, `SELECT Salary FROM Customer WHERE x = 'Customer'`, 'the server gets real names, in literals too');
   assert.equal(lines.find((l) => l.kind === 'resource').v.uri, 'db://Customer', 'resource uri revealed for the server');
   assert.deepEqual(lines.find((l) => l.kind === 'prompt').v, { name: 'report', arguments: { Customer: 'plain' } }, 'prompt argument name revealed, value untouched');
 });

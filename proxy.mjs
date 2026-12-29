@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import readline from 'node:readline';
 import { normalizeConfig, serverSpec, spawnCommand, CONFIG_PATH } from './lib.mjs';
+import { accessOf, dbTypeOf } from './databases.mjs';
 import { writeLog } from './logs.mjs';
 import { trustedConfig, TAMPERED_MESSAGE } from './integrity.mjs';
 import { MASK_SESSION_ENV, maskData, maskResult, newMaskSession } from './mask.mjs';
@@ -542,6 +543,11 @@ function onClientLine(line) {
           const next = loadTrusted();
           if (!next) return refuse(msg, 'error', TAMPERED_MESSAGE);
           adoptConfig(next);
+        }
+        // A database package without a read-only switch of its own: only its reading tools pass while Access is Read only.
+        const server = cfg.servers[NAME], readTools = dbTypeOf(server)?.readTools;
+        if (readTools && accessOf(server).level !== 'write' && !readTools.includes(msg.params?.name)) {
+          return refuse(msg, 'read-only', `"${NAME}" is read only, so ${msg.params?.name} was not run. The owner sets Access in PeterGuard → SQL profiles.`);
         }
         return prepareNames().then(() => {
           // Hidden schema names: the AI writes aliases; the guard, the log and the server see the real names.

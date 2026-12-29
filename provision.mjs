@@ -1,7 +1,8 @@
 // What `setup` adds on a machine without PeterGuard's database servers: the two SQL Server MCP servers in servers/,
 // the software they need (Windows, through winget), and the SQL login of the built-in one, taken from a file made on
 // another machine (`db export`) or asked for in the terminal.
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -48,9 +49,25 @@ const hasOdbc = () => /ODBC Driver 1[78] for SQL Server/.test(regQuery('HKLM\\SO
 /** winget ids of what the local server still lacks. */
 export const missingPrereqs = () => (process.platform !== 'win32' ? [] : [!findUv() && 'astral-sh.uv', !hasOdbc() && 'Microsoft.msodbcsql.18'].filter(Boolean));
 
+const wingetArgs = (id) => ['install', '--id', id, '-e', '--silent', '--accept-package-agreements', '--accept-source-agreements'];
+
 function winget(id) {
   console.log(`installing ${id} with winget (Windows may ask for permission)…`);
-  spawnSync('winget', ['install', '--id', id, '-e', '--silent', '--accept-package-agreements', '--accept-source-agreements'], { stdio: 'inherit' });
+  spawnSync('winget', wingetArgs(id), { stdio: 'inherit' });
+}
+
+/**
+ * The command that runs `uvx` on this computer, installing uv with winget first when it is missing (`install` false:
+ * only look). The full path is returned when PATH lacks it: agents started before the install keep the old PATH.
+ */
+export async function ensureUvx({ install = process.platform === 'win32' } = {}) {
+  const exe = process.platform === 'win32' ? 'uvx.exe' : 'uvx';
+  if ((process.env.PATH || '').split(path.delimiter).some((d) => d && fs.existsSync(path.join(d, exe)))) return 'uvx';
+  const beside = () => { const uv = findUv(); return uv && `${uv.slice(0, uv.lastIndexOf('/'))}/uvx.exe`; };
+  let why = '';
+  if (install && !beside()) await promisify(execFile)('winget', wingetArgs('astral-sh.uv'), { windowsHide: true, timeout: 5 * 60_000 }).catch((e) => { why = ` (winget: ${e.message.trim()})`; });
+  if (beside()) return beside();
+  throw new Error(`this server runs with uv, which is not on this computer${why}: install it from https://docs.astral.sh/uv/ and add the database again`);
 }
 
 /**

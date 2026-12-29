@@ -271,8 +271,9 @@ async function probeServer(cfg, name) {
     }
     // Access "Read only" is a switch an agent with a shell could flip; the login's own grants are not.
     const acc = accessOf(cfg.servers[name], spec.env);
-    if (acc?.type === 'mssql' && acc.level === 'read' && tools.some((t) => t.name === 'mssql_query')) {
-      const r = await request('tools/call', { name: 'mssql_query', arguments: { query: WRITE_PERMS_SQL } });
+    const queryTool = { mssql: 'mssql_query', 'mssql-builtin': 'execute_sql_query' }[acc?.type];
+    if (acc?.level === 'read' && tools.some((t) => t.name === queryTool)) {
+      const r = await request('tools/call', { name: queryTool, arguments: { query: WRITE_PERMS_SQL } });
       const text = (r?.content || []).map((c) => c.text ?? '').join(' ');
       if (text.includes('CAN_WRITE_YES')) return { check, status: 'warn', detail: `${detail}; access is Read only but this login can write (INSERT/UPDATE/DELETE/ALTER): only PeterGuard's switch stops writes. Use a login with read permissions only` };
       detail += text.includes('CAN_WRITE_NO') ? '; login is read-only' : '; write permissions could not be checked';

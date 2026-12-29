@@ -10,6 +10,11 @@ import { parseArgs, parseEnv } from 'node:util';
 import { loadConfig, serverSpec, redactEnv, spawnCommand, readHidden, SECRET_RE, UNSAFE_KEYS, DIR_MODE, FILE_MODE, ROOT, DATA_DIR, STATE_DIR, CONFIG_PATH } from './lib.mjs';
 import { LOG_DIR, LOG_KEY_ID, logDay, logFile, openLine } from './logs.mjs';
 import { pageRecords } from './log-page.mjs';
+import { REVEAL_AGENTS, setReveal } from './reveal-install.mjs';
+import { revealMap } from './reveal.mjs';
+import { revealText } from './reveal-words.mjs';
+import { forgetReplies, readReplies, repliesStamp } from './replies.mjs';
+import { forgetTokens } from './token-store.mjs';
 import { acceptConfig, adoptUnsigned, configChanges, revertConfig, saveConfig, trustedConfig, verifyConfig, CONFIG_KEY_ID, TAMPERED_MESSAGE } from './integrity.mjs';
 import { AGENTS, agentById, isProxied } from './agents.mjs';
 import { detectProjectHosts, installProject, projectKey, projectStatus, uninstallProject, PROJECT_HOST_IDS } from './projects.mjs';
@@ -23,8 +28,9 @@ import { decodeMask, removeProfileNames, renamerFor, revealNames } from './renam
 import { approveTool, decideApproval, listApprovals, listQuarantine, listSessionGrants, revokeSessionGrant, validatePolicy } from './guard.mjs';
 import { pruneLogs, statsCsv, usageStats } from './stats.mjs';
 import { guardInstalled, guardTargets, installGuard, uninstallGuard } from './dbguard.mjs';
-import { accessOf, buildDbServer, dbCatalog, dbTypeOf, profileWithAccess, withAccess } from './databases.mjs';
-import { addDbServers, connectDb, DB_FILE, ensurePrereqs, exportDb, importDb, setupServers } from './provision.mjs';
+import { accessOf, buildDbServer, connectionOf, dbCatalog, dbTypeOf, profileWithAccess, withAccess, withConnection } from './databases.mjs';
+import { addDbServers, connectDb, DB_FILE, ensurePrereqs, ensureUvx, exportDb, importDb, setupServers } from './provision.mjs';
+import { checkUpdate, installUpdate } from './update.mjs';
 import { AGENT_ROOT, BOUNDARY_ACTIVE, BOUNDARY_APPLICABLE, DEPLOYED, boundaryEnabled, currentApp, isElevated, relaunchElevated } from './boundary-meta.mjs';
 import { PASSPHRASE_NEEDED, applyUpdate, boundaryStatus, brokerOptions, disableBoundary, enableBoundary, ensureBroker, hasPassphrase, openDashboardMedium, openProtectedBrowser, openUrlMedium, pruneApps, removeProtected, runInApp, serverPath, spawnApp } from './boundary.mjs';
 import { appOutdated, review } from './boundary-review.mjs';
@@ -39,6 +45,22 @@ const runningActions = new Set(); // one concurrent run per action
 let picking = false; // one native folder dialog at a time
 let reviewed = null; // Boundary Mode: the update shown to the owner
 let updating = { running: false, step: null, error: null };
+let pulling = false; // one update of this folder at a time
+const firstStarts = new Map(); // server name -> outcome of its first start
+const FIRST_START_MS = 10 * 60_000; // a database package can take minutes to download
+
+/**
+ * Starts a newly added database server once, so its package is downloaded now and not within an agent's start
+ * timeout, and keeps whether it works for the page to show.
+ */
+function firstStart(cfg, name) {
+  firstStarts.set(name, { status: 'starting' });
+  const s = { ...cfg.servers[name], timeout: FIRST_START_MS };
+  doctor({ ...cfg, servers: { ...cfg.servers, [name]: s } }, [name])
+    .then((r) => r.checks.find((x) => x.check === `server ${name}`))
+    .then(({ status, detail }) => firstStarts.set(name, { status, detail }))
+    .catch((e) => firstStarts.set(name, { status: 'fail', detail: e.message }));
+}
 // Fingerprint of this process's code: `open` replaces a running dashboard whose code differs (e.g. after an update).
 const BUILD = crypto.createHash('sha256')
   .update(fs.readdirSync(ROOT).filter((f) => f.endsWith('.mjs')).sort().map((f) => f + fs.readFileSync(path.join(ROOT, f), 'utf8')).join('\0') + (DEPLOYED ? ROOT : ''))
@@ -137,8 +159,14 @@ function publicConfig(c) {
   for (const [n, s] of Object.entries(c.servers)) { const x = accessOf(s); if (x) access[n] = x; }
   const sqlSrv = c.servers[c.sql.server];
   const profileAccess = sqlSrv && dbTypeOf(sqlSrv)?.access?.apply ? Object.fromEntries(Object.entries(c.sql.profiles).map(([n, p]) => [n, accessOf(sqlSrv, { ...sqlSrv.env, ...p })])) : {};
+  // Added database servers, edited on the SQL profiles tab; the SQL server's connections are the profiles themselves.
+  const connections = {};
+  for (const [n, s] of Object.entries(c.servers)) {
+    const x = n !== c.sql.server && connectionOf(s);
+    if (x) connections[n] = { ...x, values: redactEnv(x.values) };
+  }
   const boundary = { active: BOUNDARY_ACTIVE, supported: BOUNDARY_APPLICABLE, elevated: isElevated(), platform: process.platform, passphrase: hasPassphrase(STATE_DIR), outdated: DEPLOYED && codeOutdated() };
-  return { ...c, sig: undefined, servers, sql: { ...c.sql, profiles, access: profileAccess }, access, integrity, agents, installed, projects, projectHosts: PROJECT_HOST_IDS, dataDir: DATA_DIR, boundary, vault: { ...c.vault, ...vault } };
+  return { ...c, sig: undefined, servers, sql: { ...c.sql, profiles, access: profileAccess }, access, connections, integrity, agents, installed, projects, projectHosts: PROJECT_HOST_IDS, dataDir: DATA_DIR, boundary, vault: { ...c.vault, ...vault } };
 }
 
 export const EXCLUSIVE_MODES = ['off', 'warn', 'enforce'];
@@ -245,6 +273,7 @@ export function install(id, { exclusive = false } = {}) {
   if (exclusive) for (const n of Object.keys(current)) if (!set[n] && !remove.includes(n)) remove.push(n);
   a.write(set, remove);
   if (id === 'omp') writeUserFile(ompApprovalExtension(), `export { default } from ${JSON.stringify(pathToFileURL(path.join(AGENT_ROOT, 'omp-approval.mjs')).href)};\n`);
+  if (c.mask.reveal) syncReveal(id, true);
   return Object.keys(set).filter((n) => isProxied(set[n]));
 }
 
@@ -262,7 +291,35 @@ export function uninstall(id) {
   for (const [n, s] of Object.entries(a.read())) if (isProxied(s) && c.servers[n] && !c.servers[n].url) set[n] = originalSpec(c.servers[n]);
   a.write(set);
   if (id === 'omp') removeUserFile(ompApprovalExtension());
+  syncReveal(id, false);
   return Object.keys(set);
+}
+
+/** The reply decoder of one agent; what is left to do by hand goes to stderr and is returned. */
+function syncReveal(id, on) {
+  let todo;
+  try { todo = setReveal(id, on, { root: AGENT_ROOT }); }
+  catch (e) { todo = `${id}: reply decoder not ${on ? 'installed' : 'removed'}: ${e.message}`; }
+  if (todo) process.stderr.write(`[reveal] ${todo}\n`);
+  return todo;
+}
+
+/** Aliases and masked tokens of a pasted reply back into real names and values. */
+const decodeReply = (text, mask) => {
+  const map = revealMap(mask);
+  return revealText(text, (w) => map.get(w));
+};
+
+// The Replies tab polls; the name map is only rebuilt when a reply or the mask rules changed.
+let replyCache = { stamp: null, replies: [] };
+function decodedReplies(mask) {
+  const stamp = `${repliesStamp()}\n${JSON.stringify(mask)}`;
+  if (stamp !== replyCache.stamp) {
+    const saved = readReplies();
+    const map = saved.length ? revealMap(mask) : null;
+    replyCache = { stamp, replies: saved.map((r) => ({ ...r, text: revealText(r.text, (w) => map.get(w)) })) };
+  }
+  return replyCache.replies;
 }
 
 /** Copy skills/mcp-manager into an agent's global skills folder. */
@@ -615,7 +672,16 @@ async function route(req, res) {
     } catch (e) { throw httpError(e.status || 400, e.message); }
     return json(res, 200, publicConfig(loadConfig()).vault);
   }
+  if (m === 'GET' && a === 'databases' && b) return json(res, 200, maskData(firstStarts.get(b) ?? { status: 'unknown' }, c.mask));
   if (m === 'GET' && a === 'databases') return json(res, 200, dbCatalog());
+  if (a === 'update' && (m === 'GET' || m === 'POST')) {
+    if (pulling) throw httpError(409, 'an update is being installed');
+    const { to } = m === 'POST' ? await body(req) : {};
+    pulling = m === 'POST';
+    try { return json(res, 200, m === 'POST' ? await installUpdate({ to }) : await checkUpdate()); }
+    catch (e) { throw httpError(400, e.message); }
+    finally { pulling = false; }
+  }
   if (m === 'POST' && a === 'databases') {
     const { name, type, values, level, agents } = await body(req);
     if (typeof name !== 'string') throw httpError(400, 'name is required');
@@ -623,12 +689,19 @@ async function route(req, res) {
     if (Object.hasOwn(c.servers, name)) throw httpError(409, `server "${name}" already exists`);
     if (values !== undefined && !isObj(values)) throw httpError(400, 'values must be an object');
     let s;
-    try { s = buildDbServer(type, values, level); } catch (e) { throw httpError(400, e.message); }
+    try {
+      s = buildDbServer(type, values, level);
+      // Boundary Mode installs nothing from this elevated process.
+      if (s.command === 'uvx') s.command = await ensureUvx(DEPLOYED ? { install: false } : {});
+    } catch (e) { throw httpError(400, e.message); }
     if (agents !== undefined) s.agents = agents;
     validateServer(s);
-    c.servers[name] = { ...s, env: mergeSecrets(s.env, {}, `servers/${name}`) };
-    saveConfig(c);
-    return json(res, 200, publicConfig(c));
+    const next = loadConfig(); // installing uv takes a while; other edits may have been saved meanwhile
+    if (Object.hasOwn(next.servers, name)) throw httpError(409, `server "${name}" already exists`);
+    next.servers[name] = { ...s, env: mergeSecrets(s.env, {}, `servers/${name}`) };
+    saveConfig(next);
+    firstStart(runnable(), name);
+    return json(res, 200, publicConfig(next));
   }
   if (m === 'PUT' && a === 'access' && b) {
     if (!Object.hasOwn(c.servers, b)) throw httpError(404, `unknown server "${b}"`);
@@ -640,6 +713,19 @@ async function route(req, res) {
       } else c.servers[b] = withAccess(c.servers[b], level);
     } catch (e) { throw httpError(400, e.message); }
     saveConfig(c);
+    return json(res, 200, publicConfig(c));
+  }
+  if (m === 'PUT' && a === 'connections' && b) {
+    const prev = Object.hasOwn(c.servers, b) && b !== c.sql.server ? c.servers[b] : null;
+    if (!prev || !connectionOf(prev)) throw httpError(404, `"${b}" is not a database connection`);
+    const values = await body(req);
+    if (!strMap(values)) throw httpError(400, 'connection values must be strings');
+    let next;
+    try { next = withConnection(prev, values); } catch (e) { throw httpError(400, e.message); }
+    validateServer(next);
+    c.servers[b] = { ...next, env: mergeSecrets(next.env, prev.env, `servers/${b}`) };
+    saveConfig(c);
+    dropUnused(prev.env, c);
     return json(res, 200, publicConfig(c));
   }
   if (a === 'servers' && b && n && m === 'POST') {
@@ -726,15 +812,20 @@ async function route(req, res) {
   }
   if (a === 'decode' && m === 'POST') {
     const { text } = await body(req);
-    return json(res, 200, { text: revealNames(String(text ?? ''), decodeMask(c.mask)) });
+    return json(res, 200, { text: decodeReply(String(text ?? ''), c.mask) });
   }
+  if (a === 'replies' && m === 'GET') return json(res, 200, decodedReplies(c.mask));
   if (a === 'hidden-names' && m === 'GET') return json(res, 200, { names: renamerFor(decodeMask(c.mask))?.names ?? [] });
   if (a === 'mask' && m === 'PUT') {
     const mk = await body(req);
     try { validateMask(mk); } catch (e) { throw httpError(400, e.message); }
+    const toggled = !!c.mask.reveal !== !!mk.reveal;
     c.mask = mk;
     saveConfig(c);
-    return json(res, 200, publicConfig(c));
+    if (toggled && !mk.reveal) { forgetTokens(); forgetReplies(); }
+    // Saving again while it is on repairs an agent installed since, or one this version newly supports.
+    const todo = toggled || mk.reveal ? REVEAL_AGENTS.filter((id) => agentById(id).detected()).map((id) => syncReveal(id, !!mk.reveal)).filter(Boolean) : [];
+    return json(res, 200, { ...publicConfig(c), todo });
   }
   json(res, 404, { error: 'not found' });
 }
@@ -957,6 +1048,7 @@ const HELP = `mcp-manager <command>
   install <agent...>    route agent MCP servers through the proxy
   uninstall <agent...>  restore original commands
   skill <agent...>      copy the mcp-manager skill into the agent's skills folder (more skills: dashboard → Tools)
+  update [--check]      get the newest PeterGuard into this git clone (--check: only say what is new)
   guard <agent...>      DB guard: hook the agent's shell/eval tools so databases are reached only through PeterGuard
                         (claude, codex: PreToolUse hook; omp: extension) — restart the agent afterwards
   unguard <agent...>    remove the DB guard hook
@@ -1132,7 +1224,7 @@ async function toolCli(cmd, args) {
   if (!c) throw new Error(t.state === 'locked' ? LOCKED_MESSAGE : TAMPERED_MESSAGE);
   if (cmd === 'decode') {
     const text = args[0] ? fs.readFileSync(args[0], 'utf8') : fs.readFileSync(0, 'utf8');
-    process.stdout.write(revealNames(text, decodeMask(c.mask)));
+    process.stdout.write(decodeReply(text, c.mask));
     return 0;
   }
   if (cmd === 'doctor') {
@@ -1244,6 +1336,20 @@ if (self && cmd === 'boundary') {
       return 0;
     })
     .then((code) => process.exit(code), (e) => { console.error(e.message); process.exit(1); });
+} else if (self && cmd === 'update') {
+  try {
+    const found = await checkUpdate();
+    if (!found.behind) console.log(`up to date (version ${found.version})`);
+    else {
+      console.log(`${found.behind} new commit(s), version ${found.version} → ${found.latestVersion}:`);
+      for (const x of found.commits) console.log(`  ${x.hash} ${x.date} ${x.subject}`);
+      if (!ids.includes('--check')) {
+        await installUpdate({ to: found.latest });
+        console.log('updated: open PeterGuard again, then restart your agents');
+      }
+    }
+    process.exit(0);
+  } catch (e) { console.error(e.message); process.exit(1); }
 } else if (self) {
   const each = (fn) => { for (const id of ids) console.log(id, '→', fn(id)); process.exit(0); };
   if (cmd === 'help' || cmd === '--help' || cmd === '-h') { console.log(HELP); process.exit(0); }

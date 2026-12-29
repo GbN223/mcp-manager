@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { DEFAULT_CONFIG } from '../../lib.mjs';
 import { trustedConfig } from '../../integrity.mjs';
 import { describeReport, maskerFor } from '../../mask.mjs';
-import { describeTable, executeQuery, listTables } from './database.mjs';
+import { describeTable, executeQuery, isReadOnly, listTables } from './database.mjs';
 
 const MAX_ROWS_DISPLAY = 100;
 const MAX_RESULT_SETS = 20;
@@ -73,7 +73,9 @@ const server = new McpServer({ name: 'sql-server-mcp', version: '2.0.0' });
 
 server.registerTool('execute_sql_query', {
   description:
-    'Execute a T-SQL batch on the SQL Server database (any statement: SELECT, DML, DDL, EXEC). ' +
+    (isReadOnly()
+      ? 'Execute a read-only T-SQL batch on the SQL Server database: queries only; DML, DDL, EXEC and SELECT INTO are refused. '
+      : 'Execute a T-SQL batch on the SQL Server database (any statement: SELECT, DML, DDL, EXEC). ') +
     `Returns every result set of the batch, in order (at most ${MAX_RESULT_SETS}); a batch without one reports rows affected. ` +
     'Pass literals through `params` (named @parameters). ' +
     'Sensitive values (emails, phones, names, addresses, IDs, card and bank numbers, number plates, sensitive personal data, secrets) come back as tokens such as ' +

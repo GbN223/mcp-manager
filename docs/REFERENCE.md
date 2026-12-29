@@ -38,7 +38,11 @@ goes to the vault (reusing an entry with the same value, else `backups/<file>/<K
 configs of servers that PeterGuard does not run are only listed, since an agent cannot read vault references.
 Running it again finds nothing; the report shows names, never values.
 
-Update: `git pull && npm install --omit=dev` — your data in `~/.mcp-manager/` is untouched.
+Update: **Tools → Check for updates**, or `node dashboard.mjs update` (`--check` only lists the new commits). It
+fast-forwards this git clone to the branch it follows and installs packages when `package.json` or
+`package-lock.json` changed; then open PeterGuard again and restart your agents. It refuses a folder that is not a
+git clone or has commits of its own, and local edits it would overwrite stop it. In Boundary Mode, run `git pull` in
+your checkout yourself and approve the new code. Your data in `~/.mcp-manager/` is untouched.
 
 ### Claude Code plugin (optional: `/mcp-manager` command + skill)
 ```sh
@@ -54,9 +58,15 @@ Still run `setup` from the cloned folder so the proxy path stays stable across p
 ## Databases and access
 **MCP servers → + Add database** picks a type (SQL Server/Azure SQL, PostgreSQL, MySQL/MariaDB, MongoDB, SQLite),
 fills in suggested values (port, SSL, default user…), marks required fields, and stores passwords and connection
-strings in the vault. PostgreSQL and SQLite run through `uvx` ([uv](https://docs.astral.sh/uv/)); the rest through `npx`.
+strings in the vault. No database package has to be on the computer beforehand: the rest run through `npx`,
+PostgreSQL and SQLite through `uvx` ([uv](https://docs.astral.sh/uv/), installed with winget on **Add** when Windows
+lacks it; in Boundary Mode and on other systems install it yourself). After adding, the dashboard starts the server
+once, so the download (minutes on a first run) happens then and not within an agent's start timeout, and says when it
+does not start. SQLite is run with `mcp<2`: its package does not start with the 2.x SDK.
 
-**Access** (server card, or per profile in **SQL profiles**) sets the package's own switch, enforced by that server:
+The connection of an added database (fields and Access) is edited on the **SQL profiles** tab; its card under **MCP
+servers** shows no database settings. **Access** (there, or per profile for the SQL server) is enforced by the server
+that runs the queries:
 
 | Type | Read only | Confirm each write | Read & write |
 |---|---|---|---|
@@ -64,9 +74,17 @@ strings in the vault. PostgreSQL and SQLite run through `uvx` ([uv](https://docs
 | PostgreSQL | `--access-mode=restricted` | — | `--access-mode=unrestricted` |
 | MySQL | `ALLOW_INSERT/UPDATE/DELETE_OPERATION=false` | — | `…=true` |
 | MongoDB | `MDB_MCP_READ_ONLY=true` | — | `MDB_MCP_READ_ONLY=false` |
+| SQLite (no switch of its own) | `SQLITE_READ_ONLY=true`: the proxy passes only `read_query`, `list_tables`, `describe_table`, `append_insight` | — | `SQLITE_READ_ONLY=false` |
+| Built-in SQL server (per profile) | `MSSQL_READ_ONLY=true`: see below | — | `MSSQL_READ_ONLY=false` or unset |
+
+A read-only profile of the built-in server runs only batches that start with `SELECT`, `WITH`, `DECLARE`, `SET`,
+`IF`, `PRINT` or `USE` and hold no word that writes or runs other code (`INSERT`, `INTO`, `EXEC`, `OPENQUERY`, `sp_…`
+and the rest; comments, strings and quoted names are not read, so a column of such a name goes in `[brackets]`), and
+rolls back every batch it runs. This is a filter in PeterGuard, not a permission: a database login that only has read
+rights is the sure limit (`doctor` warns when a read-only profile's login can write).
 
 A change applies when the server restarts (new agent session, or a profile switch). **Approval** on any server
-card adds the policy rule `server | * | allow|ask|deny` (see Call guard), e.g. for SQLite, which has no read-only switch.
+card adds the policy rule `server | * | allow|ask|deny` (see Call guard).
 For SQL Server, **Databases** on a profile chooses what that one profile reaches: all databases the login can open
 (`MSSQL_ALLOWED_DATABASES` unset; tools pick one with their `database` argument), only its default database, or a list.
 
@@ -179,11 +197,24 @@ call log see them. An error message keeps the names the AI itself typed in that 
 Lines: `Table`, `Table.Column`, `.Column` (any table), optional `:hint` (`date`, `money`, `id`,
 `flag`, `text`; guessed from the name otherwise). Names may contain spaces (`.Họ tên`). Hidden names are a
 precaution of your own: the Law protects personal data, not schema names. Aliases are 40-bit HMAC-derived (collisions extend the digest);
-SQL literals, comments and parameter values are not rewritten. Schema metadata (column names in tool output,
+Names are replaced in everything the AI gets, SQL literals included. Schema metadata (column names in tool output,
 types, PK/defaults, table count) is not hidden unless those names are in the hide list; `describe_table` shows
 structure. The agent's own reply to you still carries aliases (PeterGuard never sees it): paste it into *Decode* on
 that tab or run `node dashboard.mjs decode [file]`. Only whole names are replaced; names built inside dynamic SQL
 strings are not caught. Opaque names cost the AI accuracy, so hide only what is sensitive.
+
+**Decode AI replies** (Data masking tab, `mask.reveal`): the reply on your screen shows real names and values, while
+the model and the saved session keep aliases and tokens. PeterGuard never sees a model's reply, so this is done by
+the agent: omp through `omp-reveal.mjs` (assistant text renderer; the setting `extensionRenderers.assistantText` is
+turned on), Claude Code through a `MessageDisplay` hook (`reveal.mjs --claude-hook`). Antigravity and Codex hooks
+cannot change a reply: their `Stop` hook (`reveal.mjs --stop-hook`) saves replies that hold an alias or token, as
+the model wrote them, in `~/.mcp-manager/replies/`, and the dashboard's *Replies* tab decodes them when you look.
+Codex runs the hook only after you trust it in `/hooks`. Saving the mask settings again installs missing hooks. Tool output in the agent's own views stays masked. While it is on,
+every masked token is kept with its value in `~/.mcp-manager/tokens/`, encrypted with the log key and pruned with
+the call logs; switching it off deletes them. `[REDACTED]` and `[NAME_REDACTED]` have no way back. In the AI's tool
+calls, aliases of hidden names are also turned back inside SQL literals and bound values; tokens of masked values
+are not, or a query could hand a personal value to the model. Not supported in Boundary Mode: the agent cannot open
+the vault there.
 
 **Hide all** (SQL profiles tab, per profile, `sql.hideAll`): every table and column name of that profile's
 database is hidden, without listing them. On the session's first call with that profile the proxy reads the names
@@ -367,6 +398,7 @@ own sysadmin Windows login away from agents where you can.
 | `project install <dir>` / `uninstall <dir>` / `remove <dir>` | write proxied entries into `.opencode/opencode.json`, `.mcp.json`, `.codex/config.toml`, `.grok/config.toml`, `.zcode/mcp.json` / remove them / remove and forget the project |
 | `projects` | each project's hosts and per-server status (`proxied`, `missing`, `other`) |
 | `doctor [server...]` | check vault references, start each enabled server (MCP handshake + `tools/list`, `SELECT 1` on the SQL server), check project configs; exit 1 on any failure |
+| `update [--check]` | bring this git clone to the newest PeterGuard (`--check`: only list what is new) |
 | `actions` / `action <name> [--cwd <dir>] [-- args...]` | list / run a configured action (`config.json` `"actions": { name: { label, server, cwd, command, args } }`) with its server's env, in `<dir>` instead of its `cwd` when given (the Tools tab has a folder field and **Browse…** for this); exit code passes through |
 | `boundary status` / `enable` / `update` / `disable` / `remove` | show / turn on / review new code / turn off / turn off and delete the protected copy (see Boundary Mode) |
 

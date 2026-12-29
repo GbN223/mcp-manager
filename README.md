@@ -49,7 +49,7 @@ Restart your agents afterwards. Keep the folder in place, because agent configs 
 To avoid typing logins again, run `node dashboard.mjs db export` on the old machine and copy `peterguard-db.json`
 into the new machine's folder before `setup`.
 
-Update: `git pull && npm install --omit=dev`. Your data in `~/.mcp-manager/` stays as it is.
+Update: **Tools → Check for updates** (or `node dashboard.mjs update`). Your data in `~/.mcp-manager/` stays as it is.
 
 ## Use
 Open the dashboard with the **PeterGuard** desktop shortcut or `node dashboard.mjs open`.

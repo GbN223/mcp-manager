@@ -22,6 +22,8 @@ test('database clients, drivers, connection strings and secrets are refused in s
     'psql postgres://app@db/x',
     'node dashboard.mjs run sqlserver -- node x.js',
     'node -e "import(\'./vault.mjs\')"',
+    'echo \'["name_0123456789abcdef"]\' | node reveal.mjs --serve',
+    'node -e "import(\'./token-store.mjs\')"',
   ]) assert.match(bash(cmd) ?? '', /Refused/, cmd);
 });
 
@@ -63,6 +65,9 @@ test('eval code with a driver and edits to the hook files are refused', () => {
   assert.match(checkToolUse({ tool: 'Edit', input: { file_path: path.join(HOME, '.claude', 'settings.json') } }), /hook files/);
   assert.match(bash('rm ~/.omp/agent/extensions/mcp-manager-dbguard.ts'), /hook files/);
   assert.match(bash('rm ~/.omp/agent/extensions/mcp-manager-approval.ts'), /hook files/);
+  assert.match(bash('rm ~/.omp/agent/extensions/mcp-manager-reveal.ts'), /hook files/);
+  assert.match(bash('sed -i s/a/b/ omp-reveal.mjs'), /Refused/);
+  assert.match(checkToolUse({ tool: 'edit', input: { input: '@@:open omp-reveal.mjs\n@@:find\na\n@@:rep\nb' } }) ?? '', /hook files/);
   assert.match(checkToolUse({ tool: 'edit', input: { input: '@@:open omp-approval.mjs\n@@:find\na\n@@:rep\nb' } }) ?? '', /hook files/);
   const patch = '@@:open ~/.omp/agent/extensions/mcp-manager-dbguard.ts\n@@:find\na\n@@:rep\nb';
   assert.match(checkToolUse({ tool: 'edit', input: { input: patch } }) ?? '', /hook files/);

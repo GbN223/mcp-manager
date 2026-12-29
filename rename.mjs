@@ -36,7 +36,8 @@ export function hiddenNames(hide = []) {
   return [...out.values()];
 }
 
-// SQL text: identifiers are rewritten, but string literals and comments are data and stay untouched.
+// SQL text. String literals and comments: everything towards the AI is aliased there too (an alias it wrote in a
+// literal must not come back as the name), while showing the owner a result leaves them as they were.
 const SQL_START = /^\s*(?:(?:--[^\r\n]*(?:\r?\n|$))|(?:\/\*[\s\S]*?\*\/)|\s)*(?:SELECT|WITH|INSERT|UPDATE|DELETE|MERGE|EXEC(?:UTE)?|CREATE|ALTER|DROP|TRUNCATE|DECLARE|SET|USE|BEGIN|COMMIT|ROLLBACK|GRANT|REVOKE|DENY)\b/i;
 const SQL_PRESERVE = /('(?:''|[^'])*'|--[^\r\n]*|\/\*[\s\S]*?\*\/)/g;
 // Comments are matched so an apostrophe in one does not shift the pairing; an unterminated string runs to the end.
@@ -62,25 +63,15 @@ export function redactSqlLiterals(value, key = '') {
   }
   return value;
 }
-function sqlSwap(s, swap) {
-  if (!looksSql(s)) return swap(s);
-  let out = '', last = 0, m;
-  SQL_PRESERVE.lastIndex = 0;
-  while ((m = SQL_PRESERVE.exec(s))) {
-    if (m.index > last) out += swap(s.slice(last, m.index));
-    out += m[0];
-    last = m.index + m[0].length;
-  }
-  if (last < s.length) out += swap(s.slice(last));
-  return out;
-}
+/** `code` on the SQL text around literals and comments, `literal` on those (the odd parts of the split). */
+const sqlSwap = (code, literal = (x) => x) => (s) => s.split(SQL_PRESERVE).map((part, i) => (i % 2 ? literal(part) : code(part))).join('');
 
 const isJsonish = (s) => {
   const t = s.trim();
   return (t.startsWith('{') || t.startsWith('[')) && t.length > 1;
 };
 function transformString(s, swap, swapSql = swap) {
-  if (looksSql(s)) return sqlSwap(s, swapSql);
+  if (looksSql(s)) return swapSql(s);
   if (isJsonish(s)) {
     try {
       const parsed = JSON.parse(s);
@@ -125,23 +116,19 @@ export function renamerFor(mask) {
   const hideWord = makeSwap(toAlias, realRe);
   const revealWord = makeSwap(toReal, rx(toReal.keys()));
   const revealRe = rx(toReal.keys());
-  const revealSql = (s) => s.replace(revealRe, (m, _, at) => {
+  const revealCode = (s) => s.replace(revealRe, (m, _, at) => {
     const real = toReal.get(m.toLowerCase());
     if (real === undefined) return m;
     return PLAIN_NAME.test(real) || s[at - 1] === '[' || s[at - 1] === '"' ? real : `[${real.replaceAll(']', ']]')}]`;
   });
-  // Walk objects/arrays, transforming every string (SQL-aware for SQL, JSON-aware for JSON text).
-  const swapValue = (swap) => {
-    const got = (v) => {
-      if (typeof v === 'string') return transformString(v, swap);
-      if (Array.isArray(v)) return v.map(got);
-      if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [swap(k), got(x)]));
-      return v;
-    };
-    return got;
-  };
+  // An alias in a literal is a hidden name the AI saw as data (a status, a make): the filter needs the real one.
+  // No brackets there, and a quote stays inside the literal.
+  const revealLiteral = (s) => s.replace(revealRe, (m) => toReal.get(m.toLowerCase())?.replaceAll("'", "''") ?? m);
+  const revealSql = sqlSwap(revealCode, revealLiteral);
+  // Every string of a value (SQL-aware for SQL, JSON-aware for JSON text), keys included.
+  const swapValue = (swap, swapSql) => (v) => walkValue(v, swap, swapSql ?? swap);
   const hideAll = swapValue(hideWord);
-  const revealAll = swapValue(revealWord);
+  const revealAll = swapValue(revealWord, sqlSwap(revealWord));
   // Each string on its own: in JSON text "FROM\nCustomer" reads as the one word "nCustomer".
   const find = (v) => {
     const out = new Set();
@@ -159,26 +146,19 @@ export function renamerFor(mask) {
     walk(v);
     return [...out];
   };
-  // AI's tool arguments: object keys and identifier/SQL values change, literal containers (params/arguments) keep values.
-  const LITERAL = /^(params|parameters|values|binds|bindings|variables|arguments)$/i;
-  const revealArgs = (v, inLiteral = false) => {
-    if (typeof v === 'string') return inLiteral ? v : transformString(v, revealWord, revealSql);
-    if (Array.isArray(v)) return v.map((x) => revealArgs(x, inLiteral));
-    if (v && typeof v === 'object') {
-      const out = {};
-      for (const [k, x] of Object.entries(v)) {
-        const rk = revealWord(k);
-        out[rk] = revealArgs(x, inLiteral || LITERAL.test(k) || LITERAL.test(rk));
-      }
-      return out;
-    }
+  // The AI's tool arguments, bound parameter values included. Masked-value tokens are not names and stay as written:
+  // turning them back would let a query hand a personal value to the AI.
+  const revealArgs = (v) => {
+    if (typeof v === 'string') return transformString(v, revealWord, revealSql);
+    if (Array.isArray(v)) return v.map(revealArgs);
+    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [revealWord(k), revealArgs(x)]));
     return v;
   };
   const r = {
     find,
     hide: (v, keep) => (keep?.length ? swapValue(makeSwap(toAlias, realRe, new Set(keep.map((n) => n.toLowerCase()))))(v) : hideAll(v)),
     reveal: revealAll,
-    revealArgs: (v) => revealArgs(v, false),
+    revealArgs,
     names: [...toAlias].map(([, a]) => [toReal.get(a.toLowerCase()), a]),
   };
   cache.set(mask.hide, r);
@@ -189,7 +169,7 @@ export function renamerFor(mask) {
 export const hideNames = (value, mask, keep) => renamerFor(mask)?.hide(value, keep) ?? value;
 /** Aliases back into real names (text the AI wrote, results shown to the owner). */
 export const revealNames = (value, mask) => renamerFor(mask)?.reveal(value) ?? value;
-/** Aliases in tool arguments back into real names, leaving SQL literals and params values alone. */
+/** Aliases in tool arguments back into real names, in SQL literals and bound values too. */
 export const revealArgs = (value, mask) => renamerFor(mask)?.revealArgs(value) ?? value;
 /** Real hidden names written in `value` (by the AI, which should only know their aliases). */
 export const realNamesIn = (value, mask) => renamerFor(mask)?.find(value) ?? [];

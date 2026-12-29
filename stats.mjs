@@ -2,6 +2,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { LOG_DIR, openLine } from './logs.mjs';
+import { REPLY_DIR } from './replies.mjs';
+import { TOKEN_DIR } from './token-store.mjs';
 
 export const MAX_STAT_DAYS = 31;
 const pct = (sorted, p) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1)] : null);
@@ -69,11 +71,17 @@ const csvCell = (v) => {
 };
 export const statsCsv = (st) => [CSV_COLS.join(','), ...st.tools.map((t) => CSV_COLS.map((c) => csvCell(t[c])).join(','))].join('\r\n') + '\r\n';
 
-/** Delete call logs older than `days` days; returns the deleted file names. */
+/** Delete call logs (with saved tokens and replies) older than `days` days; returns the deleted log file names. */
 export function pruneLogs(days, now = Date.now()) {
-  if (!(Number.isInteger(days) && days > 0) || !fs.existsSync(LOG_DIR)) return [];
+  if (!(Number.isInteger(days) && days > 0)) return [];
   const keepFrom = new Date(now - (days - 1) * 86400_000).toISOString().slice(0, 10);
-  const gone = fs.readdirSync(LOG_DIR).filter((f) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(f) && f.slice(0, 10) < keepFrom);
-  for (const f of gone) fs.rmSync(path.join(LOG_DIR, f), { force: true });
-  return gone;
+  const prune = (dir) => {
+    if (!fs.existsSync(dir)) return [];
+    const gone = fs.readdirSync(dir).filter((f) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(f) && f.slice(0, 10) < keepFrom);
+    for (const f of gone) fs.rmSync(path.join(dir, f), { force: true });
+    return gone;
+  };
+  prune(TOKEN_DIR);
+  prune(REPLY_DIR);
+  return prune(LOG_DIR);
 }

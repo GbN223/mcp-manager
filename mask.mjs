@@ -19,6 +19,7 @@
 import crypto from 'node:crypto';
 import { aliasKinds } from './mask-sql.mjs';
 import { BIRTH_WORDS, IDENTIFIER_RULES, TEXT_PATTERNS, WORD_RULES, columnWords } from './mask-vn.mjs';
+import { rememberToken, resetSeenTokens } from './token-store.mjs';
 import { onVaultChange, readSecrets, setSecret } from './vault.mjs';
 
 const PREFIX = { email: 'EMAIL', phone: 'PHONE', name: 'NAME', address: 'ADDR', dob: 'DOB', idno: 'IDNO', card: 'CARD', vin: 'VIN', bank: 'BANK', plate: 'PLATE', account: 'ACCT', sensitive: 'SENS', pii: 'PII' };
@@ -197,8 +198,9 @@ const MD_SEP = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
 export class Masker {
   /** @param {{ key: string|Buffer, columns?: string[], keep?: string[], patterns?: {regex: string, replace: string}[], strict?: boolean, tokens?: 'stable'|'session'|'redact' }} o */
   constructor(o) {
-    const { key, columns, keep, patterns, strict, tokens = 'stable' } = o;
+    const { key, columns, keep, patterns, strict, tokens = 'stable', remember } = o;
     this.tokens = tokens;
+    this.remember = remember; // (masked, raw): keeps the way back, when asked to
     this.options = o;
     this.aliases = null; // output name of a SQL text -> kind, see forSql
     this.key = Buffer.isBuffer(key) ? key : Buffer.from(key, 'utf8');
@@ -264,7 +266,9 @@ export class Masker {
     // One word with the kind, so a hidden column of the same name does not rename it.
     if (this.tokens === 'redact') return `[${PREFIX[kind]}_REDACTED]`;
     const digest = crypto.createHmac('sha256', this.key).update(`${kind}\0${normalize(kind, raw)}`).digest('hex');
-    return `${PREFIX[kind]}_${digest.slice(0, TOKEN_HEX)}`;
+    const masked = `${PREFIX[kind]}_${digest.slice(0, TOKEN_HEX)}`;
+    this.remember?.(masked, raw);
+    return masked;
   }
 
   /** Replace emails, card and phone numbers, Vietnamese identifiers and names inside free text (`id`: a key's value), then apply the configured patterns. */
@@ -429,6 +433,7 @@ export function validateMask(mask) {
   if (!wordList(mask.keep)) throw new Error('mask.keep must be a list of words');
   if (mask.strict !== undefined && typeof mask.strict !== 'boolean') throw new Error('mask.strict must be true or false');
   if (mask.tokens !== undefined && !TOKEN_MODES.includes(mask.tokens)) throw new Error(`mask.tokens must be one of ${TOKEN_MODES.join(', ')}`);
+  if (mask.reveal !== undefined && typeof mask.reveal !== 'boolean') throw new Error('mask.reveal must be true or false');
   if (!Array.isArray(mask.patterns)) throw new Error('mask.patterns must be a list');
   if (mask.patterns.length > 100) throw new Error('mask.patterns must have at most 100 entries');
   if (!wordList(mask.hide)) throw new Error('mask.hide must be a list of names');
@@ -482,7 +487,10 @@ export function maskerFor(mask) {
   const json = JSON.stringify(mask);
   if (cached.json !== json) {
     const key = mask.tokens === 'session' ? crypto.createHmac('sha256', maskKey()).update(maskSession()).digest('hex') : maskKey();
-    cached = { json, masker: new Masker({ key, columns: mask.columns, keep: mask.keep, patterns: mask.patterns, strict: mask.strict, tokens: mask.tokens }) };
+    resetSeenTokens();
+    const options = { key, columns: mask.columns, keep: mask.keep, patterns: mask.patterns, strict: mask.strict, tokens: mask.tokens };
+    if (mask.reveal === true) options.remember = rememberToken;
+    cached = { json, masker: new Masker(options) };
   }
   return cached.masker;
 }

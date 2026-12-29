@@ -1,6 +1,7 @@
 // SQL Server connection and queries for the built-in sql-server MCP server. Settings come only from
 // the process env, which PeterGuard fills (SQL profile + server env, DB_PASSWORD from the vault).
 import mssql from 'mssql';
+import { refuseWrite } from './read-only.mjs';
 
 let pool = null;
 
@@ -30,12 +31,25 @@ async function getPool() {
   return pool;
 }
 
+/** The profile's Access switch. Anything but unset or "false" keeps the connection read only. */
+export const isReadOnly = () => !['', 'false'].includes(String(process.env.MSSQL_READ_ONLY ?? '').toLowerCase());
+
 /** Runs a batch; `params` become named @parameters. `resultSets` holds the rows of every result set, in order. */
 export async function executeQuery(query, params) {
-  const request = (await getPool()).request();
-  for (const [key, value] of Object.entries(params || {})) request.input(key, value);
-  const result = await request.query(query);
-  return { resultSets: result.recordsets, rowsAffected: result.rowsAffected };
+  const locked = isReadOnly();
+  const why = locked && refuseWrite(query);
+  if (why) throw new Error(`this SQL profile is read only, so the batch was not run: ${why}. The owner sets Access in PeterGuard → SQL profiles.`);
+  const run = async (request) => {
+    for (const [key, value] of Object.entries(params || {})) request.input(key, value);
+    const result = await request.query(query);
+    return { resultSets: result.recordsets, rowsAffected: result.rowsAffected };
+  };
+  const db = await getPool();
+  if (!locked) return run(db.request());
+  const tx = new mssql.Transaction(db);
+  await tx.begin();
+  try { return await run(new mssql.Request(tx)); }
+  finally { await tx.rollback().catch(() => {}); } // already gone when the server aborted it
 }
 
 export async function listTables() {

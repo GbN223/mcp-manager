@@ -17,6 +17,7 @@ const has = (pkg) => (s) => (s.args || []).some((a) => a.includes(pkg));
 function envAccess(levels, defaults = {}) {
   return {
     levels: Object.keys(levels),
+    keys: [...new Set(Object.values(levels).flatMap(Object.keys))],
     apply: (env, level) => ({ ...env, ...levels[level] }),
     detect: (env) => Object.keys(levels).find((l) => Object.entries(levels[l]).every(([k, v]) => String(env[k] ?? defaults[k] ?? '').toLowerCase() === v)),
   };
@@ -27,6 +28,7 @@ function argAccess(flag, levels, fallback) {
   const isFlag = (a) => a.startsWith(flag + '=');
   return {
     levels: Object.keys(levels),
+    keys: [], // the switch is an argument, not an env value
     applyArgs: (args, level) => [...args.filter((a) => !isFlag(a)), `${flag}=${levels[level]}`],
     detectArgs: (args) => {
       const v = args.find(isFlag)?.slice(flag.length + 1) ?? fallback;
@@ -61,7 +63,7 @@ export const DB_TYPES = [
   {
     id: 'postgres',
     name: 'PostgreSQL',
-    package: 'postgres-mcp (needs uv: https://docs.astral.sh/uv/)',
+    package: 'postgres-mcp (runs with uv, installed on Add when this computer lacks it)',
     match: has('postgres-mcp'),
     fields: [
       { key: 'host', label: 'Host', default: 'localhost', required: true },
@@ -71,6 +73,7 @@ export const DB_TYPES = [
       { key: 'password', label: 'Password', secret: true },
       { key: 'sslmode', label: 'SSL mode', default: 'prefer', options: ['disable', 'prefer', 'require', 'verify-full'] },
     ],
+    editFields: [{ key: 'DATABASE_URI', label: 'Connection URI', secret: true, required: true, placeholder: 'postgresql://user:password@host:5432/database' }],
     build: (v) => ({
       command: 'uvx',
       args: ['postgres-mcp'],
@@ -110,17 +113,30 @@ export const DB_TYPES = [
   {
     id: 'sqlite',
     name: 'SQLite',
-    package: 'mcp-server-sqlite (needs uv: https://docs.astral.sh/uv/)',
+    package: 'mcp-server-sqlite (runs with uv, installed on Add when this computer lacks it)',
     match: has('mcp-server-sqlite'),
     fields: [{ key: 'path', label: 'Database file', placeholder: 'C:/data/app.db', required: true }],
-    build: (v) => ({ command: 'uvx', args: ['mcp-server-sqlite', '--db-path', v.path], env: {} }),
-    // No read-only switch in this package: limit it with an approval rule instead.
-    access: null,
+    // The package does not limit its MCP SDK and does not start with 2.x.
+    build: (v) => ({ command: 'uvx', args: ['--with', 'mcp<2', 'mcp-server-sqlite', '--db-path', v.path], env: {} }),
+    // The package has no read-only switch: the proxy refuses every other tool while this one is on.
+    access: envAccess({ read: { SQLITE_READ_ONLY: 'true' }, write: { SQLITE_READ_ONLY: 'false' } }, { SQLITE_READ_ONLY: 'false' }),
+    readTools: ['read_query', 'list_tables', 'describe_table', 'append_insight'],
+    // The connection is an argument, not an env value.
+    read: (s) => ({ ...s.env, path: s.args[s.args.indexOf('--db-path') + 1] ?? '' }),
+    write: (s, { path, ...env }) => ({ ...s, env, args: s.args.map((a, i) => (s.args[i - 1] === '--db-path' ? path : a)) }),
   },
 ];
 
+/** servers/sql-server: connections come from SQL profiles, and it enforces read only itself (read-only.mjs). */
+const BUILT_IN = {
+  id: 'mssql-builtin',
+  name: 'built-in SQL Server',
+  match: (s) => (s.args || []).some((a) => /servers[\\/]sql-server[\\/]main\.mjs$/.test(a)),
+  access: envAccess({ read: { MSSQL_READ_ONLY: 'true' }, write: { MSSQL_READ_ONLY: 'false' } }, { MSSQL_READ_ONLY: 'false' }),
+};
+
 export const dbType = (id) => DB_TYPES.find((t) => t.id === id);
-export const dbTypeOf = (server) => (server && !server.url ? DB_TYPES.find((t) => t.match(server)) : undefined);
+export const dbTypeOf = (server) => (server && !server.url ? [...DB_TYPES, BUILT_IN].find((t) => t.match(server)) : undefined);
 const levelsOf = (t) => t?.access?.levels ?? [];
 
 /** Form metadata for the dashboard (no functions). */
@@ -129,12 +145,10 @@ export const dbCatalog = () => ({
   types: DB_TYPES.map((t) => ({ id: t.id, name: t.name, package: t.package, fields: t.fields, levels: levelsOf(t) })),
 });
 
-/** Server entry for a new database connection; throws on unknown type, missing fields or level. */
-export function buildDbServer(typeId, values = {}, level = 'read') {
-  const t = dbType(typeId);
-  if (!t) throw new Error(`unknown database type "${typeId}"`);
+/** The given values of `fields`, trimmed, with defaults; empty ones left out. */
+function fieldValues(fields, values) {
   const v = {};
-  for (const f of t.fields) {
+  for (const f of fields) {
     const x = values[f.key];
     if (x !== undefined && typeof x !== 'string') throw new Error(`${f.label} must be text`);
     const val = (x ?? '').trim() || f.default || '';
@@ -142,8 +156,36 @@ export function buildDbServer(typeId, values = {}, level = 'read') {
     if (f.options && val && !f.options.includes(val)) throw new Error(`${f.label} must be one of: ${f.options.join(', ')}`);
     if (val) v[f.key] = val;
   }
-  const s = { ...t.build(v), enabled: true, agents: [] };
-  return t.access ? withAccess(s, level) : s;
+  return v;
+}
+
+/** Server entry for a new database connection; throws on unknown type, missing fields or level. */
+export function buildDbServer(typeId, values = {}, level = 'read') {
+  const t = dbType(typeId);
+  if (!t) throw new Error(`unknown database type "${typeId}"`);
+  return withAccess({ ...t.build(fieldValues(t.fields, values)), enabled: true, agents: [] }, level);
+}
+
+/**
+ * The connection of an added database server, as the SQL profiles tab edits it: its fields and every current value,
+ * access switches aside. Null for other servers.
+ */
+export function connectionOf(server) {
+  const t = dbTypeOf(server);
+  if (!DB_TYPES.includes(t)) return null;
+  const values = Object.fromEntries(Object.entries(t.read ? t.read(server) : server.env || {}).filter(([k]) => !t.access.keys.includes(k)));
+  return { type: t.id, name: t.name, fields: t.editFields ?? t.fields, values };
+}
+
+/** `server` with its connection replaced by `values` (as `connectionOf` lists them); its access stays. */
+export function withConnection(server, values) {
+  const t = dbTypeOf(server);
+  if (!DB_TYPES.includes(t)) throw new Error('not a database server');
+  const fields = t.editFields ?? t.fields;
+  const extra = Object.fromEntries(Object.entries(values).filter(([k, v]) => !fields.some((f) => f.key === k) && !t.access.keys.includes(k) && v !== ''));
+  const access = Object.fromEntries(Object.entries(server.env || {}).filter(([k]) => t.access.keys.includes(k)));
+  const next = { ...extra, ...access, ...fieldValues(fields, values) };
+  return t.write ? t.write(server, next) : { ...server, env: next };
 }
 
 /** Current access level of a server (`env` overrides: the active SQL profile), or null when not settable. */

@@ -1,6 +1,35 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { accessOf, buildDbServer, profileWithAccess, withAccess } from '../databases.mjs';
+import { accessOf, buildDbServer, connectionOf, dbTypeOf, profileWithAccess, withAccess, withConnection } from '../databases.mjs';
+
+test('an added server lists its connection without the access switches, and saving it keeps them', () => {
+  const my = buildDbServer('mysql', { MYSQL_HOST: 'h', MYSQL_USER: 'u', MYSQL_PASS: 'p' }, 'write');
+  const shown = connectionOf(my);
+  assert.deepEqual(shown.values, { MYSQL_HOST: 'h', MYSQL_PORT: '3306', MYSQL_USER: 'u', MYSQL_PASS: 'p' });
+  const saved = withConnection(my, { ...shown.values, MYSQL_HOST: 'other', ALLOW_INSERT_OPERATION: 'false', TZ: 'UTC' });
+  assert.equal(saved.env.MYSQL_HOST, 'other');
+  assert.equal(saved.env.TZ, 'UTC');
+  assert.equal(accessOf(saved).level, 'write'); // access is not a connection value
+  assert.equal(withConnection(my, { MYSQL_USER: '' }).env.MYSQL_USER, 'root'); // an emptied field takes its default again
+  assert.throws(() => withConnection(buildDbServer('mssql', { MSSQL_SERVER: 'db', MSSQL_USER: 'u', ['MSSQL_PASS' + 'WORD']: 'p' }), { MSSQL_SERVER: 'db' }), /User is required/);
+
+  const lite = buildDbServer('sqlite', { path: 'a.db' });
+  assert.deepEqual(connectionOf(lite).values, { path: 'a.db' });
+  const moved = withConnection(lite, { path: 'b.db' });
+  assert.deepEqual(moved.args, [...lite.args.slice(0, -1), 'b.db']);
+  assert.deepEqual(moved.env, { SQLITE_READ_ONLY: 'true' });
+
+  const pg = buildDbServer('postgres', { host: 'h', database: 'd', user: 'u' });
+  assert.deepEqual(Object.keys(connectionOf(pg).values), ['DATABASE_URI']);
+  assert.equal(connectionOf({ command: 'node', args: ['{{MCP_MANAGER_ROOT}}/servers/sql-server/main.mjs'] }), null);
+});
+
+test('the built-in SQL server has a read-only switch per profile', () => {
+  const builtIn = { command: 'node', args: ['{{MCP_MANAGER_ROOT}}/servers/sql-server/main.mjs'] };
+  assert.equal(accessOf(builtIn).level, 'write'); // unset keeps today's behaviour, and says so
+  assert.equal(accessOf(builtIn, { MSSQL_READ_ONLY: 'true' }).level, 'read');
+  assert.deepEqual(profileWithAccess(builtIn, { DB_SERVER: 's' }, 'read'), { DB_SERVER: 's', MSSQL_READ_ONLY: 'true' });
+});
 
 test('new SQL Server connection gets suggested defaults and is read only unless asked', () => {
   const s = buildDbServer('mssql', { MSSQL_SERVER: 'db', MSSQL_DATABASE: 'crm', MSSQL_USER: 'u', MSSQL_PASSWORD: 'p' });
@@ -36,7 +65,9 @@ test('existing servers are detected; unset env uses the package default; hand ed
   const mysql = { command: 'npx', args: ['-y', '@benborla29/mcp-server-mysql'], env: { ALLOW_INSERT_OPERATION: 'true' } };
   assert.equal(accessOf(mysql).level, 'custom');
   assert.equal(accessOf({ command: 'node', args: ['x.js'] }), null);
-  assert.equal(accessOf(buildDbServer('sqlite', { path: 'a.db' })), null);
+  const sqlite = buildDbServer('sqlite', { path: 'a.db' });
+  assert.equal(accessOf(sqlite).level, 'read');
+  assert.equal(dbTypeOf(sqlite)?.id, 'sqlite'); // still recognised with the arguments ahead of the package name
 });
 
 test('SQL profile access overrides only the access keys', () => {

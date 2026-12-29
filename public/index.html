@@ -49,6 +49,7 @@
   button.danger:hover { color:var(--ink); }
   button:disabled { opacity:.4; cursor:default; transform:none; }
   .pager { margin:16px 0 0; }
+  pre.reply { white-space:pre-wrap; overflow-wrap:anywhere; }
   input, select, textarea { font:400 14px/1.43 var(--mono); letter-spacing:0; color:var(--ink); background:var(--canvas); border:1px solid var(--hairline-a); border-radius:var(--r-sm); padding:8px 12px; }
   input:focus, select:focus, textarea:focus { outline:2px solid var(--primary-focus); outline-offset:-1px; }
   .toolbar input#q { border-radius:var(--pill); padding:10px 20px; min-width:280px; font-family:var(--text); }
@@ -146,9 +147,10 @@ const api = async (path, opt = {}) => {
 const toast = (t) => { const e = $('#toast'); e.textContent = t; e.style.display = 'block'; setTimeout(() => (e.style.display = 'none'), 2500); };
 let cfg, tab = 'logs', timer;
 
-const TABS = { logs: "Call log", approvals: "Approvals", health: "Health", agents: "Agents", servers: "MCP servers", sql: "SQL profiles", mask: "Data masking", vault: "Vault", tools: "Tools" };
+const TABS = { logs: "Call log", replies: "Replies", approvals: "Approvals", health: "Health", agents: "Agents", servers: "MCP servers", sql: "SQL profiles", mask: "Data masking", vault: "Vault", tools: "Tools" };
 const HERO = {
   logs: ["Call log.", "Every MCP query and the data it returned — before it reaches the AI."],
+  replies: ["Replies.", "Antigravity and Codex answers with real names and values, on this screen only."],
   agents: ["Agents.", "One MCP setup, shared by omp, Claude Code, Codex and Antigravity."],
   servers: ["MCP servers.", "Add, edit, enable or disable. Applies to every installed agent."],
   sql: ["SQL profiles.", "Multiple servers, switchable mid-session."],
@@ -173,7 +175,7 @@ async function render() {
     integrityAlert();
     $('#main').onchange = null;
     if (cfg.vault.locked) return unlockScreen();
-    await ({ logs, approvals, health, agents, servers, sql, mask, vault, tools })[tab]();
+    await ({ logs, replies, approvals, health, agents, servers, sql, mask, vault, tools })[tab]();
   }
   catch (e) {
     if (e.shown) return;
@@ -395,6 +397,20 @@ async function logs() {
   timer = setInterval(() => $('#live').checked && page === 1 && !all && load(), 2000);
 }
 
+// ---------- replies ----------
+async function replies() {
+  $('#main').innerHTML = `${cfg.mask.reveal ? '' : '<div class="card"><b>Decoding is off.</b><p class="muted">Turn on <i>Decode AI replies</i> in the Data masking tab, then restart Antigravity or Codex.</p></div>'}<div id="replies"></div>`;
+  let last = '';
+  const load = async () => {
+    const html = (await api('replies')).map((r) => `<div class="card"><b>${esc(r.agent)}</b> <span class="muted">${esc(new Date(r.ts).toLocaleString())}</span><pre class="reply">${esc(r.text)}</pre></div>`).join('')
+      || '<div class="card muted">No replies yet. A reply shows up here when Antigravity or Codex finishes one that mentions a hidden name or a masked value.</div>';
+    if (html === last) return; // keep scroll position / text selection when nothing changed
+    last = html; $('#replies').innerHTML = html;
+  };
+  await load();
+  timer = setInterval(load, 2000);
+}
+
 // ---------- servers ----------
 const envRows = (env) => Object.entries(env || {}).map(([k, v]) => `<div class="kv env-row"><input value="${esc(k)}" placeholder="NAME"><input value="${esc(v)}" placeholder="value"><button class="danger" data-rm title="Remove">×</button></div>`).join('');
 const readEnv = (box) => Object.fromEntries([...box.querySelectorAll('.env-row')].map((r) => [...r.querySelectorAll('input')].map((i) => i.value.trim())).filter(([k]) => k));
@@ -416,16 +432,17 @@ function servers() {
         <div class="kv"><span>Agents</span><div class="checks">${cfg.agents.map((a) => `<label><input type="checkbox" data-agent="${a.id}" ${s.agents?.includes(a.id) ? "checked" : ""}>${esc(a.name)}</label>`).join("")}</div></div>
         ${accessRow(n)}
         <div class="kv"><span>Approval</span><select data-approval>${APPROVALS.map(([v, l]) => `<option value="${v}" ${serverRule(n) === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
-        <div class="kv"><span>url (remote)</span><input data-f="url" value="${esc(s.url || '')}" placeholder="https://… — a Streamable HTTP MCP server; leave empty for a local command"></div>
+        ${cfg.connections[n] ? `<p class="muted">${esc(cfg.connections[n].name)}. Its connection and access are on the <b>SQL profiles</b> tab.</p>`
+          : `<div class="kv"><span>url (remote)</span><input data-f="url" value="${esc(s.url || '')}" placeholder="https://… — a Streamable HTTP MCP server; leave empty for a local command"></div>`}
         ${s.url ? `<div class="kv"><span>headers</span><div><div data-headers>${envRows(s.headers)}</div><button data-addhdr>+ header</button></div></div>
         <div class="kv"><span>OAuth</span><div><div class="toolbar" style="margin:0"><label><input type="checkbox" data-f="oauthOn" ${s.oauth ? 'checked' : ''}> sign in with OAuth</label>
           ${s.oauth ? `${s.signedInAt ? `<span class="tag ok">signed in ${esc(s.signedInAt.slice(0, 10))}</span>` : '<span class="tag warn">not signed in</span>'}<button class="primary" data-signin>Sign in</button>${s.signedInAt ? '<button class="ghost" data-signout>Sign out</button>' : ''}` : ''}</div>
           <div class="toolbar" style="margin:6px 0 0"><input data-f="clientId" value="${esc(s.oauth?.clientId || '')}" placeholder="client id (empty: register automatically)"><input data-f="clientSecret" value="${esc(s.oauth?.clientSecret || '')}" placeholder="client secret (optional)"><input data-f="scope" value="${esc(s.oauth?.scope || '')}" placeholder="scope (optional)"></div></div></div>` : ''}
-        <div class="kv"><span>command</span><input data-f="command" value="${esc(s.command || '')}"></div>
-        <div class="kv"><span>args (JSON)</span><input data-f="args" value="${esc(JSON.stringify(s.args || []))}"></div>
+        ${cfg.connections[n] ? '' : `<div class="kv"><span>command</span><input data-f="command" value="${esc(s.command || '')}"></div>
+        <div class="kv"><span>args (JSON)</span><input data-f="args" value="${esc(JSON.stringify(s.args || []))}"></div>`}
         <div class="kv"><span>cwd</span><input data-f="cwd" value="${esc(s.cwd || '')}"></div>
         <div class="kv"><span>timeout (ms)</span><input data-f="timeout" value="${esc(s.timeout || '')}"></div>
-        <div class="muted" style="margin-top:16px">env (values of *PASS* / *TOKEN* / *KEY* / *SECRET*… names are stored encrypted in the vault; *** = keep stored)</div><div data-env>${envRows(s.env)}</div><button data-addenv>+ env</button>
+        ${cfg.connections[n] ? '' : `<div class="muted" style="margin-top:16px">env (values of *PASS* / *TOKEN* / *KEY* / *SECRET*… names are stored encrypted in the vault; *** = keep stored)</div><div data-env>${envRows(s.env)}</div><button data-addenv>+ env</button>`}
       </div>`;
     }).join('')}</div>`;
   $('#add').onclick = async () => { const n = prompt('Server name'); if (n) { await api('servers/' + encodeURIComponent(n), { method: 'PUT', body: { command: "node", args: [], env: {}, enabled: true, agents: [] } }); render(); } };
@@ -458,10 +475,16 @@ function servers() {
     }
     if (e.target.dataset.save !== undefined) {
       const f = (k) => $(`[data-f="${k}"]`, card);
-      let args; try { args = JSON.parse(f('args').value || '[]'); } catch { return toast('args must be a JSON array'); }
-      const body = { command: f('command').value, args, env: readEnv($('[data-env]', card)), enabled: f("enabled").checked, agents: [...card.querySelectorAll("[data-agent]:checked")].map((x) => x.dataset.agent) };
-      const old = cfg.servers[n]; if (old.codexExtra) body.codexExtra = old.codexExtra;
-      if (f('url').value.trim()) {
+      const old = cfg.servers[n];
+      // A database server's card has no connection rows: what it runs with is kept as stored.
+      let { command, args, env } = old;
+      if (!cfg.connections[n]) {
+        try { args = JSON.parse(f('args').value || '[]'); } catch { return toast('args must be a JSON array'); }
+        command = f('command').value; env = readEnv($('[data-env]', card));
+      }
+      const body = { command, args, env, enabled: f("enabled").checked, agents: [...card.querySelectorAll("[data-agent]:checked")].map((x) => x.dataset.agent) };
+      if (old.codexExtra) body.codexExtra = old.codexExtra;
+      if (f('url')?.value.trim()) {
         body.url = f('url').value.trim();
         if ($('[data-headers]', card)) body.headers = readEnv($('[data-headers]', card));
         if (f('oauthOn')?.checked) body.oauth = Object.fromEntries(['clientId', 'clientSecret', 'scope'].map((k) => [k, f(k).value.trim()]).filter(([, v]) => v));
@@ -482,7 +505,7 @@ function accessSelect(a, attrs = '') {
 }
 function accessRow(n) {
   const a = cfg.access[n];
-  if (!a) return '';
+  if (!a || cfg.connections[n]) return '';
   if (n === cfg.sql.server && Object.keys(cfg.sql.profiles).length) return '<div class="kv"><span>Access</span><span class="muted">set per profile in the SQL profiles tab</span></div>';
   return `<div class="kv"><span>Access</span>${accessSelect(a)}</div>`;
 }
@@ -527,12 +550,34 @@ async function dbForm() {
       const values = Object.fromEntries([...box.querySelectorAll('[data-k]')].map((i) => [i.dataset.k, i.value]));
       const agents = [...box.querySelectorAll('[data-agent]:checked')].map((x) => x.dataset.agent);
       try {
-        cfg = await api('databases', { method: 'POST', body: { name: $('[data-name]', box).value.trim(), type: t.id, values, level, agents } });
-        toast('Database added. Click "Install proxy" in the Agents tab for the chosen agents.'); render();
-      } catch (err) { toast('Error: ' + err.message); }
+        const name = $('[data-name]', box).value.trim(), create = $('[data-create]', box);
+        create.disabled = true; create.textContent = 'Adding…';
+        cfg = await api('databases', { method: 'POST', body: { name, type: t.id, values, level, agents } });
+        toast('Database added. Click "Install proxy" in the Agents tab for the chosen agents.');
+        tab = 'sql'; await render();
+        await showFirstStart(name);
+      } catch (err) {
+        toast('Error: ' + err.message);
+        const create = $('[data-create]', box);
+        if (create) { create.disabled = false; create.textContent = 'Add database'; }
+      }
     };
   };
   draw(cat.types[0].id);
+}
+
+// A new server is started once by the dashboard: its package is downloaded now, and a broken one is said here.
+async function showFirstStart(name) {
+  const show = (html) => { const box = $('#dbstatus'); if (box) box.innerHTML = `<div class="card">${html}</div>`; return !!box; };
+  let r = { status: 'starting' };
+  while (r.status === 'starting') {
+    if (!show(`<b>Starting ${esc(name)} once…</b><p class="muted">The first start downloads its package; this can take several minutes.</p>`)) return;
+    await new Promise((ok) => setTimeout(ok, 2000));
+    r = await api('databases/' + encodeURIComponent(name));
+  }
+  show(r.status === 'fail'
+    ? `<span class="tag bad">does not start</span> <b>${esc(name)}</b><p class="muted">${esc(r.detail)}</p><p class="muted">The server is saved: fix the cause, then use Tools → Run doctor.</p>`
+    : `<span class="tag ${r.status === 'pass' ? 'ok' : 'warn'}">starts</span> <b>${esc(name)}</b><p class="muted">${esc(r.detail ?? '')}. The first query is what tests the database login.</p>`);
 }
 
 // ---------- sql profiles ----------
@@ -551,9 +596,27 @@ function scopeRow(p) {
     <option value="list" ${s === 'list' ? 'selected' : ''}>Selected: ${s === 'list' ? esc(p.MSSQL_ALLOWED_DATABASES) : 'choose…'}</option></select></div>`;
 }
 const sqlKeys = () => { const ks = [...new Set(Object.values(cfg.sql.profiles).flatMap(Object.keys))].filter((k) => !ACCESS_KEYS.includes(k)); return ks.length ? ks : SQL_KEYS; };
+// One card per added database server: the fields of its type, then any variable added by hand.
+function connectionCard(n, x) {
+  const field = (f) => {
+    const v = x.values[f.key] ?? f.default ?? '';
+    return `<div class="kv"><span>${esc(f.label)}${f.required ? ' *' : ''}</span>${f.options
+      ? `<select data-k="${esc(f.key)}">${f.options.map((o) => `<option ${o === v ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`
+      : `<input data-k="${esc(f.key)}" type="${f.secret ? 'password' : 'text'}" value="${esc(v)}" placeholder="${esc(f.placeholder || f.hint || '')}">`}</div>`;
+  };
+  const extra = Object.fromEntries(Object.entries(x.values).filter(([k]) => !x.fields.some((f) => f.key === k)));
+  const a = cfg.access[n];
+  return `<div class="card" data-conn="${esc(n)}">
+    <div class="toolbar"><b>${esc(n)}</b> <span class="tag">${esc(x.name)}</span> <span class="muted">MCP server: ${esc(n)}</span>
+      <span style="flex:1"></span><button class="primary" data-save>Save</button></div>
+    <div class="kv"><span>Access</span>${a ? accessSelect(a) : ''}</div>
+    ${x.fields.map(field).join('')}
+    <div data-env>${envRows(extra)}</div><button data-addenv>+ variable</button></div>`;
+}
 function sql() {
   const ps = cfg.sql.profiles;
   $('#main').innerHTML = `
+    <div id="dbstatus"></div>
     <div class="card">MCP SQL: <select id="sqlsrv">${Object.keys(cfg.servers).map((n) => `<option ${n === cfg.sql.server ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>
       <p class="muted">Each agent session gets 2 extra tools: <b>mgr_list_sql_servers</b> and <b>mgr_switch_sql_server</b> (switches that session only).
       "Set default" below applies to new sessions <i>and</i> switches every running session.</p>
@@ -561,13 +624,17 @@ function sql() {
     <div class="grid">${Object.entries(ps).map(([n, p]) => `<div class="card" data-n="${esc(n)}">
       <div class="toolbar"><b>${esc(n)}</b> ${n === cfg.sql.active ? '<span class="tag ok">default</span>' : `<button class="ghost" data-act>Set default</button>`}
         <span style="flex:1"></span><button class="primary" data-save>Save</button><button class="danger" data-del>Delete</button></div>
-      ${cfg.sql.access[n] ? `<div class="kv"><span>Access</span>${accessSelect(cfg.sql.access[n])}</div>${scopeRow(p)}` : ''}
+      ${cfg.sql.access[n] ? `<div class="kv"><span>Access</span>${accessSelect(cfg.sql.access[n])}</div>${cfg.sql.access[n].type === 'mssql' ? scopeRow(p) : ''}` : ''}
       <div class="kv"><span>Schema names</span><label title="Every table and column name of this profile's database reaches the AI as an alias (t_3fa1c2d4e5, c_date_91bc07a1b2); its queries are mapped back before they run. Decode answers on the Data masking tab."><input type="checkbox" data-hideall ${(cfg.sql.hideAll || []).includes(n) ? 'checked' : ''}> Hide all table/column names from the AI</label></div>
       <div data-env>${envRows(Object.fromEntries([...sqlKeys().map((k) => [k, p[k] ?? '']), ...Object.entries(p).filter(([k]) => !(cfg.sql.access[n] && ACCESS_KEYS.includes(k)))]))}</div>
-      <button data-addenv>+ variable</button></div>`).join('')}</div>`;
+      <button data-addenv>+ variable</button></div>`).join('')}${Object.entries(cfg.connections).map(([n, x]) => connectionCard(n, x)).join('')}</div>`;
   $('#sqlsrv').onchange = async (e) => { await api('sql/settings', { method: 'PUT', body: { server: e.target.value } }); render(); };
   $('#addp').onclick = async () => { const n = prompt('Profile name (e.g. crm-prod)'); if (n) { await api('sql/profiles/' + encodeURIComponent(n), { method: 'PUT', body: { MSSQL_PORT: '1433', MSSQL_ENCRYPT: 'true', MSSQL_READ_ONLY: 'true' } }); render(); } };
   $('#main').onchange = async (e) => {
+    const conn = e.target.closest('.card[data-conn]');
+    if (conn && e.target.dataset.access !== undefined) {
+      try { return await setAccess(conn.dataset.conn, e.target.value); } catch (err) { toast('Error: ' + err.message); return render(); }
+    }
     const card = e.target.closest('.card[data-n]');
     if (!card) return;
     const name = card.dataset.n;
@@ -592,6 +659,17 @@ function sql() {
     } catch (err) { toast('Error: ' + err.message); render(); }
   };
   $('#main').onclick = async (e) => {
+    const conn = e.target.closest('.card[data-conn]');
+    if (conn) {
+      if (e.target.dataset.rm !== undefined) return e.target.parentElement.remove();
+      if (e.target.dataset.addenv !== undefined) return $('[data-env]', conn).insertAdjacentHTML('beforeend', envRows({ '': '' }));
+      if (e.target.dataset.save === undefined) return;
+      const values = { ...readEnv($('[data-env]', conn)), ...Object.fromEntries([...conn.querySelectorAll('[data-k]')].map((i) => [i.dataset.k, i.value])) };
+      try {
+        await api('connections/' + encodeURIComponent(conn.dataset.conn), { method: 'PUT', body: values });
+        toast('Saved. Restart the agent session so the server restarts with it.'); return render();
+      } catch (err) { return toast('Error: ' + err.message); }
+    }
     const card = e.target.closest('.card[data-n]'); if (!card) return;
     const n = encodeURIComponent(card.dataset.n);
     if (e.target.dataset.rm !== undefined) return e.target.parentElement.remove();
@@ -614,6 +692,8 @@ function mask() {
     <label><input type="checkbox" id="men" ${m.enabled ? 'checked' : ''}> Mask data before sending it to the AI</label>
     <label><input type="checkbox" id="mstrict" ${m.strict ? 'checked' : ''}> Strict: unknown SQL columns (aliases, expressions) become PII tokens too; columns named like an ID, type, status or date show only plain values</label>
     <label>Masked values <select id="mtokens">${[['stable', 'Stable tokens: same value, same token, in every session'], ['session', 'Tokens per session: new tokens for every MCP connection'], ['redact', 'Remove the value: only [NAME_REDACTED] stays']].map(([v, t]) => `<option value="${v}" ${(m.tokens || 'stable') === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+    <label><input type="checkbox" id="mreveal" ${m.reveal ? 'checked' : ''}> Decode AI replies on this screen (omp, Claude Code; Antigravity and Codex in the Replies tab)</label>
+    <p class="muted">The reply you read shows real names and values; the model and the saved session keep the aliases. PeterGuard then keeps each masked token with its value on this machine, encrypted, as long as the call logs (switching this off deletes them). Removed values (<code>[REDACTED]</code>) cannot come back. Antigravity and Codex cannot change what a reply shows: their replies appear decoded in the <i>Replies</i> tab. Restart the agent after changing this.</p>
     <p class="muted">Every mode leaves pseudonymised data, which Vietnam's personal data law still treats as personal data: the originals stay with you and the other columns of a row can point at a person.</p>
     <p class="muted">Built in: columns / JSON keys / table headers named like emails, phones, names, addresses, birth dates, ID, card and bank numbers, number plates, VINs become keyed tokens (<code>EMAIL_1a2b3c4d5e6f7a8b</code>: equal input, equal token, nested objects under a sensitive key inherit its kind); passwords, tokens and keys become <code>[REDACTED]</code>. Covers the basic and sensitive personal data of Vietnam's Decree 356/2025 (also gender, marital status, ethnicity, religion, health, biometrics, location, salary) in English and Vietnamese names (<code>HoTen</code>, <code>SoCCCD</code>, <code>NgaySinh</code>…), aliases of those columns in the query's SQL, and emails, phones, card numbers, CCCD, passport, health insurance, plates and Vietnamese full names inside any other text. ID, flag and metadata columns (<code>…Id</code>, <code>Is…</code>, <code>…Type</code>, <code>…Date</code>, <code>…Code</code>) stay. Pattern matching misses things: turn Strict on where a leak matters.</p>
     <p class="muted">Extra columns: a name that <i>contains</i> one of these words is also masked (as <code>PII_…</code>); a word that is the whole name also masks an ID or metadata column (<code>TaxCode</code>). One word per line.</p>
@@ -625,7 +705,7 @@ function mask() {
     <p class="muted"><b>Hidden schema names</b>: these tables/columns reach the AI as aliases (<code>t_3fa1c2d4e5</code>, <code>c_date_91bc07a1b2</code>); the AI's queries are mapped back to the real names before they run. One per line: <code>Table</code>, <code>Table.Column</code>, <code>.Column</code> (any table), optional <code>:hint</code> (<code>date</code>, <code>money</code>, <code>id</code>, <code>flag</code>, <code>text</code>; guessed from the name when omitted).</p>
     <textarea id="mhide">${esc((m.hide || []).join('\n'))}</textarea>
     <p><button id="msave" class="primary">Save</button> <span class="muted">Running proxies pick this up within ~1 second.</span></p></div>
-    <div class="card"><b>Decode</b> <span class="muted">Paste what the AI answered; aliases become the real names (only on this machine).</span>
+    <div class="card"><b>Decode</b> <span class="muted">Paste what the AI answered; aliases and masked tokens become the real names and values (only on this machine).</span>
     <textarea id="dtext" placeholder="SELECT c_money_91bc07a1b2 FROM t_3fa1c2d4e5 …"></textarea>
     <p><button id="dgo" class="primary">Decode</button> <button id="dmap">Show alias map</button></p><pre id="dout"></pre></div>`;
   $('#dgo').onclick = async () => { try { $('#dout').textContent = (await api('decode', { method: 'POST', body: { text: $('#dtext').value } })).text; } catch (e) { toast('Error: ' + e.message); } };
@@ -633,7 +713,7 @@ function mask() {
   $('#msave').onclick = async () => {
     const patterns = $('#mpats').value.split('\n').filter((l) => l.trim()).map((l) => { const [name, regex, replace] = l.split(' | '); return { name: name.trim(), regex, replace: replace ?? '***' }; });
     const lines = (id) => $(id).value.split('\n').map((s) => s.trim()).filter(Boolean);
-    try { await api('mask', { method: 'PUT', body: { enabled: $('#men').checked, strict: $('#mstrict').checked, tokens: $('#mtokens').value, columns: lines('#mcols'), keep: lines('#mkeep'), patterns, hide: lines('#mhide') } }); toast('Saved'); render(); }
+    try { const { todo } = await api('mask', { method: 'PUT', body: { enabled: $('#men').checked, strict: $('#mstrict').checked, reveal: $('#mreveal').checked, tokens: $('#mtokens').value, columns: lines('#mcols'), keep: lines('#mkeep'), patterns, hide: lines('#mhide') } }); if (todo.length) alert(todo.join('\n')); toast('Saved'); render(); }
     catch (e) { toast('Error: ' + e.message); }
   };
 }
@@ -829,7 +909,8 @@ async function vault() {
 // ---------- tools ----------
 async function tools() {
   const [acts, hub] = await Promise.all([api('actions'), api('skills')]);
-  $('#main').innerHTML = `<div class="card" id="skills"></div><div class="card">
+  $('#main').innerHTML = `<div class="card"><div class="toolbar"><b>PeterGuard update</b><button id="upcheck" class="primary">Check for updates</button><span class="muted" id="upnote"></span></div><div id="upres"></div></div>
+    <div class="card" id="skills"></div><div class="card">
       <div class="toolbar"><b>Doctor</b><button id="doc" class="primary">Run doctor</button><span class="muted" id="docnote">Starts every enabled server once; may take tens of seconds.</span></div>
       <div id="docres"></div></div>
     <div class="grid">${acts.map((a) => `<div class="card" data-act="${esc(a.name)}">
@@ -841,6 +922,7 @@ async function tools() {
         <button data-pick>Browse…</button></div></div>
       <pre data-out hidden></pre></div>`).join('') || '<p class="muted">No actions. Add them to <code>"actions"</code> in config.json: <code>{ "name": { "label", "server", "cwd", "command", "args" } }</code>.</p>'}</div>`;
   skillsCard(hub);
+  updateCard();
   $('#doc').onclick = async (e) => {
     e.target.disabled = true; $('#docnote').textContent = 'Running…';
     try {
@@ -876,6 +958,35 @@ async function tools() {
     e.target.disabled = false;
   };
 }
+// ---------- update ----------
+function updateCard() {
+  const button = $('#upcheck'), note = $('#upnote'), box = $('#upres');
+  button.onclick = async () => {
+    button.disabled = true; note.textContent = 'Asking the repository…'; box.innerHTML = '';
+    try {
+      const r = await api('update');
+      note.textContent = !r.behind ? `Up to date (version ${r.version}, ${r.current.slice(0, 7)}).`
+        : `${r.behind} new commit(s), version ${r.version} → ${r.latestVersion}.`;
+      if (r.behind) {
+        box.innerHTML = `<table class="data"><thead><tr><th>Commit</th><th>Date</th><th>Change</th></tr></thead><tbody>${r.commits.map((c) =>
+          `<tr><td><code>${esc(c.hash)}</code></td><td>${esc(c.date)}</td><td>${esc(c.subject)}</td></tr>`).join('')}</tbody></table>
+          ${r.changed.length ? `<p class="muted">Edited on this computer: <code>${r.changed.map(esc).join(', ')}</code>. The update stops if it would overwrite one of them.</p>` : ''}
+          <p>${r.ahead ? '<span class="muted">This folder has commits of its own: update it with git yourself.</span>' : '<button id="upinstall" class="primary">Update</button>'}</p>`;
+        const install = $('#upinstall');
+        if (install) install.onclick = async () => {
+          install.disabled = true; note.textContent = 'Updating…';
+          try {
+            const done = await api('update', { method: 'POST', body: { to: r.latest } });
+            note.textContent = `Updated to version ${done.version}.`;
+            box.innerHTML = '<p><b>Open PeterGuard again</b> (it replaces this window), then restart your agents.</p>';
+          } catch (e) { note.textContent = 'Not updated: ' + e.message; install.disabled = false; }
+        };
+      }
+    } catch (e) { note.textContent = 'Error: ' + e.message; }
+    button.disabled = false;
+  };
+}
+
 // ---------- skills ----------
 // Skill sources (folders or git repos) on top, then a skill × agent grid: tick where each skill belongs and sync.
 function skillsCard(hub, note = '') {
