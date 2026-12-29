@@ -15,7 +15,8 @@ agent ─► proxy.mjs <server> ─► real MCP server
 
 ## Features
 - **Call log**: what each tool ran (e.g. the SQL) and what it returned, before the AI sees it.
-- **Data masking**: emails, phones, names, card numbers… become stable tokens; secrets become `[REDACTED]`.
+- **Data masking**: emails, phones, names, ID, bank and card numbers… become tokens (stable or per session) or are
+  removed; secrets become `[REDACTED]`. Column rules cover Vietnam's personal data categories (Decree 356/2025) in English and Vietnamese.
   Table/column names can be hidden too.
 - **Call guard**: `allow / ask / deny` rules per server and tool; you approve held calls in the dashboard.
 - **Secret vault**: passwords and tokens are encrypted (AES-256-GCM), not stored in config files.
@@ -88,7 +89,7 @@ available in Boundary Mode.
 - In normal mode, any program running as your OS user can read the OS credential store and local files.
   Use a vault passphrase or Boundary Mode for a stronger barrier.
 - The most reliable protection is a **database login with only the permissions it needs**.
-- Masking tokens are pseudonyms, not encryption.
+- Masking tokens are pseudonyms, not encryption. Masked data is still personal data under Vietnam's law.
 
 ## License
 Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

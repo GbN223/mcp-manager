@@ -37,7 +37,8 @@ export const DEFAULT_CONFIG = {
   // Built-in rules (mask.mjs) cover emails, phones, names, addresses, IDs, cards, VINs, secrets;
   // columns: extra words masked as PII; keep: words never masked; patterns: regex -> replacement;
   // strict: also turn unclassified SQL columns (aliases/expressions) into PII tokens.
-  mask: { enabled: true, columns: ['sdt', 'cmnd', 'cccd'], keep: [], patterns: [], strict: false },
+  // tokens: stable (same value, same token) | session (new tokens per MCP connection) | redact (value removed).
+  mask: { enabled: true, columns: [], keep: [], patterns: [], strict: false, tokens: 'stable' },
   // Tool calls: writes = what non-read-only tools get without a rule (allow | ask | deny); rules = { server, tool, action }
   // ("*" = any); quarantine = hide new/changed tool definitions until approved; validate = check arguments against inputSchema.
   // yolo is intentionally available only in local mode; it bypasses approval for development servers.

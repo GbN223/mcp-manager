@@ -10,7 +10,7 @@ import readline from 'node:readline';
 import { normalizeConfig, serverSpec, spawnCommand, CONFIG_PATH } from './lib.mjs';
 import { writeLog } from './logs.mjs';
 import { trustedConfig, TAMPERED_MESSAGE } from './integrity.mjs';
-import { maskData } from './mask.mjs';
+import { MASK_SESSION_ENV, maskData, maskResult, newMaskSession } from './mask.mjs';
 import { DATABASES_SQL, hideAllLines, hideNames, pruneProfileNames, realNamesIn, redactSqlLiterals, removeProfileNames, revealArgs, revealNames, saveProfileNames, schemaNamesSql } from './rename.mjs';
 import { approvalState, argsError, callKind, checkApproval, decide, decideApproval, fingerprint, offerInAgent, sessionGrants, withdrawApproval } from './guard.mjs';
 import { askNative } from './approval-dialog.mjs';
@@ -40,6 +40,7 @@ let active = ''; // session-local SQL profile
 const schemaLines = new Map(); // profile -> Promise<string[]> (with .done and .sig)
 let renameCache = { mask: null, lines: null, out: null };
 const session = `${NAME}-${process.pid}`;
+const maskSalt = newMaskSession(); // `session` mask tokens: one per connection, shared with the server across restarts
 
 // Ids of client requests not answered yet. An id in use is refused: a second request under it would replace the
 // first in `pending`, and the first one's data would be handled (masked, logged) as the second one's reply.
@@ -125,7 +126,7 @@ function startChild() {
   const spec = serverSpec(cfg, NAME, active);
   const c = spawnCommand(spec.command, spec.args || [], {
     cwd: spec.cwd || undefined,
-    env: { ...process.env, ...serverEnv(cfg, NAME, active) },
+    env: { ...process.env, ...serverEnv(cfg, NAME, active), [MASK_SESSION_ENV]: maskSalt },
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
@@ -589,7 +590,11 @@ function onChildMessage(msg) {
   if (p?.internal) return p.resolve(msg);
   // Everything else heads to the AI: results and errors of any call, server notifications and server requests.
   const before = p?.method === 'tools/call' ? JSON.stringify(msg) : '';
-  if (!UNMASKED.has(p?.method)) for (const k of ['result', 'error', 'params']) if (msg[k] !== undefined) msg[k] = maskData(msg[k], cfg.mask);
+  if (!UNMASKED.has(p?.method)) {
+    for (const k of ['result', 'error', 'params']) {
+      if (msg[k] !== undefined) msg[k] = k === 'result' && p?.method === 'tools/call' ? maskResult(msg[k], cfg.mask, p.args) : maskData(msg[k], cfg.mask);
+    }
+  }
   if (p?.method === 'tools/list' && Array.isArray(msg.result?.tools)) {
     for (const t of msg.result.tools) toolDefs.set(t.name, t);
     if (isSql) msg.result.tools = [...SQL_TOOLS, ...msg.result.tools];

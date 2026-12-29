@@ -1,23 +1,31 @@
 // The one masking engine. Callers: the proxy (everything any server sends towards the AI, and the
 // call log) and the built-in SQL server (result rows before formatting, so columns are exact).
 // A masked value becomes a keyed, deterministic token (EMAIL_1a2b3c4d5e6f7a8b): equal input gives an equal
-// token, so the agent can still compare, join and group on it; the HMAC key stays in the vault.
+// token, so the agent can still compare, join and group on it; the HMAC key stays in the vault. `tokens` can
+// narrow that: `session` derives a new key per MCP connection, `redact` leaves only [EMAIL_REDACTED].
+// Masked data is pseudonymised, not de-identified, in every mode (docs/REFERENCE.md).
 // - column rules: a result column, JSON key or table header picks a kind (built-in rules, then the
 //   configured `columns` words as `pii`); only configured `keep` words are left alone entirely;
-// - value scan: emails, AU/VN phone numbers and Luhn-valid card numbers inside every other value, keys, flags
-//   and metadata included: whoever writes the SQL picks the column name (`SELECT Email AS xId`);
+// - value scan: emails, AU/VN phone numbers, Luhn-valid card numbers, Vietnamese identifiers and full names
+//   (mask-vn.mjs) inside every other value, keys, flags and metadata included: whoever writes the SQL picks the
+//   column name (`SELECT Email AS xId`);
 // - configured `patterns` (regex -> replacement) last.
+// Column rules cover the personal data of Vietnam's Decree 356/2025 in English and Vietnamese names; the SQL text
+// of a call gives its aliases the kind of the columns behind them (mask-sql.mjs).
 // Tokens and [REDACTED] are never masked again, so a value masked by the SQL server and then by the
-// proxy keeps its token. Limits: an alias the rules do not know, or an unnamed expression, only gets
-// the value scan, which does not detect names or addresses. With `strict` on, such a column becomes a PII
+// proxy keeps its token. Limits: an alias neither can trace, or a stored procedure's own column names, only gets
+// the value scan, which misses most names and addresses. With `strict` on, such a column becomes a PII
 // token, and one named like a key, flag or metadata shows only values that say nothing by themselves.
 import crypto from 'node:crypto';
+import { aliasKinds } from './mask-sql.mjs';
+import { BIRTH_WORDS, IDENTIFIER_RULES, TEXT_PATTERNS, WORD_RULES, columnWords } from './mask-vn.mjs';
 import { onVaultChange, readSecrets, setSecret } from './vault.mjs';
 
-const PREFIX = { email: 'EMAIL', phone: 'PHONE', name: 'NAME', address: 'ADDR', dob: 'DOB', idno: 'IDNO', card: 'CARD', vin: 'VIN', pii: 'PII' };
+const PREFIX = { email: 'EMAIL', phone: 'PHONE', name: 'NAME', address: 'ADDR', dob: 'DOB', idno: 'IDNO', card: 'CARD', vin: 'VIN', bank: 'BANK', plate: 'PLATE', account: 'ACCT', sensitive: 'SENS', pii: 'PII' };
 const REDACTED = '[REDACTED]';
 const TOKEN_HEX = 16; // 64 bits per token; the MASKED pattern below also accepts old 10-hex tokens
-const MASKED = new RegExp(`^(?:(?:${Object.values(PREFIX).join('|')})_(?:[0-9a-f]{10}|[0-9a-f]{${TOKEN_HEX}})|\\[REDACTED\\])$`);
+const MASKED = new RegExp(`^(?:(?:${Object.values(PREFIX).join('|')})_(?:[0-9a-f]{10}|[0-9a-f]{${TOKEN_HEX}})|\\[(?:(?:${Object.values(PREFIX).join('|')})_)?REDACTED\\])$`);
+export const TOKEN_MODES = ['stable', 'session', 'redact'];
 // Parsing huge JSON payloads just to re-serialize them doubles memory use; bigger strings get the
 // text and table scanners instead.
 const MAX_JSON_PARSE = 2_000_000;
@@ -129,8 +137,8 @@ const COLUMN_RULES = [
 
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
 const CARD_RE = /(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)/g;
-// AU/VN shapes: +61/+84 international, (0X) area code, or 0X + 8 digits.
-const PHONE_RE = /(?<![\w+])(?:\+(?:61|84)[ -]?(?:\(0\)[ -]?)?[1-9](?:[ -]?\d){7,9}|\(0[2-9]\)[ -]?\d{4}[ -]?\d{4}|0[2-9](?:[ -]?\d){8})(?!\w)/g;
+// AU/VN shapes: +61/+84 international, (0X) area code, VN landlines (02X + 8 digits), dotted, or 0X + 8 digits.
+const PHONE_RE = /(?<![\w+])(?:\+(?:61|84)[ .-]?(?:\(0\)[ .-]?)?[1-9](?:[ .-]?\d){7,9}|\(0[2-9]\d?\)[ .-]?\d{3,4}[ .-]?\d{4}|02\d(?:[ .-]?\d){8}|0[2-9]\d{1,2}\.\d{3}\.\d{3,4}|0[2-9](?:[ -]?\d){8})(?!\w)/g;
 
 // String keys of many APIs are long digit runs, one in ten of them Luhn-valid by chance, and a masked key is
 // useless: there (and for plain numbers) only the length and first digit of real cards count.
@@ -154,6 +162,8 @@ function normalize(kind, raw) {
       return /^(61|84)\d{9,10}$/.test(digits) ? `0${digits.slice(2)}` : digits; // +61 412 ... and 0412 ... are one number
     }
     case 'card':
+    case 'bank':
+    case 'plate': // 51F-123.45 and 51F12345 are one plate
     case 'idno': return raw.replace(/[^0-9A-Za-z]/g, '').toUpperCase();
     case 'vin': return raw.trim().toUpperCase();
     default: return raw.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
@@ -185,8 +195,12 @@ const unquote = (s) => s.trim().replace(/^"(.*)"$/, '$1');
 const MD_SEP = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
 
 export class Masker {
-  /** @param {{ key: string|Buffer, columns?: string[], keep?: string[], patterns?: {regex: string, replace: string}[], strict?: boolean }} o */
-  constructor({ key, columns, keep, patterns, strict }) {
+  /** @param {{ key: string|Buffer, columns?: string[], keep?: string[], patterns?: {regex: string, replace: string}[], strict?: boolean, tokens?: 'stable'|'session'|'redact' }} o */
+  constructor(o) {
+    const { key, columns, keep, patterns, strict, tokens = 'stable' } = o;
+    this.tokens = tokens;
+    this.options = o;
+    this.aliases = null; // output name of a SQL text -> kind, see forSql
     this.key = Buffer.isBuffer(key) ? key : Buffer.from(key, 'utf8');
     this.columns = words(columns);
     this.keep = words(keep);
@@ -199,6 +213,15 @@ export class Masker {
     this.kinds = new Map();
   }
 
+  /** This masker for the results of `sql`: the names it gives to personal-data columns are masked like them. */
+  forSql(sql) {
+    const aliases = aliasKinds(sql, (column) => this.classify(column));
+    if (!aliases.size) return this;
+    const masker = new Masker(this.options);
+    masker.aliases = aliases;
+    return masker;
+  }
+
   /** Kind a column is masked as, or null (value scan only; nothing at all for kept columns). */
   classify(column) {
     let kind = this.kinds.get(column);
@@ -208,11 +231,19 @@ export class Masker {
 
   #kindOf(column) {
     const lower = column.toLowerCase();
-    if (!column || this.keep.some((w) => lower.includes(w))) return null;
-    if (DOB_RULE.test(column)) return 'dob';
+    if (this.keep.some((w) => lower.includes(w))) return null;
+    const alias = this.aliases?.get(lower);
+    if (alias) return alias;
+    if (!column) return null;
+    const words = columnWords(column);
+    if (DOB_RULE.test(column) || BIRTH_WORDS.test(words)) return 'dob';
     if (SECRET_CODE_RULE.test(column)) return 'secret';
-    if (isMeta(column)) return null;
+    const identifier = IDENTIFIER_RULES.find(([, rule]) => rule.test(words));
+    if (identifier) return identifier[0];
+    // A configured word that is the whole name also covers a key or metadata column (TaxCode).
+    if (isMeta(column)) return this.columns.includes(lower) ? 'pii' : null;
     for (const [kind, rule] of COLUMN_RULES) if (rule.test(column)) return kind;
+    for (const [kind, rule] of WORD_RULES) if (rule.test(words)) return kind;
     return this.columns.some((w) => lower.includes(w)) ? 'pii' : null;
   }
 
@@ -230,16 +261,20 @@ export class Masker {
   }
 
   token(kind, raw) {
+    // One word with the kind, so a hidden column of the same name does not rename it.
+    if (this.tokens === 'redact') return `[${PREFIX[kind]}_REDACTED]`;
     const digest = crypto.createHmac('sha256', this.key).update(`${kind}\0${normalize(kind, raw)}`).digest('hex');
     return `${PREFIX[kind]}_${digest.slice(0, TOKEN_HEX)}`;
   }
 
-  /** Replace emails, phone numbers and card numbers inside free text (`id`: a key's value), then apply the configured patterns. */
+  /** Replace emails, card and phone numbers, Vietnamese identifiers and names inside free text (`id`: a key's value), then apply the configured patterns. */
   maskText(text, hits, id = false) {
     const isCard = id ? cardLike : luhnValid;
     const hit = (s) => { if (hits) hits.count++; return s; };
-    let out = text
-      .replace(EMAIL_RE, (m) => hit(this.token('email', m)))
+    let out = text.replace(EMAIL_RE, (m) => hit(this.token('email', m)));
+    // Before cards: a labelled account number or a health insurance number can be Luhn-valid by chance.
+    for (const [kind, pattern] of TEXT_PATTERNS) out = out.replace(pattern, (m) => hit(this.token(kind, m)));
+    out = out
       .replace(CARD_RE, (m) => { const d = m.replace(/\D/g, ''); return isCard(d) ? hit(this.token('card', d)) : m; })
       .replace(PHONE_RE, (m) => hit(this.token('phone', m)));
     for (const p of this.patterns) out = out.replace(p.re, p.replace);
@@ -375,13 +410,15 @@ export class Masker {
 }
 
 /** One-line summary for the agent, or '' when nothing was masked. */
-export function describeReport(report) {
+export function describeReport(report, tokens = 'stable') {
   const columns = Object.entries(report.columns).map(([c, kind]) => `${c || '(unnamed)'}=${kind === 'secret' ? REDACTED : PREFIX[kind]}`);
   if (!columns.length && !report.valueHits) return '';
   const parts = [];
   if (columns.length) parts.push(`columns ${columns.join(', ')}`);
   if (report.valueHits) parts.push(`${report.valueHits} value(s) in free text`);
-  return `Masked ${parts.join('; ')}. Equal input gives an equal token; filter on raw values in SQL.`;
+  const hint = tokens === 'redact' ? 'The values are removed: count, group, join and filter on them in SQL.'
+    : `Equal input gives an equal token${tokens === 'session' ? ' until this session ends' : ''}; filter on raw values in SQL.`;
+  return `Masked ${parts.join('; ')}. ${hint}`;
 }
 
 /** Throws when mask rules are malformed; a bad rule must not be saved, because every proxy compiles it. */
@@ -391,10 +428,11 @@ export function validateMask(mask) {
   if (!wordList(mask.columns)) throw new Error('mask.columns must be a list of words');
   if (!wordList(mask.keep)) throw new Error('mask.keep must be a list of words');
   if (mask.strict !== undefined && typeof mask.strict !== 'boolean') throw new Error('mask.strict must be true or false');
+  if (mask.tokens !== undefined && !TOKEN_MODES.includes(mask.tokens)) throw new Error(`mask.tokens must be one of ${TOKEN_MODES.join(', ')}`);
   if (!Array.isArray(mask.patterns)) throw new Error('mask.patterns must be a list');
   if (mask.patterns.length > 100) throw new Error('mask.patterns must have at most 100 entries');
   if (!wordList(mask.hide)) throw new Error('mask.hide must be a list of names');
-  for (const h of mask.hide ?? []) if (!/^[^.:\s]+(\.[^.:\s]+)?(:[a-z]+)?$|^\.[^.:\s]+(:[a-z]+)?$/u.test(h.trim())) throw new Error(`hidden name "${h}": use Table, Table.Column, .Column, optionally :hint`);
+  for (const h of mask.hide ?? []) if (!/^(?:[^.:]+(?:\.[^.:]+)?|\.[^.:]+)(?::[a-z]+)?$/u.test(h.trim())) throw new Error(`hidden name "${h}": use Table, Table.Column, .Column, optionally :hint`);
   for (const p of mask.patterns) {
     if (typeof p?.regex !== 'string' || !p.regex || typeof p.replace !== 'string') throw new Error(`pattern "${p?.name ?? ''}" needs "name | regex | replacement"`);
     if (p.replace.length > 500) throw new Error(`pattern "${p?.name ?? ''}" replacement is too long (max 500 characters)`);
@@ -426,11 +464,26 @@ export function maskKey() {
   return hmacKey;
 }
 
+// Salt of the `session` tokens: the proxy makes one per connection and hands it to the server it starts, so both
+// give a value the same token.
+export const MASK_SESSION_ENV = 'MCPM_MASK_SESSION';
+let session = process.env[MASK_SESSION_ENV];
+export const maskSession = () => (session ??= crypto.randomBytes(16).toString('hex'));
+/** Start a new session, whatever this process inherited: its environment must not decide the tokens. */
+export function newMaskSession() {
+  session = undefined;
+  cached = { json: null, masker: null };
+  return maskSession();
+}
+
 /** Masker for a mask config (cached per config), or null when masking is off. */
 export function maskerFor(mask) {
   if (!mask?.enabled) return null;
   const json = JSON.stringify(mask);
-  if (cached.json !== json) cached = { json, masker: new Masker({ key: maskKey(), columns: mask.columns, keep: mask.keep, patterns: mask.patterns, strict: mask.strict }) };
+  if (cached.json !== json) {
+    const key = mask.tokens === 'session' ? crypto.createHmac('sha256', maskKey()).update(maskSession()).digest('hex') : maskKey();
+    cached = { json, masker: new Masker({ key, columns: mask.columns, keep: mask.keep, patterns: mask.patterns, strict: mask.strict, tokens: mask.tokens }) };
+  }
   return cached.masker;
 }
 
@@ -441,4 +494,18 @@ export function maskerFor(mask) {
 export function maskData(value, mask) {
   const m = value === undefined ? null : maskerFor(mask);
   return m ? m.maskData(value) : value;
+}
+
+/** `maskData` for the result of a tool call whose arguments may carry SQL: its aliases are masked like the columns. */
+export function maskResult(result, mask, args) {
+  const m = maskerFor(mask);
+  if (!m) return result;
+  const sql = Object.values(args ?? {}).filter((v) => typeof v === 'string' && /\bselect\b/i.test(v)).join(';\n');
+  const aliased = sql ? m.forSql(sql) : m;
+  if (aliased === m) return m.maskData(result);
+  // Aliases name the server's data, not the keys of the MCP envelope (`content`, `text`, `type`).
+  const data = { ...result };
+  if (Array.isArray(data.content)) data.content = data.content.map((c) => (typeof c?.text === 'string' ? { ...c, text: aliased.maskData(c.text) } : c));
+  if (data.structuredContent !== undefined) data.structuredContent = aliased.maskData(data.structuredContent);
+  return m.maskData(data);
 }

@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { after, test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-rename-'));
@@ -37,6 +38,12 @@ test('names become typed aliases everywhere (text, keys, JSON in strings) and co
   assert.deepEqual(r.realNamesIn({ sql: `SELECT ${alias.Salary} FROM ${alias.Customer}` }, mask), []);
   assert.equal(r.hideNames('x', { ...mask, hide: [] }), 'x');
   assert.throws(() => validateMask({ ...mask, hide: ['a.b.c'] }), /hidden name/);
+
+  const spaced = { ...mask, hide: r.hideAllLines(['KhachHang'], ['Họ tên']) };
+  validateMask(spaced);
+  const bare = r.hideNames('[Họ tên]', spaced).slice(1, -1);
+  assert.match(bare, /^c_[\w]+$/);
+  assert.equal(r.revealArgs({ query: `SELECT [${bare}], ${bare} FROM t` }, spaced).query, 'SELECT [Họ tên], [Họ tên] FROM t');
 });
 
 test('logged SQL arguments hide string literals and bound values; other text stays', () => {
@@ -116,6 +123,40 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   assert.match(logged, /SELECT Amount, Status FROM Invoice WHERE Id = 1/);
   const d = spawnSync(process.execPath, [path.join(ROOT, 'dashboard.mjs'), 'decode'], { env: process.env, input: `${alias.Invoice}.${alias.DueDate}`, encoding: 'utf8' });
   assert.equal(d.stdout, 'Invoice.DueDate', 'decode knows the names of "hide all" profiles');
+});
+
+test('proxy: session tokens match between server and proxy, and change with the connection', async () => {
+  const server = path.join(HOME, 'masking.mjs');
+  const mask = { enabled: true, columns: [], keep: [], patterns: [], tokens: 'session' };
+  // Masks one copy itself, as the built-in SQL server does, and leaves the other for the proxy.
+  fs.writeFileSync(server, `import readline from 'node:readline';
+import { maskData } from ${JSON.stringify(pathToFileURL(path.join(ROOT, 'mask.mjs')).href)};
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
+readline.createInterface({ input: process.stdin }).on('line', (l) => {
+  const m = JSON.parse(l);
+  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'f', version: '1' } } });
+  else if (m.method === 'tools/list') send({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'q', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } }] } });
+  else if (m.method === 'tools/call') send({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: JSON.stringify({ server: maskData({ Email: 'jane@x.com' }, ${JSON.stringify(mask)}).Email, Email: 'jane@x.com' }) }] } });
+});`);
+  fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({ servers: { m: { command: process.execPath, args: [server] } }, mask, policy: { writes: 'allow', rules: [], quarantine: false, validate: false } }));
+  const connect = async () => {
+    const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'm'], { env: { ...process.env, MCP_MANAGER_NO_NATIVE_APPROVAL: '1' }, stdio: ['pipe', 'pipe', 'inherit'] });
+    const waiting = new Map();
+    readline.createInterface({ input: p.stdout }).on('line', (l) => { const m = JSON.parse(l); waiting.get(m.id)?.(m); });
+    let id = 0;
+    const rpc = (method, params) => new Promise((ok) => { const i = ++id; waiting.set(i, ok); p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: i, method, params }) + '\n'); });
+    await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+    await rpc('tools/list');
+    const out = JSON.parse((await rpc('tools/call', { name: 'q', arguments: {} })).result.content[0].text);
+    await new Promise((ok) => { p.on('exit', ok); p.stdin.end(); });
+    return out;
+  };
+  const first = await connect(), second = await connect();
+  for (const out of [first, second]) {
+    assert.match(out.Email, /^EMAIL_[0-9a-f]{16}$/);
+    assert.equal(out.server, out.Email);
+  }
+  assert.notEqual(first.Email, second.Email);
 });
 
 test('proxy: the AI sees aliases, the server gets real names, the log keeps real names; decode CLI', async () => {

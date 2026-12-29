@@ -84,12 +84,78 @@ batch (the first 20). Live check:
 ## Masking
 `mask.mjs` is the only engine: the proxy applies it to everything a server sends towards the AI (and to the call
 log); the SQL server applies it to result rows before formatting, so column names are exact. A column, JSON key or
-table header named like an email, phone, name, address, birth date, ID/card number or VIN turns its values into
-keyed tokens (equal input, equal token; join and group on them, filter on raw values in SQL). A sensitive key
-passes its kind into nested objects and arrays (e.g. `customer_name: { first, last }` is masked leaf by leaf);
-passwords, tokens and keys become `[REDACTED]`; emails, AU/VN phones and Luhn-valid card numbers inside any other
-text become tokens. `…Id`, `Is…`/`Has…` and metadata columns (`…Type`, `…Status`, `…Date`, `…Code`, …) get only that
-scan, because the query chooses the name (`SELECT Email AS xId`).
+table header named like personal data (table below) has its values masked, by default into keyed tokens (equal input,
+equal token; join and group on them, filter on raw values in SQL). A sensitive key passes its kind into nested objects and arrays
+(e.g. `customer_name: { first, last }` is masked leaf by leaf); passwords, tokens and keys become `[REDACTED]`.
+Inside any other text, emails, AU/VN phones, Luhn-valid card numbers, citizen ID numbers, health insurance card
+numbers, number plates and Vietnamese full names (`Nguyễn Văn …`, or after `anh`, `chị`, `khách hàng`…) become
+tokens, and so do CMND, passport, tax, social insurance, bank account numbers and birth dates written after their
+label (`STK …`, `sinh ngày …`). `…Id`, `Is…`/`Has…` and metadata columns (`…Type`, `…Status`, `…Date`, `…Code`, …)
+get only that text scan, because the query chooses the name (`SELECT Email AS xId`), unless the name itself says
+what it holds (`NationalID`, `MaritalStatus`) or is listed in full under *Extra columns*.
+
+**Aliases.** `SELECT CCCD AS x`, `x = HoTen`, `CONCAT(HoDem, Ten) AS x`, also through CTEs, subqueries and variables:
+the output column is masked like its source (`mask-sql.mjs` reads the `query` argument of the call). `COUNT` and
+`CASE` conditions are left readable. Not traced: names a stored procedure or view gives its columns, CTE column lists
+(`WITH c (a) AS …`), the later branches of a `UNION`, and `SELECT INTO` a table queried in a later call. Strict mode
+covers those.
+
+### Vietnam: personal data protection
+Law 91/2025/QH15 and Decree 356/2025/NĐ-CP, in force since 1 January 2026. Column rules read English and Vietnamese
+names in any style (`HoTen`, `ho_ten`, `Họ tên`):
+
+| Category (Decree 356) | Token |
+|---|---|
+| Name, other names, names of relatives (art. 3.1, 3.9) | `NAME_` |
+| Date of birth or death (3.2) | `DOB_` |
+| Places of birth and residence, hometown, address (3.4) | `ADDR_` |
+| Phone, citizen ID, passport, driving licence, number plate (3.7) | `PHONE_` `IDNO_` `PLATE_` `VIN_` |
+| Email, digital account names (3.10, 3.11) | `EMAIL_` `ACCT_` |
+| Gender, nationality, marital status, photo (3.3, 3.5, 3.6, 3.8) | `PII_` |
+| Ethnicity, belief, politics, health, biometrics, sex life, crime, location (art. 4 a–h) | `SENS_` |
+| Login secrets; bank account and card; salary, income, credit (4 i, k) | `[REDACTED]`, `BANK_` `CARD_` `SENS_` |
+
+### Masked data is still personal data
+**Treat everything the AI receives through PeterGuard as personal data, in every mode. Masking lowers the risk; it
+does not take the data outside the Law.**
+
+| Term | Meaning | Still personal data? |
+|---|---|---|
+| Mã hoá (encryption) | readable again with a key | yes (Law art. 12.1) |
+| Băm (hashing) | one-way | depends on the case |
+| Ẩn danh (pseudonymisation) | identifying data kept apart, linkable again through an ID or key (Decree 356 art. 9.3c) | yes |
+| Khử nhận dạng (de-identification) | changed or deleted so that it cannot identify, or help identify, a person (Law art. 2.11) | no (art. 2.1) |
+
+The handbook on the Law by the Ministry of Public Security's cybersecurity department (A05) reads *ẩn danh* as
+pseudonymisation that the Law still protects, and says masking is not by itself de-identification. The handbook is
+guidance, not a legal instrument. PeterGuard's output is pseudonymised:
+- the originals, and in token modes the key, stay with you;
+- a row keeps its other columns, which together may point at one person (the only car of a model sold by one dealer
+  on one day), even with every identifier removed;
+- an agent can probe with `WHERE` conditions and confirm who a row is, which counts as re-identification.
+
+So with an AI service hosted abroad, masked real data is still a cross-border transfer (art. 20.1c): an impact
+assessment dossier within 60 days (art. 20.2), a data processing agreement with the recipient, and a legal basis
+(consent, art. 9, or an exception of art. 19). The relief for small and start-up businesses (art. 38) covers arts. 21,
+22 and 33.2, not art. 20. To stay outside: let the agent work on wholly synthetic test data, or show it only
+aggregates over groups large enough that no one can be picked out.
+
+Detection also goes by names and patterns, so it can miss: free-form notes, names without a Vietnamese surname
+pattern, images and files, and anything the agent reads without PeterGuard. Use **Strict**, read the call log, and give
+the database login only what it needs. Consent, impact assessments, notification of breaches and the other duties of
+the Law stay with you. This is not legal advice.
+
+### Masked values
+Data masking tab → *Masked values* (`mask.tokens`). It changes what a masked value looks like, not what is masked:
+
+| Setting | The AI sees | Effect |
+|---|---|---|
+| `stable` (default) | `NAME_3fa1…` | equal values keep one token in every session, so records can be linked across sessions |
+| `session` | `NAME_9c0e…` | equal values keep one token within one MCP server connection; other sessions and other servers give other tokens |
+| `redact` | `[NAME_REDACTED]` | nothing to link or compare: count, group and join in SQL |
+
+Passwords, tokens and keys are `[REDACTED]` in all three. Aliases of hidden schema names stay stable.
+
 Settings (Data masking tab): extra column words (masked as `PII_…`), keep words (never masked nor scanned), strict mode,
 regex patterns
 (applied last; patterns are validated against catastrophic nesting/backreferences and capped in length). The HMAC
@@ -101,15 +167,16 @@ recognised and left untouched.
 *Strict mode* covers result columns of the built-in SQL server and markdown/CSV tables of any server: unknown columns,
 aliases and expressions become `PII_…` tokens, and a column named like an ID or metadata shows only values that say
 nothing by themselves (booleans, dates, GUIDs, integers up to 8 digits, common status words); the rest become tokens.
-Not covered: JSON of other servers (value scan only), a birth date under an alias like `xDate`, and an alias that
-contains a keep word, so keep those words specific. An agent can also probe with `WHERE` conditions; only the
+Not covered: JSON of other servers (value scan only) and an alias that contains a keep word, so keep those words
+specific. An agent can also probe with `WHERE` conditions; only the
 database login's permissions stop that.
 
 **Hidden schema names** (Data masking tab, `mask.hide`): listed tables and columns reach the AI as keyed aliases
 — `Customer.Salary` → `t_3fa1c2d4e5.c_money_91bc07a1b2` — in results, keys, errors and definitions (tools,
 prompts, resources); the AI's tool calls are mapped back to the real names before the server, the guard and the
 call log see them. Lines: `Table`, `Table.Column`, `.Column` (any table), optional `:hint` (`date`, `money`, `id`,
-`flag`, `text`; guessed from the name otherwise). Aliases are 40-bit HMAC-derived (collisions extend the digest);
+`flag`, `text`; guessed from the name otherwise). Names may contain spaces (`.Họ tên`). Hidden names are a
+precaution of your own: the Law protects personal data, not schema names. Aliases are 40-bit HMAC-derived (collisions extend the digest);
 SQL literals, comments and parameter values are not rewritten. Schema metadata (column names in tool output,
 types, PK/defaults, table count) is not hidden unless those names are in the hide list; `describe_table` shows
 structure. The agent's own reply to you still carries aliases (PeterGuard never sees it): paste it into *Decode* on

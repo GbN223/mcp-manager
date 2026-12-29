@@ -79,22 +79,24 @@ const isJsonish = (s) => {
   const t = s.trim();
   return (t.startsWith('{') || t.startsWith('[')) && t.length > 1;
 };
-function transformString(s, swap) {
-  if (looksSql(s)) return sqlSwap(s, swap);
+function transformString(s, swap, swapSql = swap) {
+  if (looksSql(s)) return sqlSwap(s, swapSql);
   if (isJsonish(s)) {
     try {
       const parsed = JSON.parse(s);
-      if (parsed && typeof parsed === 'object') return JSON.stringify(walkValue(parsed, swap));
+      if (parsed && typeof parsed === 'object') return JSON.stringify(walkValue(parsed, swap, swapSql));
     } catch {}
   }
   return swap(s);
 }
-function walkValue(v, swap) {
-  if (typeof v === 'string') return transformString(v, swap);
-  if (Array.isArray(v)) return v.map((x) => walkValue(x, swap));
-  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [swap(k), walkValue(x, swap)]));
+function walkValue(v, swap, swapSql) {
+  if (typeof v === 'string') return transformString(v, swap, swapSql);
+  if (Array.isArray(v)) return v.map((x) => walkValue(x, swap, swapSql));
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [swap(k), walkValue(x, swap, swapSql)]));
   return v;
 }
+// Names SQL takes unquoted; others ("Họ tên") need brackets where the AI wrote the alias bare.
+const PLAIN_NAME = /^[\p{L}_#@][\p{L}\p{N}_#@$]*$/u;
 
 const cache = new WeakMap(); // hide list (by reference) -> renamer
 /** { hide, reveal, names, revealArgs } for a mask config (cached per hide list), or null when no names are hidden. */
@@ -124,6 +126,12 @@ export function renamerFor(mask) {
   };
   const hideWord = makeSwap(toAlias);
   const revealWord = makeSwap(toReal);
+  const revealRe = rx(toReal.keys());
+  const revealSql = (s) => s.replace(revealRe, (m, _, at) => {
+    const real = toReal.get(m.toLowerCase());
+    if (real === undefined) return m;
+    return PLAIN_NAME.test(real) || s[at - 1] === '[' || s[at - 1] === '"' ? real : `[${real.replaceAll(']', ']]')}]`;
+  });
   // Walk objects/arrays, transforming every string (SQL-aware for SQL, JSON-aware for JSON text).
   const swapValue = (swap) => {
     const got = (v) => {
@@ -148,7 +156,7 @@ export function renamerFor(mask) {
   // AI's tool arguments: object keys and identifier/SQL values change, literal containers (params/arguments) keep values.
   const LITERAL = /^(params|parameters|values|binds|bindings|variables|arguments)$/i;
   const revealArgs = (v, inLiteral = false) => {
-    if (typeof v === 'string') return inLiteral ? v : transformString(v, revealWord);
+    if (typeof v === 'string') return inLiteral ? v : transformString(v, revealWord, revealSql);
     if (Array.isArray(v)) return v.map((x) => revealArgs(x, inLiteral));
     if (v && typeof v === 'object') {
       const out = {};
@@ -185,7 +193,7 @@ export const realNamesIn = (value, mask) => renamerFor(mask)?.find(value) ?? [];
 const KEEP = new Set('add all alter and any as asc between by case check column constraint create cross current database date default delete desc distinct drop else end exec execute exists from full function group having identity in index inner insert into is join key left like not null of on or order outer percent primary procedure proc right rowcount schema select set table then time to top union unique update user values view when where with year month day name type value status content text rows columns data result results message error total count offset limit page size mode server version edition login database databases login host port agent limits description title note notes comment source target level kind category label code'.split(' '));
 /** `mask.hide` lines for every table and column name of a database, minus keywords and names under 3 chars. */
 export function hideAllLines(tables, columns) {
-  const ok = (n) => typeof n === 'string' && n.length >= 3 && !/[.:\s]/.test(n) && !KEEP.has(n.toLowerCase());
+  const ok = (n) => typeof n === 'string' && n.length >= 3 && n === n.trim() && !/[.:\r\n]/.test(n) && !KEEP.has(n.toLowerCase());
   return [...new Set(tables.filter(ok))].concat([...new Set(columns.filter(ok))].map((c) => '.' + c));
 }
 const namesFile = (profile) => path.join(NAMES_DIR, `${encodeURIComponent(profile)}.json`);

@@ -588,8 +588,10 @@ function mask() {
   $('#main').innerHTML = `<div class="card">
     <label><input type="checkbox" id="men" ${m.enabled ? 'checked' : ''}> Mask data before sending it to the AI</label>
     <label><input type="checkbox" id="mstrict" ${m.strict ? 'checked' : ''}> Strict: unknown SQL columns (aliases, expressions) become PII tokens too; columns named like an ID, type, status or date show only plain values</label>
-    <p class="muted">Built in: columns / JSON keys / table headers named like emails, phones, names, addresses, birth dates, ID and card numbers, VINs become keyed tokens (<code>EMAIL_1a2b3c4d5e6f7a8b</code>: equal input, equal token, nested objects under a sensitive key inherit its kind); passwords, tokens and keys become <code>[REDACTED]</code>; emails, phones and card numbers inside any other text become tokens. ID, flag and metadata columns (<code>…Id</code>, <code>Is…</code>, <code>…Type</code>, <code>…Date</code>, <code>…Code</code>) stay.</p>
-    <p class="muted">Extra columns: a name that <i>contains</i> one of these words is also masked (as <code>PII_…</code>). One word per line.</p>
+    <label>Masked values <select id="mtokens">${[['stable', 'Stable tokens: same value, same token, in every session'], ['session', 'Tokens per session: new tokens for every MCP connection'], ['redact', 'Remove the value: only [NAME_REDACTED] stays']].map(([v, t]) => `<option value="${v}" ${(m.tokens || 'stable') === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+    <p class="muted">Every mode leaves pseudonymised data, which Vietnam's personal data law still treats as personal data: the originals stay with you and the other columns of a row can point at a person.</p>
+    <p class="muted">Built in: columns / JSON keys / table headers named like emails, phones, names, addresses, birth dates, ID, card and bank numbers, number plates, VINs become keyed tokens (<code>EMAIL_1a2b3c4d5e6f7a8b</code>: equal input, equal token, nested objects under a sensitive key inherit its kind); passwords, tokens and keys become <code>[REDACTED]</code>. Covers the basic and sensitive personal data of Vietnam's Decree 356/2025 (also gender, marital status, ethnicity, religion, health, biometrics, location, salary) in English and Vietnamese names (<code>HoTen</code>, <code>SoCCCD</code>, <code>NgaySinh</code>…), aliases of those columns in the query's SQL, and emails, phones, card numbers, CCCD, passport, health insurance, plates and Vietnamese full names inside any other text. ID, flag and metadata columns (<code>…Id</code>, <code>Is…</code>, <code>…Type</code>, <code>…Date</code>, <code>…Code</code>) stay. Pattern matching misses things: turn Strict on where a leak matters.</p>
+    <p class="muted">Extra columns: a name that <i>contains</i> one of these words is also masked (as <code>PII_…</code>); a word that is the whole name also masks an ID or metadata column (<code>TaxCode</code>). One word per line.</p>
     <textarea id="mcols">${esc((m.columns || []).join('\n'))}</textarea>
     <p class="muted">Keep: a name that <i>contains</i> one of these words is never masked. One word per line.</p>
     <textarea id="mkeep">${esc((m.keep || []).join('\n'))}</textarea>
@@ -606,7 +608,7 @@ function mask() {
   $('#msave').onclick = async () => {
     const patterns = $('#mpats').value.split('\n').filter((l) => l.trim()).map((l) => { const [name, regex, replace] = l.split(' | '); return { name: name.trim(), regex, replace: replace ?? '***' }; });
     const lines = (id) => $(id).value.split('\n').map((s) => s.trim()).filter(Boolean);
-    try { await api('mask', { method: 'PUT', body: { enabled: $('#men').checked, strict: $('#mstrict').checked, columns: lines('#mcols'), keep: lines('#mkeep'), patterns, hide: lines('#mhide') } }); toast('Saved'); render(); }
+    try { await api('mask', { method: 'PUT', body: { enabled: $('#men').checked, strict: $('#mstrict').checked, tokens: $('#mtokens').value, columns: lines('#mcols'), keep: lines('#mkeep'), patterns, hide: lines('#mhide') } }); toast('Saved'); render(); }
     catch (e) { toast('Error: ' + e.message); }
   };
 }

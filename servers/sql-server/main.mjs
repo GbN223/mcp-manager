@@ -66,7 +66,7 @@ function prepare(resultSets, limit, m) {
     const rows = masked?.rows ?? shown;
     return { rowCount: all.length, shown: rows.length, rows };
   });
-  return { sets, note: m ? describeReport(report) : '' };
+  return { sets, note: m ? describeReport(report, m.tokens) : '' };
 }
 
 const server = new McpServer({ name: 'sql-server-mcp', version: '2.0.0' });
@@ -76,8 +76,9 @@ server.registerTool('execute_sql_query', {
     'Execute a T-SQL batch on the SQL Server database (any statement: SELECT, DML, DDL, EXEC). ' +
     `Returns every result set of the batch, in order (at most ${MAX_RESULT_SETS}); a batch without one reports rows affected. ` +
     'Pass literals through `params` (named @parameters). ' +
-    'Sensitive values (emails, phones, names, addresses, IDs, card numbers, secrets) come back as tokens such as ' +
-    '`EMAIL_1a2b3c4d5e6f7a8b`: equal input gives an equal token, so compare and group on them, and filter on raw values in SQL.',
+    'Sensitive values (emails, phones, names, addresses, IDs, card and bank numbers, number plates, sensitive personal data, secrets) come back as tokens such as ' +
+    '`EMAIL_1a2b3c4d5e6f7a8b` (equal input gives an equal token, so compare and group on them) or, when the owner removes values, ' +
+    'as `[EMAIL_REDACTED]`; filter on raw values in SQL.',
   inputSchema: ExecuteQuerySchema,
 }, async (args) => {
   let m = null;
@@ -87,7 +88,7 @@ server.registerTool('execute_sql_query', {
     const asJson = format === 'json';
     const result = await executeQuery(query, params);
     const total = result.resultSets.length;
-    const { sets, note } = prepare(result.resultSets, limit || (asJson ? 50000 : MAX_ROWS_DISPLAY), m);
+    const { sets, note } = prepare(result.resultSets, limit || (asJson ? 50000 : MAX_ROWS_DISPLAY), m && m.forSql(query));
     const omitted = total > sets.length ? `${total - sets.length} more result set(s) not shown.` : '';
     if (asJson) {
       // One result set (or none) keeps the flat shape that callers read `rows` from.
