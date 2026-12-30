@@ -254,6 +254,8 @@ Settings in the Approvals tab (`policy` in config.json); running proxies apply c
   - *Deny*.
   Approvals hold only for the SQL profile they were given on, and `mgr_switch_sql_server` to another profile goes through the policy like any call (allow it with a rule `sql-server | mgr_switch_sql_server | allow`).
   Session approvals end with the session; while it runs, the Approvals tab lists them (*Session approvals*) with *Revoke* per kind and *Revoke all*: the session is asked again on its next call. `session-approval` events show in the call log.
+- **Why a call ran**: every call that reached the server is logged with `why` (open the row, or hover its *ok*): `read-only tool`, `rule server/tool`, `tools not marked read-only: allow`, `YOLO`, `session approval: …`, or `you approved …` with where (omp dialog, Windows dialog, dashboard).
+- **Policy changes**: every save that changes `policy` adds a `policy-changed` entry to the call log with old → new values and the rules added or removed, whether it came from the dashboard, the command line or an accepted outside edit. SQL profile access and masking settings are not part of `policy` and are not logged this way.
 - **Protocol**: JSON-RPC batches, a `tools/call` without an id and a request id that is still in use are refused, since the guard and masking work per request.
 - **Tool catalog**: `tools/list` is never hidden or put up for approval; only tool calls are gated.
 - **Validation**: arguments that do not match the tool's `inputSchema` are refused before the server sees them.

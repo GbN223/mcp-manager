@@ -408,7 +408,7 @@ async function logs() {
       <select id="date">${dates.map((d) => `<option>${esc(d)}</option>`).join('')}</select>
       <select id="srv"><option value="">All servers</option>${Object.keys(cfg.servers).map((n) => `<option>${esc(n)}</option>`).join('')}</select>
       <input id="q" placeholder="search queries / results">
-      <label><input type="checkbox" id="calls" checked> tool calls only</label>
+      <label><input type="checkbox" id="calls" checked> calls and policy changes only</label>
       <label><input type="checkbox" id="live" checked> auto-refresh</label>
     </div>
     <div class="table-card"><table class="log"><colgroup><col style="width:104px"><col style="width:120px"><col style="width:140px"><col style="width:170px"><col><col style="width:72px"><col style="width:170px"></colgroup>
@@ -432,17 +432,19 @@ async function logs() {
     ].filter(Boolean).join(' ');
     const html = rs.map((r) => {
       const key = r.session + ':' + r.id + ':' + r.ts;
-      const st = r.dir === 'event' ? `<span class="tag">${esc(r.event)}</span>` : r.blocked ? `<span class="tag warn">${esc(r.blocked)}</span>` : r.error || r.result?.isError ? '<span class="tag bad">error</span>' : r.dir === 'req' ? '<span class="tag warn">running</span>' : '<span class="tag ok">ok</span>';
+      const st = r.dir === 'event' ? `<span class="tag">${esc(r.event)}</span>` : r.blocked ? `<span class="tag warn">${esc(r.blocked)}</span>` : r.error || r.result?.isError ? '<span class="tag bad">error</span>' : r.dir === 'req' ? '<span class="tag warn">running</span>' : `<span class="tag ok"${r.why ? ` title="Ran because: ${esc(r.why)}"` : ''}>ok</span>`;
       const head = `<tr class="row${open.has(key) ? ' open' : ''}" data-k="${esc(key)}" tabindex="0" aria-expanded="${open.has(key)}"><td>${r.ts.slice(11, 19)}</td><td>${esc(r.server)}</td><td>${esc(r.profile || '—')}</td><td>${esc(r.tool || r.method || '')}</td><td>${fmtArgs(r.args)}</td><td>${r.ms ?? ''}</td><td><div class="st">${st}${r.masked ? '<span class="tag acc">masked</span>' : ''}${r.leaked ? `<span class="tag bad" title="The AI used real hidden names it should only know as aliases: ${esc(r.leaked.join(', '))}">real names</span>` : ''}</div></td></tr>`;
       if (!open.has(key)) return head;
-      const sent = r.error ? `<pre>${esc(JSON.stringify(r.error, null, 2))}</pre>` : showResult(resultText(r.result));
+      // Only a finished call has something that was sent to the AI.
+      const sent = r.dir !== 'call' ? '' : r.error ? `<pre>${esc(JSON.stringify(r.error, null, 2))}</pre>` : showResult(resultText(r.result));
       return head + `<tr class="detail"><td colspan="7">
+        ${r.why ? `<p><b>Ran because:</b> ${esc(r.why)}</p>` : ''}
         ${r.aiArgs ? `<b>AI sent</b> <span class="muted">(before PeterGuard put the real names back)</span><pre>${esc(JSON.stringify(r.aiArgs, null, 2))}</pre>` : ''}
         ${r.leaked ? `<p><span class="tag bad">real names</span> The AI wrote hidden names directly: <code>${esc(r.leaked.join(', '))}</code>. It learned them outside PeterGuard (chat, files in the repo, an earlier session).</p>` : ''}
         <b>Arguments</b> <span class="muted">${r.aiArgs ? '(sent to the server)' : ''}</span><pre>${esc(JSON.stringify(r.args, null, 2))}</pre>
-        <div class="cols">
+        ${r.dir === 'call' ? `<div class="cols">
           <div><b>Sent to AI</b> <span class="muted">${r.masked ? '(after masking, blue cells = masked)' : ''}</span>${sent}</div>
-        </div></td></tr>`;
+        </div>` : ''}</td></tr>`;
     }).join('') || '<tr><td colspan="7" class="muted">No logs yet. In the Agents tab click "Install proxy", then start a new agent session.</td></tr>';
     if (html === last) return; // keep scroll position / text selection when nothing changed
     const focused = document.activeElement?.matches('#rows tr.row') && document.activeElement.dataset.k;

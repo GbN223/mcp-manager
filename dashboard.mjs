@@ -605,7 +605,7 @@ async function route(req, res) {
   }
   if (m === 'POST' && a === 'approvals' && b) {
     const { verdict, scope } = await body(req);
-    try { decideApproval(b, verdict, scope); } catch (e) { throw httpError(400, e.message); }
+    try { decideApproval(b, verdict, scope, 'dashboard'); } catch (e) { throw httpError(400, e.message); }
     return json(res, 200, { approvals: listApprovals() });
   }
   if (m === 'POST' && a === 'quarantine' && b) {

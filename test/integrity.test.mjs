@@ -59,6 +59,11 @@ const session = () => {
   };
   return { rpc, call, close: () => new Promise((ok) => { p.on('exit', ok); p.stdin.end(); }) };
 };
+/** The policy changes written to today's call log, oldest first. */
+const policyLog = () => {
+  const file = path.join(HOME, 'logs', `${new Date().toISOString().slice(0, 10)}.jsonl`);
+  return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.includes('"event":"policy-changed"')).map((l) => JSON.parse(l).args) : [];
+};
 /** Handshake plus a listing, so the proxy knows which tool is read-only. */
 const init = async (s) => { await s.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } }); await s.rpc('tools/list'); };
 
@@ -67,6 +72,7 @@ test('unsigned legacy config is adopted; an outside edit is detected, listed and
   assert.equal(I.verifyConfig().state, 'unsigned');
   assert.equal(I.adoptUnsigned(), 'unsigned');
   assert.equal(I.verifyConfig().state, 'ok');
+  assert.deepEqual(policyLog(), [], 'signing an existing config changes no policy');
   tamper();
   assert.equal(I.verifyConfig().state, 'tampered');
   const t = I.trustedConfig();
@@ -103,6 +109,25 @@ test('an older signed config put back counts as changed; the current one still r
   for (const f of [CONFIG, I.TRUSTED_PATH]) fs.rmSync(f);
   assert.equal(I.verifyConfig().state, 'tampered', 'deleting both files is not a fresh install');
   I.saveConfig(signedCfg, { force: true });
+});
+
+test('a save that changes the policy goes into the call log with old and new values', () => {
+  const save = (policy) => I.saveConfig({ ...signedCfg, policy: { ...signedCfg.policy, ...policy } }, { force: true });
+  save({});
+  const before = policyLog().length;
+  save({});
+  assert.equal(policyLog().length, before, 'same policy: no entry');
+  const until = new Date(Date.now() + 3600_000).toISOString();
+  save({ writes: 'ask', rules: [{ server: 'fake', tool: 'write', action: 'allow' }], yoloUntil: until });
+  save({ writes: 'ask' });
+  tamper();
+  I.acceptConfig(); // an accepted outside edit is a change too
+  assert.deepEqual(policyLog().slice(before), [
+    { writes: 'deny → ask', yoloUntil: `none → ${until}`, rulesAdded: ['fake/write: allow'] },
+    { yoloUntil: `${until} → none`, rulesRemoved: ['fake/write: allow'] },
+    { writes: 'ask → allow' },
+  ]);
+  save({});
 });
 
 test('a signature from before the vault recorded the current one is taken over once', () => {

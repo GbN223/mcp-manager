@@ -220,8 +220,8 @@ const textResult = (obj) => ({ content: [{ type: 'text', text: JSON.stringify(ob
 async function handleSqlTool(msg) {
   const { name, arguments: args = {} } = msg.params;
   const t0 = Date.now();
-  let result;
-  if (name === 'mgr_list_sql_servers') result = textResult(profileList());
+  let result, why;
+  if (name === 'mgr_list_sql_servers') { result = textResult(profileList()); why = 'built-in tool'; }
   else {
     if (vaultLocked()) result = { isError: true, content: [{ type: 'text', text: LOCKED_MESSAGE }] };
     else {
@@ -232,7 +232,8 @@ async function handleSqlTool(msg) {
         if (typeof args.profile !== 'string' || !Object.hasOwn(cfg.sql.profiles, args.profile)) result = { isError: true, content: [{ type: 'text', text: `Unknown profile "${args.profile}". Available: ${Object.keys(cfg.sql.profiles).join(', ')}` }] };
         else {
           // Another connection is another blast radius (dev -> prod): it goes through the policy like any call.
-          if (args.profile !== active && !(await guardCall(msg))) return;
+          why = args.profile === active ? 'already on this profile' : await guardCall(msg);
+          if (!why) return;
           active = args.profile;
           restartChild();
           result = textResult({ switched: true, active: profileList().find((p) => p.active) });
@@ -240,7 +241,7 @@ async function handleSqlTool(msg) {
       }
     }
   }
-  log({ dir: 'call', id: msg.id, method: 'tools/call', tool: name, args, result, ms: Date.now() - t0 });
+  log({ dir: 'call', id: msg.id, method: 'tools/call', tool: name, args, result, why, ms: Date.now() - t0 });
   send({ jsonrpc: '2.0', id: msg.id, result });
 }
 
@@ -308,7 +309,9 @@ async function waitForAgent(callId, approvalId) {
   return !held.cancelled;
 }
 
-/** True when the call may go to the server; otherwise it has been answered here and never reaches it. */
+const APPROVED_WHAT = { once: 'this call', kind: 'this kind of call for the session', session: 'every call of the session' };
+
+/** Why the call may go to the server (for the log); false when it has been answered here and never reaches it. */
 async function guardCall(msg) {
   const tool = msg.params?.name, args = msg.params?.arguments ?? {};
   const pol = cfg.policy;
@@ -316,20 +319,23 @@ async function guardCall(msg) {
   const def = toolDefs.get(tool);
   const bad = pol.validate ? argsError(def, args) : null;
   if (bad) return refuse(msg, 'invalid', `Invalid arguments for "${tool}": ${bad}. Nothing was sent to the server; fix the arguments and call again.`);
-  const action = decide(pol, NAME, tool, def, args);
+  const { action, why } = decide(pol, NAME, tool, def, args);
   if (action === 'deny') return refuse(msg, 'policy', `The PeterGuard policy denies "${tool}" on server "${NAME}". Do not retry; tell the user.`);
-  if (action !== 'ask') return true;
+  if (action !== 'ask') return why;
   // Approvals hold for the SQL profile they were given on. A profile switch is never covered by "every call" and
   // its kind names the target profile.
   const profile = isSql ? active : undefined;
   const switching = isSql && tool === SWITCH_TOOL;
   const kind = switching ? fingerprint([tool, args.profile]) : callKind(tool, args, profile);
-  if (grants.covers(kind, { all: !switching })) return true;
+  const granted = grants.covers(kind, { all: !switching });
+  if (granted) return `session approval: ${granted}`;
   const shown = maskData(args, cfg.mask);
   let a = checkApproval(NAME, tool, args, shown, session, profile);
   // Approval must never be delegated to the MCP client (elicitation). In local mode omp's extension asks in its
   // own UI; otherwise a native Windows dialog. Managed mode remains dashboard-only.
+  let askedIn; // where an approval without its own `via` came from
   if (a.state === 'held' && pol.securityMode === 'local' && canAskInAgent(shown)) {
+    askedIn = 'omp dialog';
     if (!(await waitForAgent(msg.id, a.id))) {
       inFlight.delete(String(msg.id));
       return false;
@@ -338,14 +344,15 @@ async function guardCall(msg) {
   } else if (a.state === 'held' && pol.nativeApproval !== false && process.env.MCP_MANAGER_NO_NATIVE_APPROVAL !== '1' && process.platform === 'win32' && pol.securityMode !== 'managed') {
     const verdict = askNative(`PeterGuard approval · ${NAME}${profile ? ` [${profile}]` : ''} / ${tool}`, JSON.stringify(shown, null, 2));
     if (verdict) {
-      decideApproval(a.id, verdict === 'deny' ? 'deny' : 'approve', verdict === 'kind' ? 'kind' : 'once');
+      decideApproval(a.id, verdict === 'deny' ? 'deny' : 'approve', verdict === 'kind' ? 'kind' : 'once', 'Windows dialog');
       a = checkApproval(NAME, tool, args, shown, session, profile);
     }
   }
   if (a.state === 'approved') {
     grants.grant(a.scope, kind, tool, shown);
     if (a.scope !== 'once') log({ dir: 'event', event: 'session-approval', tool, scope: a.scope });
-    return true;
+    const via = a.via ?? askedIn;
+    return `you approved ${APPROVED_WHAT[a.scope]}${via ? ` (${via})` : ''}`;
   }
   if (a.state === 'denied') return refuse(msg, 'denied', `The user denied this exact call of "${tool}". Do not retry it.`);
   return refuse(msg, 'held', `This call of "${tool}" needs the user's approval and was NOT run. Ask the user to approve it in ${where}, then retry the exact same call (same arguments) within 10 minutes of the approval.`);
@@ -548,19 +555,19 @@ function onClientLine(line) {
           return guardCall(msg);
         }, (e) => refuse(msg, 'error', `PeterGuard hides every table and column name of SQL profile "${active}" and could not read them (${e.message}); the call was not run.`));
       })
-      .then((ok) => ok && forward(msg))
+      .then((why) => why && forward(msg, why))
       .catch((e) => refuse(msg, 'error', `PeterGuard could not check this call (${e.message}); it was not run.`));
   }
   forward(msg);
 }
 
 const aiSent = new Map(); // call id -> { aiArgs (as the AI wrote them, when renamed), leaked (real hidden names it used) }
-function forward(msg) {
+function forward(msg, why) {
   if (msg.id !== undefined && msg.method) {
     const ai = aiSent.get(msg.id) ?? {};
     aiSent.delete(msg.id);
-    pending.set(msg.id, { method: msg.method, tool: msg.params?.name, args: msg.params?.arguments, ...ai, t0: Date.now() });
-    if (msg.method === 'tools/call') log({ dir: 'req', id: msg.id, method: msg.method, tool: msg.params?.name, args: msg.params?.arguments, ...ai });
+    pending.set(msg.id, { method: msg.method, tool: msg.params?.name, args: msg.params?.arguments, why, ...ai, t0: Date.now() });
+    if (msg.method === 'tools/call') log({ dir: 'req', id: msg.id, method: msg.method, tool: msg.params?.name, args: msg.params?.arguments, why, ...ai });
   }
   toChild(msg);
   // Recorded after sending so the first handshake is not replayed twice into a child started just now.
@@ -597,7 +604,7 @@ function onChildMessage(msg) {
   }
   // The log keeps what the AI got (masked, aliased); the arguments stay in real names.
   if ((p?.method && HIDE_RESULT_METHODS.has(p.method)) || typeof msg.error?.message === 'string') hideForAi(msg, renameMask(), p?.method, p?.leaked);
-  if (p?.method === 'tools/call') log({ dir: 'call', id: msg.id, method: p.method, tool: p.tool, args: p.args, aiArgs: p.aiArgs, leaked: p.leaked, result: msg.result, error: msg.error, masked: JSON.stringify(msg) !== before, ms: Date.now() - p.t0 });
+  if (p?.method === 'tools/call') log({ dir: 'call', id: msg.id, method: p.method, tool: p.tool, args: p.args, aiArgs: p.aiArgs, leaked: p.leaked, result: msg.result, error: msg.error, masked: JSON.stringify(msg) !== before, why: p.why, ms: Date.now() - p.t0 });
   send(msg);
 }
 

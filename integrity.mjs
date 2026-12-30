@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { CONFIG_PATH, SECRET_RE, STATE_DIR, normalizeConfig, writeConfigFile } from './lib.mjs';
+import { writeLog } from './logs.mjs';
 import { CONFIG_HEAD_ID, SECRETS_PATH, onVaultChange, readSecrets, refId, update } from './vault.mjs';
 
 export const CONFIG_KEY_ID = 'config/hmac-key';
@@ -84,19 +85,49 @@ export function trustedConfig() {
   return { state: v.state, config: t && normalizeConfig(t) };
 }
 
+/**
+ * Policy in force before a save: the signed copy's; where nothing was ever signed, the one in config.json (or the
+ * default). null when it cannot be told.
+ */
+function policyInForce({ [CONFIG_KEY_ID]: key, [CONFIG_HEAD_ID]: head }) {
+  try {
+    const t = readRaw(TRUSTED_PATH);
+    if (current({ key, head }, t)) return normalizeConfig(t).policy;
+    return head ? null : normalizeConfig(readRaw(CONFIG_PATH) ?? {}).policy;
+  } catch { return null; }
+}
+
+/** Put what a save changed in the policy into the call log, as "old → new" ("?": the old value cannot be told). */
+function logPolicyChange(was, { policy, logMaxChars }) {
+  const changes = {};
+  for (const k of new Set([...Object.keys(was ?? {}), ...Object.keys(policy)])) {
+    if (k !== 'rules' && canon(was?.[k]) !== canon(policy[k])) changes[k] = `${was ? was[k] ?? 'none' : '?'} → ${policy[k] ?? 'none'}`;
+  }
+  const [before, after] = [was, policy].map((p) => (p?.rules ?? []).map((r) => `${r.server}/${r.tool}: ${r.action}`));
+  const added = after.filter((r) => !before.includes(r)), removed = before.filter((r) => !after.includes(r));
+  if (added.length) changes.rulesAdded = added;
+  if (removed.length) changes.rulesRemoved = removed;
+  if (!Object.keys(changes).length) return;
+  try {
+    writeLog({ ts: new Date().toISOString(), server: 'PeterGuard', dir: 'event', event: 'policy-changed', tool: 'policy', args: changes }, logMaxChars);
+  } catch (e) { process.stderr.write(`[config] the policy change was not logged: ${e.message}\n`); }
+}
+
 /** Sign and save; refuses while config.json holds an unreviewed outside change (unless `force`). */
 export function saveConfig(c, { force = false } = {}) {
   if (!force && verifyConfig().state === 'tampered') throw Object.assign(new Error(TAMPERED_MESSAGE), { status: 409 });
   const body = JSON.parse(JSON.stringify(strip(c))); // exactly what reading the file back yields
-  let signed;
+  let signed, was;
   // One lock for all three writes, config.json last: an interrupted save leaves the new settings as the trusted copy.
   update((m) => {
+    was = policyInForce(m);
     m[CONFIG_KEY_ID] ||= crypto.randomBytes(32).toString('hex');
     signed = { ...body, sig: mac(m[CONFIG_KEY_ID], body) };
     m[CONFIG_HEAD_ID] = signed.sig;
     writeConfigFile(signed, TRUSTED_PATH);
   }, [CONFIG_KEY_ID, CONFIG_HEAD_ID], () => writeConfigFile(signed));
   cached = null;
+  logPolicyChange(was, normalizeConfig(body));
 }
 
 /** Sign a config written before signing (or the signature in force) existed; no-op otherwise. Needs an unlocked vault. */

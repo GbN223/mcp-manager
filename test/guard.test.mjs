@@ -21,20 +21,20 @@ after(() => {
 
 test('policy: most specific rule wins, read-only tools pass, the rest get "writes"', () => {
   const pol = { writes: 'ask', rules: [{ server: 's', tool: '*', action: 'deny' }, { server: 's', tool: 'run', action: 'allow' }, { server: '*', tool: 'drop', action: 'deny' }] };
-  assert.equal(g.decide(pol, 's', 'run'), 'allow');
-  assert.equal(g.decide(pol, 's', 'other', { annotations: { readOnlyHint: true } }), 'deny');
-  assert.equal(g.decide(pol, 't', 'drop', { annotations: { readOnlyHint: true } }), 'deny');
-  assert.equal(g.decide(pol, 't', 'read', { annotations: { readOnlyHint: true } }), 'allow');
-  assert.equal(g.decide(pol, 't', 'write'), 'ask');
-  assert.equal(g.decide({ rules: [] }, 't', 'write'), 'allow');
+  assert.deepEqual(g.decide(pol, 's', 'run'), { action: 'allow', why: 'rule s/run' });
+  assert.deepEqual(g.decide(pol, 's', 'other', { annotations: { readOnlyHint: true } }), { action: 'deny', why: 'rule s/*' });
+  assert.deepEqual(g.decide(pol, 't', 'drop', { annotations: { readOnlyHint: true } }), { action: 'deny', why: 'rule */drop' });
+  assert.deepEqual(g.decide(pol, 't', 'read', { annotations: { readOnlyHint: true } }), { action: 'allow', why: 'read-only tool' });
+  assert.equal(g.decide(pol, 't', 'write').action, 'ask');
+  assert.deepEqual(g.decide({ rules: [] }, 't', 'write'), { action: 'allow', why: 'tools not marked read-only: allow' });
   // A readOnlyHint SQL tool still asks for every query call; metadata tools (no SQL text) pass.
   const sqlTool = { annotations: { readOnlyHint: true } };
-  assert.equal(g.decide(pol, 't', 'list_tables', sqlTool, {}), 'allow');
-  assert.equal(g.decide(pol, 't', 'describe_table', sqlTool, { tableName: 't' }), 'allow');
+  assert.equal(g.decide(pol, 't', 'list_tables', sqlTool, {}).action, 'allow');
+  assert.equal(g.decide(pol, 't', 'describe_table', sqlTool, { tableName: 't' }).action, 'allow');
   for (const q of ['SELECT * FROM t', 'UPDATE t SET a = 1', 'DELETE FROM t', 'INSERT INTO t VALUES (1)', 'EXEC dbo.p', 'DROP TABLE t', 'MERGE t USING s ON 1=1 WHEN MATCHED THEN DELETE;']) {
-    assert.equal(g.decide(pol, 't', 'execute_sql_query', sqlTool, { query: q }), 'ask', q);
+    assert.equal(g.decide(pol, 't', 'execute_sql_query', sqlTool, { query: q }).action, 'ask', q);
   }
-  assert.equal(g.decide({ ...pol, writes: 'allow' }, 't', 'execute_sql_query', sqlTool, { query: 'UPDATE t SET a = 1' }), 'allow');
+  assert.equal(g.decide({ ...pol, writes: 'allow' }, 't', 'execute_sql_query', sqlTool, { query: 'UPDATE t SET a = 1' }).action, 'allow');
   assert.doesNotThrow(() => g.validatePolicy({ writes: 'ask', rules: [], quarantine: false, validate: true }));
   assert.throws(() => g.validatePolicy({ writes: 'maybe', rules: [], quarantine: true, validate: true }), /writes/);
   assert.throws(() => g.validatePolicy({ writes: 'ask', rules: [{ server: 's', tool: '', action: 'allow' }], quarantine: true, validate: true }), /server and a tool/);
@@ -44,13 +44,15 @@ test('YOLO runs what would be asked about until its time is up; a deny stays', (
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-30T10:00:00Z') });
   const at = (ms) => new Date(Date.now() + ms).toISOString();
   const pol = { writes: 'ask', rules: [{ server: 's', tool: 'drop', action: 'deny' }, { server: 's', tool: 'run', action: 'ask' }], securityMode: 'local', yoloUntil: at(60_000) };
-  assert.deepEqual(['write', 'run', 'drop'].map((tool) => g.decide(pol, 's', tool)), ['allow', 'allow', 'deny']);
-  assert.equal(g.decide({ ...pol, writes: 'deny' }, 's', 'write'), 'deny');
+  const actions = () => ['write', 'run', 'drop'].map((tool) => g.decide(pol, 's', tool).action);
+  assert.deepEqual(actions(), ['allow', 'allow', 'deny']);
+  assert.equal(g.decide(pol, 's', 'run').why, 'YOLO');
+  assert.equal(g.decide({ ...pol, writes: 'deny' }, 's', 'write').action, 'deny');
   t.mock.timers.tick(59_999);
-  assert.equal(g.decide(pol, 's', 'write'), 'allow');
+  assert.equal(g.decide(pol, 's', 'write').action, 'allow');
   t.mock.timers.tick(1);
-  assert.deepEqual(['write', 'run', 'drop'].map((tool) => g.decide(pol, 's', tool)), ['ask', 'ask', 'deny']);
-  assert.equal(g.decide({ writes: 'ask', rules: [], securityMode: 'local', yolo: true }, 's', 'write'), 'ask', 'a YOLO saved before it had an end is over');
+  assert.deepEqual(actions(), ['ask', 'ask', 'deny']);
+  assert.equal(g.decide({ writes: 'ask', rules: [], securityMode: 'local', yolo: true }, 's', 'write').action, 'ask', 'a YOLO saved before it had an end is over');
 
   const check = (yoloUntil) => () => g.validatePolicy({ writes: 'ask', rules: [], validate: true, yoloUntil });
   for (const v of [undefined, null, at(g.YOLO_MAX_MS), at(-1)]) assert.doesNotThrow(check(v));
@@ -107,11 +109,11 @@ test('call kind: SQL literals and spacing ignored; other values by type; scopes 
   g.decideApproval(id, 'approve', 'kind');
   assert.equal(g.checkApproval('k', 'q', args, args).scope, 'kind');
   const s = g.sessionGrants('k', 'sess-1');
-  s.grant('once', 'a'); assert.equal(s.covers('a'), false);
-  s.grant('kind', 'a'); assert.equal(s.covers('a'), true); assert.equal(s.covers('b'), false);
-  s.grant('session'); assert.equal(s.covers('b'), true);
-  g.revokeSessionGrant('sess-1', '*'); assert.equal(s.covers('b'), false); assert.equal(s.covers('a'), true);
-  s.drop(); assert.equal(s.covers('a'), false);
+  s.grant('once', 'a'); assert.equal(s.covers('a'), null);
+  s.grant('kind', 'a'); assert.equal(s.covers('a'), 'this kind'); assert.equal(s.covers('b'), null);
+  s.grant('session'); assert.equal(s.covers('b'), 'every call'); assert.equal(s.covers('b', { all: false }), null);
+  g.revokeSessionGrant('sess-1', '*'); assert.equal(s.covers('b'), null); assert.equal(s.covers('a'), 'this kind');
+  s.drop(); assert.equal(s.covers('a'), null);
 });
 
 test('call kind: SQL that could run something else under the same shape covers only the exact call', () => {
@@ -295,6 +297,8 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   const logged = fs.readFileSync(path.join(HOME, 'logs', `${new Date().toISOString().slice(0, 10)}.jsonl`), 'utf8');
   for (const b of ['invalid', 'held']) assert.match(logged, new RegExp(`"blocked":"${b}"`));
   assert.doesNotMatch(logged, /"blocked":"quarantine"/);
+  const ranBecause = logged.split('\n').filter((l) => l.includes('"server":"fake"') && l.includes('"dir":"call"')).map((l) => JSON.parse(l).why).filter(Boolean);
+  assert.deepEqual(ranBecause, ['read-only tool', 'you approved this call', 'you approved this kind of call for the session', 'session approval: this kind', 'YOLO']);
 });
 
 test('omp approval: the proxy holds the call until omp\'s dialog decides; cancel and long calls do not run', async () => {
@@ -346,6 +350,7 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
     assert.equal(await reply(2), 'ran yes', 'approved in omp: runs without a retry');
     assert.deepEqual(seen[0].options[0], 'Deny');
     assert.match(seen[0].title, /fake \/ write\?\n\nv: yes$/);
+    assert.match(fs.readFileSync(path.join(HOME, 'logs', `${new Date().toISOString().slice(0, 10)}.jsonl`), 'utf8'), /"why":"you approved this call \(omp dialog\)"/);
 
     answer = () => undefined; // Esc
     call(3, 'no');

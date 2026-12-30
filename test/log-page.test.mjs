@@ -27,4 +27,6 @@ test('load all and the filters', () => {
   assert.deepEqual(ids({ calls: '1', server: 'other' }), [27, 18, 9]);
   assert.deepEqual(ids({ calls: '1', q: 'select 2' }), [...range(27, 20), 2]);
   assert.equal(pageRecords(['{broken', ...lines], (l) => (l.includes('"id":27') ? null : l), { calls: '1' }).rows[0].id, 26, 'unreadable lines are skipped');
+  const events = ['child-exit', 'policy-changed'].map((event) => JSON.stringify({ dir: 'event', event }));
+  assert.deepEqual(pageRecords(events, (l) => l, { calls: '1' }).rows.map((r) => r.event), ['policy-changed'], 'policy changes stay in the calls view');
 });

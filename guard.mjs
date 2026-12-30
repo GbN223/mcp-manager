@@ -44,7 +44,7 @@ export const YOLO_MAX_MS = 8 * 3600_000;
 const yoloOn = (policy) => policy.securityMode === 'local' && Date.parse(policy.yoloUntil) > Date.now();
 
 /**
- * allow | ask | deny for one call. The most specific rule wins: server+tool, then server+"*", then "*"+tool.
+ * { action: allow | ask | deny, why } for one call; `why` goes into the call log. The most specific rule wins: server+tool, then server+"*", then "*"+tool.
  * Without a rule, tools the server marks read-only (annotations.readOnlyHint) are allowed and every
  * other tool (or one never listed in this session) gets `policy.writes`. The hint is not trusted for
  * arguments that carry SQL/command text. YOLO (local mode, until `policy.yoloUntil`) runs what would be asked
@@ -57,7 +57,8 @@ export function decide(policy, server, tool, def, args) {
   // kept for metadata tools; any call carrying a query/sql/statement/command text gets policy.writes.
   const readOnly = def?.annotations?.readOnlyHint === true && !hasSqlText(args);
   const action = hit ? hit.action : readOnly ? 'allow' : policy?.writes || 'allow';
-  return action === 'ask' && yoloOn(policy) ? 'allow' : action;
+  if (action === 'ask' && yoloOn(policy)) return { action: 'allow', why: 'YOLO' };
+  return { action, why: hit ? `rule ${hit.server}/${hit.tool}` : readOnly ? 'read-only tool' : `tools not marked read-only: ${action}` };
 }
 
 export function validatePolicy(p) {
@@ -142,7 +143,7 @@ export const hasSqlText = (args) => Object.entries(args ?? {}).some(([k, v]) => 
  * Gate for a call the policy says to ask about. The exact call (server, tool, arguments, SQL `profile`) is held until
  * the owner decides it on the dashboard; the client is told to retry, and the retry consumes the decision.
  * `shownArgs` (masked) is what the dashboard shows; `session` names the asking agent session.
- * Returns { state: 'approved' | 'denied' | 'held', id, scope } (scope: how far an approval reaches).
+ * Returns { state: 'approved' | 'denied' | 'held', id, scope, via } (scope: how far an approval reaches; via: where it was given).
  */
 export function checkApproval(server, tool, args, shownArgs, session, profile) {
   const id = fingerprint([server, tool, args ?? {}, profile ?? null]);
@@ -153,7 +154,7 @@ export function checkApproval(server, tool, args, shownArgs, session, profile) {
     const claimed = `${file}.used-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
     try { fs.renameSync(file, claimed); } catch (e) { if (e.code === 'ENOENT') return { state: 'held', id }; throw e; }
     fs.rmSync(claimed, { force: true }); // the rename claimed it for this process; its arguments must not stay on disk
-    return { state: 'approved', id, scope: rec.scope || 'once' };
+    return { state: 'approved', id, scope: rec.scope || 'once', via: rec.via };
   }
   if (rec?.status === 'denied') { fs.rmSync(file, { force: true }); return { state: 'denied', id }; }
   if (rec?.status !== 'pending') writeJson(file, { id, server, tool, args: shownArgs, session, profile, status: 'pending', ts: new Date(now).toISOString() });
@@ -186,14 +187,14 @@ export function listApprovals() {
   return out.sort((a, b) => b.ts.localeCompare(a.ts));
 }
 
-export function decideApproval(id, verdict, scope = 'once') {
+export function decideApproval(id, verdict, scope = 'once', via) {
   if (!ID_RE.test(id)) throw new Error('invalid approval id');
   if (verdict !== 'approve' && verdict !== 'deny') throw new Error('verdict must be approve or deny');
   if (!APPROVAL_SCOPES.includes(scope)) throw new Error(`scope must be one of: ${APPROVAL_SCOPES.join(', ')}`);
   const file = path.join(APPROVALS_DIR, `${id}.json`);
   const r = readJson(file);
   if (!r) throw new Error('no such held call (already used or expired)');
-  writeJson(file, { ...r, status: verdict === 'approve' ? 'approved' : 'denied', scope: verdict === 'approve' ? scope : undefined, decidedAt: new Date().toISOString() });
+  writeJson(file, { ...r, status: verdict === 'approve' ? 'approved' : 'denied', scope: verdict === 'approve' ? scope : undefined, via, decidedAt: new Date().toISOString() });
 }
 
 // ---------- session approvals ----------
@@ -216,8 +217,8 @@ export function sessionGrants(server, session) {
       else g.kinds[kind] = { tool, sample, ts: new Date().toISOString() };
       writeJson(file, g);
     },
-    /** `all: false`: only an approval of this very kind counts, not "every call". */
-    covers(kind, { all = true } = {}) { const g = readJson(file); return !!g && ((all && g.all) || !!g.kinds?.[kind]); },
+    /** What already covers a call of this kind: 'every call', 'this kind' or null. `all: false`: "every call" does not count. */
+    covers(kind, { all = true } = {}) { const g = readJson(file); return all && g?.all ? 'every call' : g?.kinds?.[kind] ? 'this kind' : null; },
     drop: () => fs.rmSync(file, { force: true }),
   };
 }

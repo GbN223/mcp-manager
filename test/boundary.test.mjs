@@ -28,7 +28,7 @@ test('policy: boundary is a valid securityMode; YOLO applies only in local mode'
   assert.doesNotThrow(() => g.validatePolicy({ writes: 'ask', rules: [], quarantine: false, validate: true, securityMode: 'local' }));
   assert.throws(() => g.validatePolicy({ writes: 'ask', rules: [], quarantine: false, validate: true, securityMode: 'root' }), /securityMode/);
   const yoloUntil = new Date(Date.now() + 3600_000).toISOString();
-  const yolo = (securityMode) => g.decide({ writes: 'ask', rules: [], yoloUntil, securityMode }, 's', 'q', {}, { query: 'SELECT 1' });
+  const yolo = (securityMode) => g.decide({ writes: 'ask', rules: [], yoloUntil, securityMode }, 's', 'q', {}, { query: 'SELECT 1' }).action;
   assert.deepEqual(['local', 'boundary', 'managed'].map(yolo), ['allow', 'ask', 'ask']);
 });
 
@@ -494,7 +494,8 @@ test('protected copy: the agent gets neither the vault key nor an approval, and 
     assert.equal(path.dirname(log), path.join(c.home, 'logs'));
     assert.doesNotMatch(fs.readFileSync(log, 'utf8'), /RealColumn|"q"/);
     const day = path.basename(log, '.jsonl');
-    const read = `const l = (await import('node:fs')).readFileSync(${JSON.stringify(log)}, 'utf8').trim(); const day = ${JSON.stringify(day)};`;
+    // The sealed record is the last line; the policy change saved before Boundary Mode was on is above it.
+    const read = `const l = (await import('node:fs')).readFileSync(${JSON.stringify(log)}, 'utf8').trim().split('\\n').at(-1); const day = ${JSON.stringify(day)};`;
     assert.equal(c.agent(`${read} out(logs.openLine(l, day))`), null);
 
     // A folder or file of the log turned into a link: nothing is written where it leads.
