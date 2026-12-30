@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { after, test } from 'node:test';
+import { freePort } from './free-port.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const { Entry } = createRequire(import.meta.url)('@napi-rs/keyring');
@@ -23,7 +24,6 @@ after(async () => {
 });
 
 const listen = (srv) => new Promise((ok) => srv.listen(0, '127.0.0.1', () => ok(srv.address().port)));
-const freePort = async () => { const s = http.createServer(); const p = await listen(s); await new Promise((ok) => s.close(ok)); return p; };
 const readBody = (req) => new Promise((ok) => { let d = ''; req.on('data', (x) => (d += x)).on('end', () => ok(d)); });
 
 /** Fake upstream: OAuth authorization server + an MCP endpoint at /mcp that needs its bearer token. */

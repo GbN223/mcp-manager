@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { after, test } from 'node:test';
+import { freePort } from './free-port.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const { Entry } = createRequire(import.meta.url)('@napi-rs/keyring');
@@ -170,7 +171,7 @@ test('action CLI injects the server env (vault secret) and passes the exit code 
 
 test('API: unknown action 404, configured action runs with masked output, 409 while running', async () => {
   const home = newHome();
-  const port = 45000 + Math.floor(Math.random() * 5000);
+  const port = await freePort();
   writeConfig(home, {
     dashboardPort: port,
     servers: {},

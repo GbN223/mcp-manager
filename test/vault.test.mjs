@@ -9,6 +9,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { after, test } from 'node:test';
+import { freePort } from './free-port.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const { Entry } = createRequire(import.meta.url)('@napi-rs/keyring');
@@ -253,7 +254,7 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
 
 test('dashboard: Load columns reads every column name of a profile without hide-all; deleting the profile forgets them', async () => {
   const home = newHome();
-  const port = 45000 + Math.floor(Math.random() * 5000);
+  const port = await freePort();
   const server = path.join(home, 'sql-fake.mjs');
   fs.writeFileSync(server, `import readline from 'node:readline';
 readline.createInterface({ input: process.stdin }).on('line', (l) => {
@@ -285,7 +286,7 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
 
 test('dashboard: mask-columns classifies typed and cached column names with unsaved settings', async () => {
   const home = newHome();
-  const port = 45000 + Math.floor(Math.random() * 5000);
+  const port = await freePort();
   writeConfig(home, { dashboardPort: port, servers: {} });
   fs.mkdirSync(path.join(home, 'schema-names'));
   fs.writeFileSync(path.join(home, 'schema-names', 'Sales%20DB.json'), JSON.stringify(['Customer', '.CustName', '.OrderNo']));
@@ -307,7 +308,7 @@ test('dashboard: mask-columns classifies typed and cached column names with unsa
 
 test('dashboard: a typed secret goes to the vault, *** keeps it, removing the key deletes it', async () => {
   const home = newHome();
-  const port = 45000 + Math.floor(Math.random() * 5000);
+  const port = await freePort();
   writeConfig(home, { dashboardPort: port, servers: { s: { command: 'node', args: [], env: {} } } });
   const srv = spawn(process.execPath, [path.join(ROOT, 'dashboard.mjs'), 'serve'], { env: { ...process.env, MCP_MANAGER_HOME: home } });
   try {

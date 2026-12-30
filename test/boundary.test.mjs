@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { after, test } from 'node:test';
+import { freePort } from './free-port.mjs';
 
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-boundary-'));
 process.env.MCP_MANAGER_HOME = HOME;
@@ -152,12 +153,8 @@ test('boundary metadata: MCP_MANAGER_HOME never uses the real user\'s Boundary M
 });
 
 test('dashboard API reports boundary status and refuses UI enable/disable when unavailable', async () => {
-  const http = await import('node:http');
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-boundary-ui-'));
-  const probe = http.createServer();
-  await new Promise((ok) => probe.listen(0, '127.0.0.1', ok));
-  const port = probe.address().port;
-  await new Promise((ok) => probe.close(ok));
+  const port = await freePort();
   fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ dashboardPort: port }));
   const dash = spawn(process.execPath, [path.resolve(import.meta.dirname, '..', 'dashboard.mjs'), 'serve'], {
     env: { ...process.env, MCP_MANAGER_HOME: home }, stdio: ['ignore', 'pipe', 'ignore'],

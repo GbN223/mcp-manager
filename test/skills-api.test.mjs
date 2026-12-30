@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { freePort } from './free-port.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const { Entry } = createRequire(import.meta.url)('@napi-rs/keyring');
@@ -13,7 +14,7 @@ const write = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: tr
 
 test('API: import a source, sync it into the ticked agent, untick to remove, forget the source', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-skills-'));
-  const port = 45000 + Math.floor(Math.random() * 5000);
+  const port = await freePort();
   write(path.join(home, 'config.json'), JSON.stringify({ dashboardPort: port, servers: {} }));
   const source = path.join(home, 'pack');
   write(path.join(source, 'skills', 'work', 'SKILL.md'), '---\nname: work\ndescription: does work\n---\n');
