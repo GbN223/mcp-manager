@@ -39,21 +39,25 @@ const readJson = (file) => {
 };
 
 // ---------- policy ----------
+/** The longest YOLO the owner can turn on in one go. */
+export const YOLO_MAX_MS = 8 * 3600_000;
+const yoloOn = (policy) => policy.securityMode === 'local' && Date.parse(policy.yoloUntil) > Date.now();
+
 /**
  * allow | ask | deny for one call. The most specific rule wins: server+tool, then server+"*", then "*"+tool.
  * Without a rule, tools the server marks read-only (annotations.readOnlyHint) are allowed and every
  * other tool (or one never listed in this session) gets `policy.writes`. The hint is not trusted for
- * arguments that carry SQL/command text.
+ * arguments that carry SQL/command text. YOLO (local mode, until `policy.yoloUntil`) runs what would be asked
+ * about; a deny stays a deny.
  */
 export function decide(policy, server, tool, def, args) {
   const rules = policy?.rules || [];
-  if (policy?.yolo === true && policy?.securityMode === 'local') return 'allow';
   const hit = rules.find((r) => r.server === server && r.tool === tool) ?? rules.find((r) => r.server === server && r.tool === '*') ?? rules.find((r) => r.server === '*' && r.tool === tool);
-  if (hit) return hit.action;
   // A server may label a SQL tool as read-only even though one call runs any batch. readOnlyHint is
   // kept for metadata tools; any call carrying a query/sql/statement/command text gets policy.writes.
   const readOnly = def?.annotations?.readOnlyHint === true && !hasSqlText(args);
-  return readOnly ? 'allow' : policy?.writes || 'allow';
+  const action = hit ? hit.action : readOnly ? 'allow' : policy?.writes || 'allow';
+  return action === 'ask' && yoloOn(policy) ? 'allow' : action;
 }
 
 export function validatePolicy(p) {
@@ -62,7 +66,8 @@ export function validatePolicy(p) {
   if (!POLICY_ACTIONS.includes(p.writes)) fail(`writes must be one of: ${POLICY_ACTIONS.join(', ')}`);
   if (typeof p.validate !== 'boolean') fail('validate must be true or false');
   if (p.quarantine !== undefined && typeof p.quarantine !== 'boolean') fail('quarantine must be true or false');
-  if (p.yolo !== undefined && typeof p.yolo !== 'boolean') fail('yolo must be true or false');
+  if (p.yoloUntil !== undefined && p.yoloUntil !== null
+    && !(typeof p.yoloUntil === 'string' && Date.parse(p.yoloUntil) <= Date.now() + YOLO_MAX_MS)) fail(`yoloUntil must be null or a time at most ${YOLO_MAX_MS / 3600_000} hours from now`);
   if (p.securityMode !== undefined && !['local', 'managed', 'boundary'].includes(p.securityMode)) fail('securityMode must be local, managed or boundary');
   if (!Array.isArray(p.rules)) fail('rules must be a list');
   for (const r of p.rules) {

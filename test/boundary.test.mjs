@@ -21,10 +21,9 @@ test('policy: boundary is a valid securityMode; YOLO applies only in local mode'
   assert.doesNotThrow(() => g.validatePolicy({ writes: 'ask', rules: [], quarantine: false, validate: true, securityMode: 'boundary' }));
   assert.doesNotThrow(() => g.validatePolicy({ writes: 'ask', rules: [], quarantine: false, validate: true, securityMode: 'local' }));
   assert.throws(() => g.validatePolicy({ writes: 'ask', rules: [], quarantine: false, validate: true, securityMode: 'root' }), /securityMode/);
-  const def = {};
-  assert.equal(g.decide({ writes: 'ask', rules: [], yolo: true, securityMode: 'local' }, 's', 'q', def, { query: 'SELECT 1' }), 'allow');
-  assert.equal(g.decide({ writes: 'ask', rules: [], yolo: true, securityMode: 'boundary' }, 's', 'q', def, { query: 'SELECT 1' }), 'ask');
-  assert.equal(g.decide({ writes: 'ask', rules: [], yolo: true, securityMode: 'managed' }, 's', 'q', def, { query: 'SELECT 1' }), 'ask');
+  const yoloUntil = new Date(Date.now() + 3600_000).toISOString();
+  const yolo = (securityMode) => g.decide({ writes: 'ask', rules: [], yoloUntil, securityMode }, 's', 'q', {}, { query: 'SELECT 1' });
+  assert.deepEqual(['local', 'boundary', 'managed'].map(yolo), ['allow', 'ask', 'ask']);
 });
 
 test('broker: ping, handshake validation, worker proxy, held call approval over the pipe', { skip: process.platform !== 'win32' }, async () => {
@@ -43,7 +42,7 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
 });`);
   fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({
     servers: { fake: { command: process.execPath, args: [serverFile], env: {} } },
-    policy: { writes: 'ask', rules: [], quarantine: false, validate: true, yolo: false, securityMode: 'boundary', nativeApproval: false },
+    policy: { writes: 'ask', rules: [], quarantine: false, validate: true, securityMode: 'boundary', nativeApproval: false },
   }));
   const pipe = `\\\\.\\pipe\\mcpm-boundary-test-${process.pid}-${Date.now()}`;
   assert.throws(() => startBroker({ home: HOME, pipe }), /no pipe key/);
@@ -434,7 +433,7 @@ test('protected copy: the agent gets neither the vault key nor an approval, and 
   const { seedState } = await import('../boundary.mjs');
   // A home from before Boundary Mode, whose key the agent has seen.
   c.agent(`vault.protectVault(${JSON.stringify(PHRASE)}); vault.setSecret('servers/s/TOKEN', 'v1');
-    integrity.saveConfig({ servers: { s: { command: 'x' } }, policy: { writes: 'ask', rules: [], quarantine: false, validate: true, yolo: true } }); out(1);`);
+    integrity.saveConfig({ servers: { s: { command: 'x' } }, policy: { writes: 'ask', rules: [], quarantine: false, validate: true, yoloUntil: new Date(Date.now() + 3600_000).toISOString() } }); out(1);`);
   const blob = JSON.parse(fs.readFileSync(path.join(c.home, 'secrets.enc'), 'utf8'));
   const seen = crypto.pbkdf2Sync(PHRASE, Buffer.from(blob.kdf.salt, 'base64'), blob.kdf.iterations, 32, 'sha256');
   const opens = (key, file) => {
@@ -461,7 +460,7 @@ test('protected copy: the agent gets neither the vault key nor an approval, and 
       saveConfig({ ...t.config, logMaxChars: 1234 });
       out({ locked: vaultStatus().locked, value: readSecrets(['servers/s/TOKEN'])['servers/s/TOKEN'], state: t.state, policy: t.config.policy, held: checkApproval('s', 'tool', { a: 1 }, { a: 1 }, 'x').state });`);
     assert.deepEqual([first.locked, first.value, first.state, first.held], [false, 'v1', 'ok', 'held']);
-    assert.deepEqual([first.policy.securityMode, first.policy.yolo], ['boundary', false], 'a stored YOLO does not apply');
+    assert.deepEqual([first.policy.securityMode, first.policy.yoloUntil], ['boundary', null], 'a stored YOLO does not apply');
 
     assert.equal(opens(seen, path.join(c.state, 'secrets.enc')), false, 'the key seen earlier is replaced');
     const { Entry } = createRequire(import.meta.url)('@napi-rs/keyring');

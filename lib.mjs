@@ -41,10 +41,10 @@ export const DEFAULT_CONFIG = {
   mask: { enabled: true, columns: [], keep: [], patterns: [], strict: false, tokens: 'stable' },
   // Tool calls: writes = what non-read-only tools get without a rule (allow | ask | deny); rules = { server, tool, action }
   // ("*" = any); quarantine = hide new/changed tool definitions until approved; validate = check arguments against inputSchema.
-  // yolo is intentionally available only in local mode; it bypasses approval for development servers.
+  // yoloUntil = calls that would be asked about run without asking until then (ISO time, null = off); local mode only.
   // Quarantine is opt-in: normal use approves calls, not every tools/list catalog entry.
   // Set true when newly discovered tool definitions must be reviewed first.
-  policy: { writes: 'ask', rules: [], quarantine: false, validate: true, yolo: false },
+  policy: { writes: 'ask', rules: [], quarantine: false, validate: true, yoloUntil: null },
   // Passphrase vault: an unlock lasts while the dashboard runs, at most this long.
   vault: { lockAfterHours: 12 },
   // Agent configs: off | warn (doctor and dashboard flag MCP entries that bypass MCP Manager) | enforce (pulled back every minute).
@@ -57,11 +57,11 @@ export function normalizeConfig(c = {}) {
   // Configs saved under the old defaults (allow everything, quarantine tools) would never ask for a call.
   // Upgrade that untouched combination once so query calls go through approval.
   const p = c.policy || {};
-  if (p.writes === 'allow' && p.quarantine === true && Array.isArray(p.rules) && p.rules.length === 0 && p.yolo !== true) {
+  if (p.writes === 'allow' && p.quarantine === true && Array.isArray(p.rules) && p.rules.length === 0) {
     out.policy = { ...out.policy, writes: 'ask', quarantine: false };
   }
   // Boundary Mode is a fact about this process, not a setting: a stored value never turns it on or off.
-  if (BOUNDARY_ACTIVE) Object.assign(out.policy, { securityMode: 'boundary', yolo: false });
+  if (BOUNDARY_ACTIVE) Object.assign(out.policy, { securityMode: 'boundary', yoloUntil: null });
   else if (out.policy.securityMode === 'boundary') out.policy.securityMode = 'local';
   return out;
 }

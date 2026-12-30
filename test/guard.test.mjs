@@ -32,9 +32,25 @@ test('policy: most specific rule wins, read-only tools pass, the rest get "write
   }
   assert.equal(g.decide({ ...pol, writes: 'allow' }, 't', 'execute_sql_query', sqlTool, { query: 'UPDATE t SET a = 1' }), 'allow');
   assert.doesNotThrow(() => g.validatePolicy({ writes: 'ask', rules: [], quarantine: false, validate: true }));
-  assert.throws(() => g.validatePolicy({ writes: 'ask', rules: [], quarantine: false, validate: true, yolo: 'yes' }), /yolo must be true or false/);
-  assert.throws(() => g.validatePolicy({ writes: 'maybe', rules: [], quarantine: true, validate: true, yolo: false }), /writes/);
-  assert.throws(() => g.validatePolicy({ writes: 'ask', rules: [{ server: 's', tool: '', action: 'allow' }], quarantine: true, validate: true, yolo: false }), /server and a tool/);
+  assert.throws(() => g.validatePolicy({ writes: 'maybe', rules: [], quarantine: true, validate: true }), /writes/);
+  assert.throws(() => g.validatePolicy({ writes: 'ask', rules: [{ server: 's', tool: '', action: 'allow' }], quarantine: true, validate: true }), /server and a tool/);
+});
+
+test('YOLO runs what would be asked about until its time is up; a deny stays', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-30T10:00:00Z') });
+  const at = (ms) => new Date(Date.now() + ms).toISOString();
+  const pol = { writes: 'ask', rules: [{ server: 's', tool: 'drop', action: 'deny' }, { server: 's', tool: 'run', action: 'ask' }], securityMode: 'local', yoloUntil: at(60_000) };
+  assert.deepEqual(['write', 'run', 'drop'].map((tool) => g.decide(pol, 's', tool)), ['allow', 'allow', 'deny']);
+  assert.equal(g.decide({ ...pol, writes: 'deny' }, 's', 'write'), 'deny');
+  t.mock.timers.tick(59_999);
+  assert.equal(g.decide(pol, 's', 'write'), 'allow');
+  t.mock.timers.tick(1);
+  assert.deepEqual(['write', 'run', 'drop'].map((tool) => g.decide(pol, 's', tool)), ['ask', 'ask', 'deny']);
+  assert.equal(g.decide({ writes: 'ask', rules: [], securityMode: 'local', yolo: true }, 's', 'write'), 'ask', 'a YOLO saved before it had an end is over');
+
+  const check = (yoloUntil) => () => g.validatePolicy({ writes: 'ask', rules: [], validate: true, yoloUntil });
+  for (const v of [undefined, null, at(g.YOLO_MAX_MS), at(-1)]) assert.doesNotThrow(check(v));
+  for (const v of [at(g.YOLO_MAX_MS + 1), 'tomorrow', true, Date.now()]) assert.throws(check(v), /yoloUntil must be null or a time at most 8 hours from now/);
 });
 
 test('held call: pending until decided; approval is used once; deny is final for that call', () => {
@@ -196,9 +212,9 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   else if (m.method === 'tools/list') send({ jsonrpc: '2.0', id: m.id, result: { tools } });
   else if (m.method === 'tools/call') send({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: 'ran ' + m.params.name }] } });
 });`);
-  const writeCfg = (desc) => fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({
+  const writeCfg = (desc, policy) => fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({
     servers: { fake: { command: process.execPath, args: [server], env: { DESC: desc } } },
-    policy: { writes: 'ask', rules: [], quarantine: true, validate: true, yolo: false, securityMode: 'local' },
+    policy: { writes: 'ask', rules: [], quarantine: true, validate: true, securityMode: 'local', ...policy },
   }));
   const session = (answer) => {
     const p = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), 'fake'], { env: { ...process.env, MCP_MANAGER_NO_NATIVE_APPROVAL: '1' }, stdio: ['pipe', 'pipe', 'inherit'] });
@@ -257,6 +273,20 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   const q = await s.call('write', { v: 'x' });
   assert.ok(q.error && /needs the user's approval/.test(q.text), q.text);
   await s.close();
+
+  // While YOLO runs, only a deny stops a call; one that has ended holds the call again.
+  const yolo = async (minutes) => {
+    writeCfg('writes v', { yoloUntil: new Date(Date.now() + minutes * 60_000).toISOString(), rules: [{ server: 'fake', tool: 'read', action: 'deny' }] });
+    s = session();
+    await s.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+    const texts = [(await s.call('write', { v: 'y' })).text, (await s.call('read', {})).text];
+    await s.close();
+    return texts;
+  };
+  const [ran, denied] = await yolo(60);
+  assert.equal(ran, 'ran write');
+  assert.match(denied, /policy denies "read"/);
+  assert.match((await yolo(-1))[0], /needs the user's approval and was NOT run/);
 
   const logged = fs.readFileSync(path.join(HOME, 'logs', `${new Date().toISOString().slice(0, 10)}.jsonl`), 'utf8');
   for (const b of ['invalid', 'held']) assert.match(logged, new RegExp(`"blocked":"${b}"`));

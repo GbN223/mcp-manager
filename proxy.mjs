@@ -325,7 +325,6 @@ async function guardCall(msg) {
   const switching = isSql && tool === SWITCH_TOOL;
   const kind = switching ? fingerprint([tool, args.profile]) : callKind(tool, args, profile);
   if (grants.covers(kind, { all: !switching })) return true;
-  if (pol.yolo === true && pol.securityMode === 'local') return true;
   const shown = maskData(args, cfg.mask);
   let a = checkApproval(NAME, tool, args, shown, session, profile);
   // Approval must never be delegated to the MCP client (elicitation). In local mode omp's extension asks in its

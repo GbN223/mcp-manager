@@ -617,8 +617,8 @@ async function route(req, res) {
     const pol = await body(req);
     try { validatePolicy(pol); } catch (e) { throw httpError(400, e.message); }
     const boundary = BOUNDARY_ACTIVE;
-    if (boundary && pol.yolo === true) throw httpError(400, 'YOLO cannot be enabled in Boundary Mode (approval popups must stay in the elevated trusted side)');
-    c.policy = { writes: pol.writes, rules: pol.rules.map(({ server, tool, action }) => ({ server, tool, action })), quarantine: false, validate: pol.validate, yolo: boundary ? false : (typeof pol.yolo === 'boolean' ? pol.yolo : c.policy?.yolo === true), securityMode: boundary ? 'boundary' : 'local' };
+    if (boundary && pol.yoloUntil) throw httpError(400, 'YOLO cannot be enabled in Boundary Mode (approval popups must stay in the elevated trusted side)');
+    c.policy = { writes: pol.writes, rules: pol.rules.map(({ server, tool, action }) => ({ server, tool, action })), quarantine: false, validate: pol.validate, yoloUntil: pol.yoloUntil === undefined ? c.policy.yoloUntil : pol.yoloUntil, securityMode: boundary ? 'boundary' : 'local' };
     saveConfig(c);
     return json(res, 200, publicConfig(c));
   }

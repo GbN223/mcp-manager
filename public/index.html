@@ -911,6 +911,7 @@ async function approvals() {
   const p = cfg.policy;
   const b = cfg.boundary || {};
   const boundary = !!b.active;
+  const until = Date.parse(p.yoloUntil) > Date.now() ? p.yoloUntil : '';
   $('#main').innerHTML = `<div class="card"><div class="toolbar"><b>Held calls</b><span class="muted">The agent was told to retry after you decide. An approval covers that exact call (same arguments) once, for 10 minutes.</span></div><div id="held"></div></div>
     <div class="card"><div class="toolbar"><b>Session approvals</b><span class="muted">"Same kind" / "All from this session" approvals of running agent sessions. Revoking applies to the session's next call.</span></div><div id="sess"></div></div>
     <div class="card" data-form="policy"><b>Policy</b>
@@ -924,7 +925,8 @@ async function approvals() {
           : !b.supported ? '' : b.passphrase ? 'Asks for administrator permission (UAC). The first time it installs a protected copy of PeterGuard, about a minute. Your data stays where it is. Restart running agent sessions afterwards.' : 'Needs a vault passphrase: set one in the Vault tab first.'}</p></div></div>
       <div class="kv"><span>Tools not marked read-only</span><select id="pwrites">${['allow', 'ask', 'deny'].map((v) => `<option ${p.writes === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
       <div class="kv"><span>Checks</span><div class="checks"><label><input type="checkbox" id="pval" ${p.validate ? 'checked' : ''}> validate arguments against the tool schema</label></div></div>
-      <div class="kv"><span>YOLO</span><div class="checks"><label><input type="checkbox" id="pyolo" ${p.yolo ? 'checked' : ''} ${boundary ? 'disabled' : ''}> skip approval for every call (local development only${boundary ? '; disabled in Boundary Mode' : ''})</label></div></div>
+      <div class="kv"><span>YOLO</span><div><select id="pyolo" ${boundary ? 'disabled' : ''}><option value="">off</option>${until ? `<option value="${esc(until)}" selected>on until ${esc(new Date(until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}</option>` : ''}${[1, 4, 8].map((h) => `<option data-hours="${h}">on for ${h} hour${h > 1 ? 's' : ''}</option>`).join('')}</select>
+        <p class="muted">Calls that would ask run without asking, until the time is up; <code>deny</code> still denies. For local development only${boundary ? '; disabled in Boundary Mode' : ''}.${p.writes === 'allow' ? ' Tools not marked read-only are set to <code>allow</code> above, so they never ask, with or without YOLO.' : ''}</p></div></div>
       <p class="muted">Rules, one per line: <code>server | tool | allow|ask|deny</code>; <code>*</code> = any. Most specific wins: server+tool, then server+*, then *+tool. Example: <code>sql-server | execute_sql_query | ask</code></p>
       <textarea id="prules" placeholder="server | tool | allow|ask|deny">${esc(p.rules.map((r) => `${r.server} | ${r.tool} | ${r.action}`).join('\n'))}</textarea>
       <p><button id="psave" class="primary">Save policy</button> <span class="muted">Running proxies pick this up within ~1 second.</span></p></div>`;
@@ -965,10 +967,10 @@ async function approvals() {
       else if (t.id === 'boundaryReview') return codeReview();
       else if (t.id === 'psave') {
         const rules = $('#prules').value.split('\n').filter((l) => l.trim()).map((l) => { const [server, tool, action] = l.split('|').map((s) => s.trim()); if (!server || !tool || !action) throw new Error('Each rule line must be: server | tool | allow|ask|deny'); return { server, tool, action }; });
-        const boundaryMode = !!(cfg.boundary?.active || cfg.policy?.securityMode === 'boundary');
-        const yolo = !boundaryMode && $('#pyolo').checked;
-        if (yolo && !cfg.policy.yolo && !confirm('Skip approval for every call? Agents then run writes without asking.')) return;
-        await api('policy', { method: 'PUT', body: { writes: $('#pwrites').value, quarantine: false, validate: $('#pval').checked, yolo, rules } });
+        const yolo = $('#pyolo').selectedOptions[0], hours = Number(yolo.dataset.hours);
+        if (hours && !confirm(`Skip approval for ${hours} hour${hours > 1 ? 's' : ''}? Agents then run writes without asking.`)) return;
+        const yoloUntil = hours ? new Date(Date.now() + hours * 3600_000).toISOString() : yolo.value || null;
+        await api('policy', { method: 'PUT', body: { writes: $('#pwrites').value, quarantine: false, validate: $('#pval').checked, yoloUntil, rules } });
         clean(t); toast('Policy saved'); return render();
       } else return;
       t.blur(); last = ''; await load();
