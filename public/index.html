@@ -1121,8 +1121,9 @@ function updateCard() {
     button.disabled = true; note.textContent = 'Asking the repository…'; box.innerHTML = '';
     try {
       const r = await api('update');
-      note.textContent = !r.behind ? `Up to date (version ${r.version}, ${r.current.slice(0, 7)}).`
-        : `${r.behind} new commit(s), version ${r.version} → ${r.latestVersion}.`;
+      note.textContent = (!r.behind ? `Up to date (version ${r.version}, ${r.current.slice(0, 7)}).`
+        : `${r.behind} new commit(s), version ${r.version} → ${r.latestVersion}.`)
+        + (r.untested ? ` ${r.untested} newer commit(s) have not passed the tests yet and are left out.` : '');
       if (r.behind) {
         box.innerHTML = `<table class="data"><thead><tr><th>Commit</th><th>Date</th><th>Change</th></tr></thead><tbody>${r.commits.map((c) =>
           `<tr><td><code>${esc(c.hash)}</code></td><td>${esc(c.date)}</td><td>${esc(c.subject)}</td></tr>`).join('')}</tbody></table>

@@ -1068,7 +1068,7 @@ const HELP = `mcp-manager <command>
   install <agent...>    route agent MCP servers through the proxy
   uninstall <agent...>  restore original commands
   skill <agent...>      copy the mcp-manager skill into the agent's skills folder (more skills: dashboard → Tools)
-  update [--check]      get the newest PeterGuard into this git clone (--check: only say what is new)
+  update [--check]      get the newest PeterGuard that passed its tests into this git clone (--check: only say what is new)
   guard <agent...>      DB guard: hook the agent's shell/eval tools so databases are reached only through PeterGuard
                         (claude, codex: PreToolUse hook; omp: extension) — restart the agent afterwards
   unguard <agent...>    remove the DB guard hook
@@ -1359,6 +1359,7 @@ if (self && cmd === 'boundary') {
 } else if (self && cmd === 'update') {
   try {
     const found = await checkUpdate();
+    if (found.untested) console.log(`${found.untested} newer commit(s) have not passed the tests yet and are left out`);
     if (!found.behind) console.log(`up to date (version ${found.version})`);
     else {
       console.log(`${found.behind} new commit(s), version ${found.version} → ${found.latestVersion}:`);

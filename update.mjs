@@ -1,5 +1,5 @@
-// Is there a newer PeterGuard on the branch this folder follows, and bringing the folder to it: a fast-forward, then
-// the packages when they changed. Never as administrator: git reads config and hooks from folders an agent can write.
+// Is there a newer PeterGuard that passed its tests, and bringing this folder to it: a fast-forward, then the packages
+// when they changed. Never as administrator: git reads config and hooks from folders an agent can write.
 import { exec, execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -24,21 +24,38 @@ async function git(root, ...args) {
 const npmInstall = (root) => promisify(exec)(NPM_INSTALL, { cwd: root, windowsHide: true, timeout: 10 * 60_000 });
 const versionOf = (json) => JSON.parse(json).version;
 
-/** Fetches and compares: { version, latestVersion, current, latest, ahead, behind, commits, changed (local edits) }. */
+/**
+ * The branch a folder is brought to. GitHub Actions moves "stable" to each commit of main that passed the tests
+ * (.github/workflows/test.yml): a folder on main takes those commits, one on another branch follows that branch.
+ */
+async function newest(root) {
+  const upstream = await git(root, 'rev-parse', '--abbrev-ref', '@{u}');
+  const stable = upstream.replace(/\/main$/, '/stable');
+  return stable !== upstream && await git(root, 'branch', '--remotes', '--list', stable) ? stable : upstream;
+}
+
+/**
+ * Fetches and compares: { version, latestVersion, current, latest, ahead (commits of its own), behind,
+ * untested (newer commits of main that are not in stable), commits, changed (local edits) }.
+ */
 export async function checkUpdate({ root = ROOT, deployed = DEPLOYED } = {}) {
-  if (deployed) throw new Error('Boundary Mode: run "git pull" in your own checkout, then Approvals → Review new code');
+  if (deployed) throw new Error('Boundary Mode: run "git pull origin stable" in your own checkout, then Approvals → Review new code');
   if (!fs.existsSync(path.join(root, '.git'))) throw new Error(`${root} is not a git clone, so it cannot update itself: get the new version from ${REPO}`);
   await git(root, 'fetch', '--quiet');
-  const [ahead, behind] = (await git(root, 'rev-list', '--left-right', '--count', 'HEAD...@{u}')).split(/\s+/).map(Number);
-  const log = behind ? await git(root, 'log', '--format=%h%x09%cs%x09%s', '--max-count=50', 'HEAD..@{u}') : '';
+  const to = await newest(root);
+  const count = async (...range) => Number(await git(root, 'rev-list', '--count', ...range));
+  const ahead = await count('HEAD', '--not', to, '@{u}');
+  const behind = await count(`HEAD..${to}`);
+  const log = behind ? await git(root, 'log', '--format=%h%x09%cs%x09%s', '--max-count=50', `HEAD..${to}`) : '';
   const changed = await git(root, 'diff', '--name-only', 'HEAD');
   return {
     version: versionOf(fs.readFileSync(path.join(root, 'package.json'), 'utf8')),
-    latestVersion: versionOf(await git(root, 'show', '@{u}:package.json')),
+    latestVersion: versionOf(await git(root, 'show', `${to}:package.json`)),
     current: await git(root, 'rev-parse', 'HEAD'),
-    latest: await git(root, 'rev-parse', '@{u}'),
+    latest: await git(root, 'rev-parse', to),
     ahead,
     behind,
+    untested: await count(`${to}..@{u}`),
     commits: log ? log.split('\n').map((l) => { const [hash, date, ...subject] = l.split('\t'); return { hash, date, subject: subject.join('\t') }; }) : [],
     changed: changed ? changed.split('\n') : [],
   };

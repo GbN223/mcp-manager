@@ -6,7 +6,7 @@ Full details. Quick start: [README](../README.md).
 Needs Node.js 22+ and git.
 
 ```sh
-git clone https://github.com/GbN223/mcp-manager.git ~/mcp-manager
+git clone -b stable https://github.com/GbN223/mcp-manager.git ~/mcp-manager
 cd ~/mcp-manager
 npm install --omit=dev              # native module for the OS credential store
 node dashboard.mjs setup            # every detected agent
@@ -38,11 +38,13 @@ goes to the vault (reusing an entry with the same value, else `backups/<file>/<K
 configs of servers that PeterGuard does not run are only listed, since an agent cannot read vault references.
 Running it again finds nothing; the report shows names, never values.
 
-Update: **Tools → Check for updates**, or `node dashboard.mjs update` (`--check` only lists the new commits). It
-fast-forwards this git clone to the branch it follows and installs packages when `package.json` or
-`package-lock.json` changed; then open PeterGuard again and restart your agents. It refuses a folder that is not a
-git clone or has commits of its own, and local edits it would overwrite stop it. In Boundary Mode, run `git pull` in
-your checkout yourself and approve the new code. Your data in `~/.mcp-manager/` is untouched.
+Update: **Tools → Check for updates**, or `node dashboard.mjs update` (`--check` only lists the new commits). GitHub
+Actions runs the tests on every push to `main` and moves the branch `stable` to each commit that passes; the update
+fast-forwards this git clone to `stable`, also when it is on `main` (on any other branch: to the newest commit of that
+branch), and installs packages when `package.json` or `package-lock.json` changed; then open PeterGuard again and
+restart your agents. It refuses a folder that is not a git clone or has commits of its own, and local edits it would
+overwrite stop it. In Boundary Mode, run `git pull origin stable` in your checkout yourself and approve the new code.
+Your data in `~/.mcp-manager/` is untouched.
 
 ### Claude Code plugin (optional: `/mcp-manager` command + skill)
 ```sh

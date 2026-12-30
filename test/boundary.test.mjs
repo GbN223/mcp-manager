@@ -15,6 +15,7 @@ const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-boundary-'));
 process.env.MCP_MANAGER_HOME = HOME;
 const g = await import('../guard.mjs');
 const { startBroker } = await import('../boundary-broker.mjs');
+const { isElevated } = await import('../boundary-meta.mjs'); // GitHub's Windows machines run everything as administrator
 after(() => fs.rmSync(HOME, { recursive: true, force: true }));
 
 test('policy: boundary is a valid securityMode; YOLO applies only in local mode', () => {
@@ -219,9 +220,10 @@ test('protected folders: the access list set on a real folder is the one that is
     try {
       setAcl(dir, aclFor(users)); // the owner needs an elevated process: test/boundary.live.mjs
       const sddl = sddlOf(dir);
-      assert.match(aclProblem(sddl, { usersRead: true }), /owner/);
+      const admin = isElevated(); // then the folder already belongs to Administrators, and they may read it
+      if (!admin) assert.match(aclProblem(sddl, { usersRead: true }), /owner/);
       assert.equal(aclProblem(sddl.replace(/^O:.+?G:/, 'O:BAG:'), { usersRead: !!users }), null, sddl);
-      if (!users) assert.throws(() => fs.readdirSync(dir), (e) => ['EPERM', 'EACCES'].includes(e.code));
+      if (!users && !admin) assert.throws(() => fs.readdirSync(dir), (e) => ['EPERM', 'EACCES'].includes(e.code));
       else assert.deepEqual(fs.readdirSync(dir), []);
     } finally { spawnSync('icacls.exe', [dir, '/reset', '/Q']); }
   }
@@ -377,7 +379,7 @@ test('protected copy: ignores the caller\'s environment; servers and user files 
     windowsVerbatimArguments: true, encoding: 'utf8', timeout: 60_000,
     env: { ...process.env, MCP_MANAGER_HOME: HOME, NODE_OPTIONS: `--require "${evil.replaceAll('\\', '/')}"`, MCPM_BOUNDARY: '' },
   });
-  assert.match(cmd.stdout, /elevated process: no/, cmd.stderr);
+  assert.match(cmd.stdout, isElevated() ? /elevated process: yes/ : /elevated process: no/, cmd.stderr);
   assert.ok(!fs.existsSync(path.join(base, 'pwned')), 'NODE_OPTIONS ran code in the elevated process');
   assert.doesNotMatch(JSON.stringify(env), /evil|PG_USER_VAR/);
   const target = path.join(user, 'agent files', 'agent.json');

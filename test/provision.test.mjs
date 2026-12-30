@@ -44,7 +44,8 @@ test('db export / import moves SQL logins with their passwords to the vault of t
   const phrase = 'correct horse battery';
   const envFile = path.join(HOME, 'p.env');
   fs.writeFileSync(envFile, ['DB_SERVER=db.example', 'DB_USER=u', ['DB_PASS' + 'WORD', secret].join('=')].join('\n'));
-  assert.equal(cli(OLD, '', 'import-env', 'profile:crm', envFile).status, 0);
+  const added = cli(OLD, '', 'import-env', 'profile:crm', envFile);
+  assert.equal(added.status, 0, added.stderr);
   const file = path.join(HOME, 'conn.json');
   const out = cli(OLD, phrase, 'db', 'export', file);
   assert.equal(out.status, 0, out.stderr);

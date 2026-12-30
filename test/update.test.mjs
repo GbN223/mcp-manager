@@ -51,6 +51,38 @@ test('new commits are listed, installed, and packages follow only when they chan
   assert.equal(fs.readFileSync(path.join(root, 'a.txt'), 'utf8'), 'b\n'); // only what was shown
 });
 
+test('a folder on main gets the commits that passed the tests (stable); one on another branch follows that branch', async () => {
+  const [up, root] = repos('tested');
+  const opts = { root, deployed: false, npm: async () => {} };
+  const passed = () => git(up, 'branch', '-f', 'stable'); // what GitHub Actions does
+  const text = () => fs.readFileSync(path.join(root, 'a.txt'), 'utf8');
+  passed();
+  commit(up, 'passed', { 'a.txt': 'b\n' });
+  passed();
+  commit(up, 'not passed', { 'a.txt': 'c\n' });
+  const found = await checkUpdate(opts);
+  assert.deepEqual([found.commits.map((c) => c.subject), found.untested], [['passed'], 1]);
+  await installUpdate(opts);
+  assert.equal(text(), 'b\n');
+
+  // A folder that already is on a newer commit of main waits for stable to pass it.
+  git(root, 'merge', '-q', '--ff-only', 'origin/main');
+  const early = await checkUpdate(opts);
+  assert.deepEqual([early.ahead, early.behind], [0, 0]);
+  commit(up, 'fixed', { 'a.txt': 'd\n' });
+  passed();
+  assert.equal((await installUpdate(opts)).updated, true);
+  assert.equal(text(), 'd\n');
+  commit(root, 'mine', { 'b.txt': 'mine\n' });
+  await assert.rejects(installUpdate(opts), /commits of its own/);
+
+  git(up, 'checkout', '-q', '-b', 'beta');
+  const beta = path.join(TMP, 'tested-beta');
+  execFileSync('git', ['clone', '-q', '-b', 'beta', up, beta], { stdio: 'pipe' });
+  commit(up, 'beta only', { 'a.txt': 'e\n' });
+  assert.deepEqual((await checkUpdate({ root: beta, deployed: false })).commits.map((c) => c.subject), ['beta only']);
+});
+
 test('local work is never overwritten', async () => {
   const [up, edited] = repos('edited');
   commit(up, 'change a', { 'a.txt': 'theirs\n' });

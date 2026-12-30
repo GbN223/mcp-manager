@@ -1,0 +1,39 @@
+# Runs the tests on every push to main. A commit that passes becomes the tip of "stable", the branch installed copies
+# update from (update.mjs). Never push to stable by hand.
+name: test
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One run at a time, so stable only moves forward. Of the pushes that wait, only the newest is run.
+concurrency: ${{ github.workflow }}-${{ github.ref }}
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        node: [22, lts/*] # the oldest PeterGuard supports, and what Setup.cmd installs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci
+      - run: npm test
+        shell: cmd # like Setup.cmd; under PowerShell 7 the Windows PowerShell that PeterGuard starts cannot load Get-Acl
+
+  stable:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - run: git push origin HEAD:refs/heads/stable

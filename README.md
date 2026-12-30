@@ -31,7 +31,7 @@ agent ─► proxy.mjs <server> ─► real MCP server
 Needs Node.js 22+ and git.
 
 ```sh
-git clone https://github.com/GbN223/mcp-manager.git ~/mcp-manager
+git clone -b stable https://github.com/GbN223/mcp-manager.git ~/mcp-manager
 cd ~/mcp-manager
 npm install --omit=dev
 node dashboard.mjs setup        # all detected agents, or: setup omp codex
@@ -49,7 +49,8 @@ Restart your agents afterwards. Keep the folder in place, because agent configs 
 To avoid typing logins again, run `node dashboard.mjs db export` on the old machine and copy `peterguard-db.json`
 into the new machine's folder before `setup`.
 
-Update: **Tools → Check for updates** (or `node dashboard.mjs update`). Your data in `~/.mcp-manager/` stays as it is.
+Update: **Tools → Check for updates** (or `node dashboard.mjs update`) installs the newest version that passed the tests
+(branch `stable`). Your data in `~/.mcp-manager/` stays as it is.
 
 ## Use
 Open the dashboard with the **PeterGuard** desktop shortcut or `node dashboard.mjs open`.
