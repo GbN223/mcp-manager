@@ -6,20 +6,19 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
-import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { after, test } from 'node:test';
+import { dropKeys } from './drop-keys.mjs';
 import { freePort } from './free-port.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
-const { Entry } = createRequire(import.meta.url)('@napi-rs/keyring');
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-remote-'));
 const cleanup = [];
 after(async () => {
   for (const f of cleanup.reverse()) await f();
-  new Entry('mcp-manager', `master-key:${path.resolve(HOME)}`).deletePassword();
+  dropKeys(HOME);
   fs.rmSync(HOME, { recursive: true, force: true });
 });
 

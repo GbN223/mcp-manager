@@ -2,14 +2,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { dropKeys } from './drop-keys.mjs';
 import { freePort } from './free-port.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
-const { Entry } = createRequire(import.meta.url)('@napi-rs/keyring');
 const write = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
 
 test('API: import a source, sync it into the ticked agent, untick to remove, forget the source', async () => {
@@ -53,7 +52,7 @@ test('API: import a source, sync it into the ticked agent, untick to remove, for
   } finally {
     dash.kill();
     await new Promise((ok) => dash.once('exit', ok));
-    new Entry('mcp-manager', `master-key:${path.resolve(home)}`).deletePassword();
+    dropKeys(home);
     fs.rmSync(home, { recursive: true, force: true });
   }
 });

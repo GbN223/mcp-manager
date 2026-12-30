@@ -7,13 +7,17 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { after, test } from 'node:test';
+import { dropKeys } from './drop-keys.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-guard-'));
 process.env.MCP_MANAGER_HOME = HOME; // DATA_DIR is fixed when lib.mjs loads
 const g = await import('../guard.mjs');
 const { usageStats, statsCsv, pruneLogs } = await import('../stats.mjs');
-after(() => fs.rmSync(HOME, { recursive: true, force: true }));
+after(() => {
+  dropKeys(HOME);
+  fs.rmSync(HOME, { recursive: true, force: true });
+});
 
 test('policy: most specific rule wins, read-only tools pass, the rest get "writes"', () => {
   const pol = { writes: 'ask', rules: [{ server: 's', tool: '*', action: 'deny' }, { server: 's', tool: 'run', action: 'allow' }, { server: '*', tool: 'drop', action: 'deny' }] };

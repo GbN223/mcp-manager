@@ -10,6 +10,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { after, test } from 'node:test';
+import { dropKeys } from './drop-keys.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const { Entry } = createRequire(import.meta.url)('@napi-rs/keyring');
@@ -21,10 +22,8 @@ const newHome = () => {
 };
 const entry = (home, kind) => new Entry('mcp-manager', `${kind}:${path.resolve(home)}`);
 after(() => {
-  for (const h of homes) {
-    for (const k of ['master-key', 'session-key']) entry(h, k).deletePassword();
-    fs.rmSync(h, { recursive: true, force: true });
-  }
+  dropKeys(...homes);
+  for (const h of homes) fs.rmSync(h, { recursive: true, force: true });
 });
 
 const url = JSON.stringify(pathToFileURL(path.join(ROOT, 'vault.mjs')).href);

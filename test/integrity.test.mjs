@@ -4,21 +4,20 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { after, test } from 'node:test';
+import { dropKeys } from './drop-keys.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-integrity-'));
 process.env.MCP_MANAGER_HOME = HOME; // DATA_DIR is fixed when lib.mjs loads
-const { Entry } = createRequire(import.meta.url)('@napi-rs/keyring');
 const I = await import('../integrity.mjs');
 const V = await import('../vault.mjs');
 after(() => {
-  new Entry('mcp-manager', `master-key:${path.resolve(HOME)}`).deletePassword();
+  dropKeys(HOME);
   fs.rmSync(HOME, { recursive: true, force: true });
 });
 
@@ -231,9 +230,7 @@ test('locked vault never falls back to raw config; unlock restores signed settin
     assert.equal(out.fallbackState, 'tampered');
     assert.equal(out.fallbackPolicy, 'deny', 'signed copy is the fallback');
   } finally {
-    for (const kind of ['master-key', 'session-key']) {
-      try { new Entry('mcp-manager', `${kind}:${path.resolve(home)}`).deletePassword(); } catch {}
-    }
+    dropKeys(home);
     fs.rmSync(home, { recursive: true, force: true });
   }
 });

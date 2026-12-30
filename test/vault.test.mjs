@@ -9,6 +9,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { after, test } from 'node:test';
+import { dropKeys } from './drop-keys.mjs';
 import { freePort } from './free-port.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -20,17 +21,9 @@ const newHome = () => {
   return h;
 };
 const keyEntry = (home) => new Entry('mcp-manager', `master-key:${path.resolve(home)}`);
-/** Delete the master key and wait until reads agree: Windows Credential Manager can serve a deleted entry briefly. */
-const dropKey = (home) => {
-  const e = keyEntry(home);
-  e.deletePassword();
-  for (let i = 0; i < 100 && e.getPassword(); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-};
 after(() => {
-  for (const h of homes) {
-    keyEntry(h).deletePassword();
-    fs.rmSync(h, { recursive: true, force: true });
-  }
+  dropKeys(...homes);
+  for (const h of homes) fs.rmSync(h, { recursive: true, force: true });
 });
 
 const ref = (id) => ['vault', id].join(':');
@@ -146,7 +139,7 @@ test('a tampered vault and a missing master key are refused', () => {
   fs.writeFileSync(vaultFile(home), JSON.stringify({ ...blob, ct: ct.toString('base64') }));
   assert.match(vaultDo(home, `t('read', () => v.readSecrets())`).read, /cannot be decrypted/);
   fs.writeFileSync(vaultFile(home), good);
-  dropKey(home);
+  dropKeys(home);
   // Writing must not silently replace an unreadable vault with a new key.
   const out = vaultDo(home, `t('read', () => v.readSecrets()); t('write', () => v.setSecret('k2', 'x'))`);
   assert.match(out.read, /master key not found/);
@@ -162,7 +155,7 @@ test('backup restores into a home whose master key was lost; wrong passphrase is
   assert.equal(fs.readFileSync(backupFile, 'utf8').includes('"1"'), false);
   const load = `JSON.parse((await import('node:fs')).readFileSync(${JSON.stringify(backupFile)}, 'utf8'))`;
   assert.match(vaultDo(home, `const b = ${load}; t('wrong', () => v.importSecrets(b, 'wrong'))`).wrong, /wrong passphrase/);
-  dropKey(home); // credential lost: the old vault is unreadable
+  dropKeys(home); // credential lost: the old vault is unreadable
   const out = vaultDo(home, `const b = ${load}; t('n', () => v.importSecrets(b, 'correct horse')); t('all', () => v.readSecrets())`);
   assert.equal(out.n, 2);
   assert.deepEqual(out.all, { a: '1', b: '2' });

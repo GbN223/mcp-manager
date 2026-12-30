@@ -3,15 +3,14 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { after, test } from 'node:test';
+import { dropKeys } from './drop-keys.mjs';
 import { freePort } from './free-port.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
-const { Entry } = createRequire(import.meta.url)('@napi-rs/keyring');
 const homes = [];
 const newHome = () => {
   const h = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-actions-'));
@@ -19,10 +18,8 @@ const newHome = () => {
   return h;
 };
 after(() => {
-  for (const h of homes) {
-    new Entry('mcp-manager', `master-key:${path.resolve(h)}`).deletePassword();
-    fs.rmSync(h, { recursive: true, force: true });
-  }
+  dropKeys(...homes);
+  for (const h of homes) fs.rmSync(h, { recursive: true, force: true });
 });
 
 const ref = (id) => ['vault', id].join(':');

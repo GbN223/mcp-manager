@@ -4,17 +4,16 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
+import { dropKeys } from './drop-keys.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
-const { Entry } = createRequire(import.meta.url)('@napi-rs/keyring');
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-excl-'));
 const DATA = path.join(HOME, '.mcp-manager');
 after(() => {
-  new Entry('mcp-manager', `master-key:${path.resolve(DATA)}`).deletePassword();
+  dropKeys(DATA);
   fs.rmSync(HOME, { recursive: true, force: true });
 });
 const env = { ...process.env, HOME, USERPROFILE: HOME, MCP_MANAGER_HOME: DATA, CODEX_TOKEN: ['codex', 'bearer', 'value'].join('-') };

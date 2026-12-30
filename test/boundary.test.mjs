@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { after, test } from 'node:test';
+import { dropKeys } from './drop-keys.mjs';
 import { freePort } from './free-port.mjs';
 
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-boundary-'));
@@ -17,7 +18,10 @@ process.env.MCP_MANAGER_HOME = HOME;
 const g = await import('../guard.mjs');
 const { startBroker } = await import('../boundary-broker.mjs');
 const { isElevated } = await import('../boundary-meta.mjs'); // GitHub's Windows machines run everything as administrator
-after(() => fs.rmSync(HOME, { recursive: true, force: true }));
+after(() => {
+  dropKeys(HOME);
+  fs.rmSync(HOME, { recursive: true, force: true });
+});
 
 test('policy: boundary is a valid securityMode; YOLO applies only in local mode', () => {
   assert.doesNotThrow(() => g.validatePolicy({ writes: 'ask', rules: [], quarantine: false, validate: true, securityMode: 'boundary' }));
@@ -187,6 +191,7 @@ test('dashboard API reports boundary status and refuses UI enable/disable when u
     assert.match(disable.body.error, /Windows/);
   } finally {
     await new Promise((ok) => { dash.once('exit', ok); dash.kill(); setTimeout(ok, 500); });
+    dropKeys(home);
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
@@ -357,8 +362,7 @@ async function protectedCopy() {
 }
 after(() => {
   if (!copy) return;
-  const { Entry } = createRequire(import.meta.url)('@napi-rs/keyring');
-  for (const d of [copy.state, copy.home]) for (const k of ['master-key', 'session-key']) try { new Entry('mcp-manager', `${k}:${d}`).deletePassword(); } catch {}
+  dropKeys(copy.state, copy.home);
   fs.rmSync(copy.base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 

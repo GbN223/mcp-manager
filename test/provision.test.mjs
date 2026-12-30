@@ -2,19 +2,18 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
+import { dropKeys } from './drop-keys.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
-const { Entry } = createRequire(import.meta.url)('@napi-rs/keyring');
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-prov-'));
 const OLD = path.join(HOME, 'old');
 const NEW = path.join(HOME, 'new');
 const NEW_DATA = [OLD, NEW]; // every data dir with its own vault key in the OS store
 after(() => {
-  for (const d of NEW_DATA) new Entry('mcp-manager', `master-key:${path.resolve(d)}`).deletePassword();
+  dropKeys(...NEW_DATA);
   fs.rmSync(HOME, { recursive: true, force: true });
 });
 // db export / import only use the data dir; the module under test is loaded with a throwaway one too.

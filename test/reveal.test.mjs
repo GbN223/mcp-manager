@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
+import { dropKeys } from './drop-keys.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-reveal-'));
@@ -17,8 +18,8 @@ const { TOKEN_DIR, forgetTokens, readTokens } = await import('../token-store.mjs
 const { default: ompReveal } = await import('../omp-reveal.mjs');
 const { setReveal } = await import('../reveal-install.mjs');
 const { forgetReplies, readReplies } = await import('../replies.mjs');
-after(async () => {
-  try { const { Entry } = await import('@napi-rs/keyring'); new Entry('mcp-manager', 'master-key:' + path.resolve(HOME)).deletePassword(); } catch {}
+after(() => {
+  dropKeys(HOME);
   fs.rmSync(HOME, { recursive: true, force: true });
 });
 

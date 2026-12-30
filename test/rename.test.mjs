@@ -7,14 +7,15 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { after, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { dropKeys } from './drop-keys.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-rename-'));
 process.env.MCP_MANAGER_HOME = HOME; // DATA_DIR is fixed when lib.mjs loads
 const r = await import('../rename.mjs');
 const { validateMask } = await import('../mask.mjs');
-after(async () => {
-  try { const { Entry } = await import('@napi-rs/keyring'); new Entry('mcp-manager', 'master-key:' + path.resolve(HOME)).deletePassword(); } catch {}
+after(() => {
+  dropKeys(HOME);
   fs.rmSync(HOME, { recursive: true, force: true });
 });
 

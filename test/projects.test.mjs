@@ -5,12 +5,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
+import { dropKeys } from './drop-keys.mjs';
 import { installProject, uninstallProject, projectStatus, detectProjectHosts, PROXY } from '../projects.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const dirs = [];
 const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-proj-')); dirs.push(d); return d; };
-after(() => { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true }); });
+after(() => {
+  dropKeys(...dirs);
+  for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+});
 
 const ALL = ['opencode', 'claude', 'codex', 'grok', 'zcode'];
 const FILES = { opencode: '.opencode/opencode.json', claude: '.mcp.json', codex: '.codex/config.toml', grok: '.grok/config.toml', zcode: '.zcode/mcp.json' };

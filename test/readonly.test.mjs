@@ -3,7 +3,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -13,12 +12,12 @@ import { buildDbServer } from '../databases.mjs';
 import { schemaNamesSql, DATABASES_SQL } from '../rename.mjs';
 import { describeTable, executeQuery, listTables } from '../servers/sql-server/database.mjs';
 import { refuseWrite } from '../servers/sql-server/read-only.mjs';
+import { dropKeys } from './drop-keys.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpm-ro-'));
-after(async () => {
-  const { Entry } = createRequire(import.meta.url)('@napi-rs/keyring');
-  try { new Entry('mcp-manager', 'master-key:' + path.resolve(HOME)).deletePassword(); } catch {}
+after(() => {
+  dropKeys(HOME);
   fs.rmSync(HOME, { recursive: true, force: true });
 });
 
